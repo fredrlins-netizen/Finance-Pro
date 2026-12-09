@@ -84,6 +84,7 @@ export default defineConfig(() => {
       },
     },
     server: {
+      allowedHosts: true,
       hmr: { path: '/vite-hmr' },
       watch: null,
     },
