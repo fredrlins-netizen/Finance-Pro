@@ -20,7 +20,7 @@ import {
   whatsappThreads,
 } from '../db/schema.ts';
 import { ensureCommonCadastrosSeed, ensureInitialSeed } from '../db/seed.ts';
-import { AuthRequest, requireAuth, requireModule } from '../middleware/auth.ts';
+import { type AuthRequest, requireAuth, requireModule } from '../middleware/auth.ts';
 import type { ManagerialDashboardPayload } from '../types.ts';
 
 const EXCLUDED_COLLECTION_STATUSES = new Set([

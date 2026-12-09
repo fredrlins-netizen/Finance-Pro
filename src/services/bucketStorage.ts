@@ -5,8 +5,12 @@ import path from 'node:path';
 const VAULT_ROOT = path.resolve(process.cwd(), 'vault_storage');
 const OBJECT_BUCKET_DIR = path.join(VAULT_ROOT, 'bucketdainvicta', 'objects');
 
-if (!fs.existsSync(OBJECT_BUCKET_DIR)) {
-  fs.mkdirSync(OBJECT_BUCKET_DIR, { recursive: true });
+try {
+  if (!fs.existsSync(OBJECT_BUCKET_DIR)) {
+    fs.mkdirSync(OBJECT_BUCKET_DIR, { recursive: true });
+  }
+} catch (err) {
+  console.warn('[Storage] Diretório local vault_storage indisponível no startup:', err);
 }
 
 const BLOCKED_EXTENSIONS = new Set([

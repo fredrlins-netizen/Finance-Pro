@@ -1,5 +1,5 @@
 import http from 'node:http';
-import { GoogleGenAI, LiveServerMessage, Modality } from '@google/genai';
+import { GoogleGenAI, type LiveServerMessage, Modality } from '@google/genai';
 import { WebSocketServer, WebSocket } from 'ws';
 import { verifySocketSessionToken } from '../middleware/auth.ts';
 import { SYSTEM_DOCS_CATALOG } from './systemDocsCatalog.ts';

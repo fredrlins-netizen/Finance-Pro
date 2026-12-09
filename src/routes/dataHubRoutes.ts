@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import express, { type Express } from 'express';
 import multer from 'multer';
-import { AuthRequest, requireAdmin, requireAuth } from '../middleware/auth.ts';
+import { type AuthRequest, requireAdmin, requireAuth } from '../middleware/auth.ts';
 import {
   DATA_HUB_ENTITIES,
   DATA_HUB_PACKAGES,

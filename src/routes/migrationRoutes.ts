@@ -13,7 +13,7 @@ import {
   vaultMigrationBatches,
   vaultMigrationItems,
 } from '../db/schema.ts';
-import { AuthRequest, requireAdmin, requireAuth } from '../middleware/auth.ts';
+import { type AuthRequest, requireAdmin, requireAuth } from '../middleware/auth.ts';
 import { parsePositiveIntId, sanitizeErrorMessage } from '../utils/validation.ts';
 import { resolveTrustedPublicOrigin } from '../utils/networkSecurity.ts';
 import {

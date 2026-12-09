@@ -44,7 +44,7 @@ import {
 import {
   DATA_HUB_ENTITIES,
   DATA_HUB_PACKAGES,
-  DataHubEntityLayout,
+  type DataHubEntityLayout,
   getEntityLayout,
   getPackageLayout,
   TIER_LABELS,

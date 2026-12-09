@@ -36,7 +36,7 @@ import {
   workSchedules,
 } from '../db/schema.ts';
 import { ensureCommonCadastrosSeed, ensureInitialSeed } from '../db/seed.ts';
-import { AuthRequest, getAllowedUnitIds, hashPassword, isUnitPermitted, requireAdmin, requireAuth, requireModule } from '../middleware/auth.ts';
+import { type AuthRequest, getAllowedUnitIds, hashPassword, isUnitPermitted, requireAdmin, requireAuth, requireModule } from '../middleware/auth.ts';
 import { markManualAuditLogged } from '../utils/auditContext.ts';
 import { computeRecordDiff } from '../utils/auditDiff.ts';
 import { parsePositiveIntArray, parsePositiveIntId, sanitizeErrorMessage } from '../utils/validation.ts';
@@ -59,7 +59,7 @@ import {
   getUazapiInstanceStatus,
   getUazapiWebhookSecret,
   registerUazapiWebhook,
-  UazapiCredentials,
+  type UazapiCredentials,
 } from '../services/uazapi.ts';
 import {
   getGotalkPersistedCredentialsSummary,

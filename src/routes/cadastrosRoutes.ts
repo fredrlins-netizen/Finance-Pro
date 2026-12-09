@@ -27,7 +27,7 @@ import {
   units,
 } from '../db/schema.ts';
 import { ensureCommonCadastrosSeed } from '../db/seed.ts';
-import { AuthRequest, getAllowedUnitIds, isUnitPermitted, requireAnyModule, requireAuth } from '../middleware/auth.ts';
+import { type AuthRequest, getAllowedUnitIds, isUnitPermitted, requireAnyModule, requireAuth } from '../middleware/auth.ts';
 import { syncClientLegalAndEscavadorStatus } from '../services/legalSync.ts';
 import { getEntityTypeAliases, normalizeAuditLogRecord } from '../utils/auditDiff.ts';
 import { parsePositiveIntId, sanitizeErrorMessage } from '../utils/validation.ts';

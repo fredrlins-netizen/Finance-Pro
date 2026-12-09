@@ -18,11 +18,11 @@ import {
   whatsappThreads,
 } from '../db/schema.ts';
 import { ensureCommonCadastrosSeed, ensureInitialSeed } from '../db/seed.ts';
-import { AuthRequest, getAllowedUnitIds, isUnitPermitted, requireAuth, requireModule } from '../middleware/auth.ts';
+import { type AuthRequest, getAllowedUnitIds, isUnitPermitted, requireAuth, requireModule } from '../middleware/auth.ts';
 import { parsePositiveIntId, sanitizeErrorMessage } from '../utils/validation.ts';
 import { normalizePhone, phonesMatchBR, sendGotalkMessage, toPlus55UnmaskedPhone } from '../services/gotalk.ts';
 import { dispatchIviSectorNotification } from '../services/internalMessaging.ts';
-import { sendUazapiText, UazapiCredentials, type UazapiSendResult } from '../services/uazapi.ts';
+import { sendUazapiText, type UazapiCredentials, type UazapiSendResult } from '../services/uazapi.ts';
 import type { ScheduleConfig, ScheduleStatusColors } from '../types.ts';
 
 const DEFAULT_STATUS_COLORS: ScheduleStatusColors = {

@@ -8,7 +8,6 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import crypto from 'node:crypto';
 import multer from 'multer';
 import { WebSocketServer, WebSocket } from 'ws';
-import { createServer as createViteServer } from 'vite';
 import { db, isTransientSqlError, pool, probeDatabaseHealth } from './src/db/index.ts';
 import {
   units,
@@ -64,7 +63,7 @@ import { registerFinancialRoutes } from './src/routes/financialRoutes.ts';
 import { registerAuditRoutes } from './src/routes/auditRoutes.ts';
 import { registerCollectionRoutes } from './src/routes/collectionRoutes.ts';
 import { registerCollectionTasksRoutes } from './src/routes/collectionTasksRoutes.ts';
-import { registerNegotiationsRoutes } from './src/routes/negotiationsRoutes.ts';
+import { ensureNegotiationsEnrichedSeed, registerNegotiationsRoutes } from './src/routes/negotiationsRoutes.ts';
 import { registerManagerialRoutes } from './src/routes/managerialRoutes.ts';
 import { registerFormsRoutes } from './src/routes/formsRoutes.ts';
 import { registerReportsRoutes } from './src/routes/reportsRoutes.ts';
@@ -97,7 +96,7 @@ import {
 import { syncClientLegalAndEscavadorStatus } from './src/services/legalSync.ts';
 import { createIviLiveWebSocketServer } from './src/services/iviLiveBridge.ts';
 import {
-  AuthRequest,
+  type AuthRequest,
   checkUserScheduleWindow,
   getAllowedUnitIds,
   hashPassword,
@@ -193,7 +192,7 @@ import {
   sendUazapiText,
   setUazapiWatchdogRunning,
   terminateUazapiCall,
-  UazapiCredentials,
+  type UazapiCredentials,
   type UazapiSendResult,
 } from './src/services/uazapi.ts';
 import { isMatonConfigured, sendPasswordResetEmailViaMaton } from './src/services/matonEmail.ts';
@@ -555,13 +554,22 @@ async function ensureSqlHostProxySocket(force = false): Promise<void> {
 }
 
 async function startServer() {
-  await ensureSqlHostProxySocket(true);
-  await ensureSecuritySchemaAndAutoAudit().catch((err) => {
-    console.warn('Startup schema ensure warning:', err instanceof Error ? err.message : err);
+  let startupInitCompleted = false;
+  const startupInitPromise = (async () => {
+    await ensureSqlHostProxySocket(true);
+    await ensureSecuritySchemaAndAutoAudit().catch((err) => {
+      console.warn('Startup schema ensure warning:', err instanceof Error ? err.message : err);
+    });
+    await hydrateMessagingConfigsFromDb().catch((err) => {
+      console.warn('Startup messaging config hydrate warning:', err instanceof Error ? err.message : err);
+    });
+  })().finally(() => {
+    startupInitCompleted = true;
   });
-  await hydrateMessagingConfigsFromDb();
+
   const app = express();
   app.disable('x-powered-by');
+  app.set('trust proxy', 1);
 
   const server = http.createServer(app);
   const wss = new WebSocketServer({ noServer: true });
@@ -675,6 +683,9 @@ async function startServer() {
 
   app.use('/api', async (req, _res, next) => {
     if (req.path === '/health' || req.path === '/auth/captcha') return next();
+    if (!startupInitCompleted) {
+      await startupInitPromise;
+    }
     if (
       !sqlProxyChild ||
       sqlProxyChild.exitCode !== null ||
@@ -13049,14 +13060,27 @@ async function startServer() {
   registerBackupRoutes(app, broadcast);
   registerTrainingDocsRoutes(app);
   registerSantanderRoutes(app, broadcast);
-  startBackupScheduler(broadcast, ensureSqlHostProxySocket);
-  startUazapiWatchdogPoller();
-  setTimeout(() => {
-    void runRenajudAutoSweepCycle({ forceAll: false, actorName: 'Ivi IA (Agendamento Unidade)' });
-  }, 25_000);
-  setInterval(() => {
-    void runRenajudAutoSweepCycle({ forceAll: false, actorName: 'Ivi IA (Agendamento Unidade)' });
-  }, 10 * 60 * 1000);
+  void startupInitPromise.then(() => {
+    startBackupScheduler(broadcast, ensureSqlHostProxySocket);
+    startUazapiWatchdogPoller();
+    setTimeout(() => {
+      void runRenajudAutoSweepCycle({ forceAll: false, actorName: 'Ivi IA (Agendamento Unidade)' });
+    }, 25_000);
+    setInterval(() => {
+      void runRenajudAutoSweepCycle({ forceAll: false, actorName: 'Ivi IA (Agendamento Unidade)' });
+    }, 10 * 60 * 1000);
+
+    // Non-blocking seed & FEBRABAN catalog sync on startup
+    ensureCommonCadastrosSeed()
+      .then(() =>
+        Promise.all([
+          ensureNegotiationsEnrichedSeed(),
+          syncFebrabanBanksFromBrasilApi(),
+          ensureSystemModuleDocsSeed(),
+        ])
+      )
+      .catch(() => {});
+  });
 
   // Garante resposta JSON em qualquer rota /api inexistente ou erro de middleware (nunca HTML <!doctype>)
   app.use('/api', (_req, res) => {
@@ -13080,13 +13104,18 @@ async function startServer() {
     return next(err);
   });
 
-  // Non-blocking seed & FEBRABAN catalog sync on startup
-  ensureCommonCadastrosSeed()
-    .then(() => Promise.all([syncFebrabanBanksFromBrasilApi(), ensureSystemModuleDocsSeed()]))
-    .catch(() => {});
-
   // Vite dev middleware or static dist serving
-  if (process.env.NODE_ENV !== 'production') {
+  const isDevRunner =
+    process.env.npm_lifecycle_event === 'dev' ||
+    process.execArgv.some((arg) => arg.includes('tsx')) ||
+    process.argv.some((arg) => arg.includes('tsx'));
+  const distPath = path.resolve(process.cwd(), 'dist');
+  const indexHtmlPath = path.join(distPath, 'index.html');
+  const hasBuiltDist = fs.existsSync(indexHtmlPath);
+  const useViteDev = process.env.NODE_ENV !== 'production' && (isDevRunner || !hasBuiltDist);
+
+  if (useViteDev) {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
@@ -13097,10 +13126,12 @@ async function startServer() {
     });
     app.use(vite.middlewares);
   } else {
-    const distPath = path.resolve(process.cwd(), 'dist');
     app.use(express.static(distPath));
     app.get('*', (_req, res) => {
-      res.sendFile(path.join(distPath, 'index.html'));
+      if (!fs.existsSync(indexHtmlPath)) {
+        return res.status(503).send('Application build artifacts not found.');
+      }
+      return res.sendFile(indexHtmlPath);
     });
   }
 
@@ -13108,8 +13139,9 @@ async function startServer() {
   server.headersTimeout = 66_000;
   server.requestTimeout = 300_000;
 
-  server.listen(3000, '0.0.0.0', () => {
-    console.log('FinancePro Assessoria server running on http://0.0.0.0:3000');
+  const listenPort = Number(process.env.PORT) || 3000;
+  server.listen(listenPort, '0.0.0.0', () => {
+    console.log(`FinancePro Assessoria server running on http://0.0.0.0:${listenPort}`);
   });
 }
 

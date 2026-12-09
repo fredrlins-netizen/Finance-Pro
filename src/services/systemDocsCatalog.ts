@@ -2,9 +2,9 @@ import { eq, sql } from 'drizzle-orm';
 import { db } from '../db/index.ts';
 import {
   iviKnowledgeArticles,
-  SystemDocFieldDef,
-  SystemDocIntegrationDef,
-  SystemDocTrainingStep,
+  type SystemDocFieldDef,
+  type SystemDocIntegrationDef,
+  type SystemDocTrainingStep,
   systemModuleDocs,
   systemSettings,
 } from '../db/schema.ts';

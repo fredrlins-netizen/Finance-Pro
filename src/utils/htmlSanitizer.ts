@@ -1,4 +1,4 @@
-import { FORBIDDEN_OBJECT_KEYS } from './validation.js';
+import { FORBIDDEN_OBJECT_KEYS } from './validation.ts';
 
 const STRIP_WITH_CONTENT_TAGS = new Set([
   'script',

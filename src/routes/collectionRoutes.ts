@@ -43,7 +43,7 @@ import { ensureSantanderPixRuntimeSchema } from '../services/santander.ts';
 import { ensureCommonCadastrosSeed, ensureInitialSeed } from '../db/seed.ts';
 import { dispatchIviSectorNotification } from '../services/internalMessaging.ts';
 import {
-  AuthRequest,
+  type AuthRequest,
   getAllowedUnitIds,
   isUnitPermitted,
   requireAnyModule,

@@ -3,7 +3,7 @@ import { asc, desc, eq } from 'drizzle-orm';
 import multer from 'multer';
 import { db } from '../db/index.ts';
 import { auditLogs, backupExecutions, backupSchedules } from '../db/schema.ts';
-import { AuthRequest, requireAdmin, requireAuth } from '../middleware/auth.ts';
+import { type AuthRequest, requireAdmin, requireAuth } from '../middleware/auth.ts';
 import { getBucketObjectBuffer } from '../services/bucketStorage.ts';
 import {
   computeNextRunAt,

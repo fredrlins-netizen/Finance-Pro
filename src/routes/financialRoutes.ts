@@ -27,7 +27,7 @@ import {
 } from '../db/schema.ts';
 import { ensureInitialSeed } from '../db/seed.ts';
 import {
-  AuthRequest,
+  type AuthRequest,
   getAllowedUnitIds,
   isUnitPermitted,
   requireAnyModule,

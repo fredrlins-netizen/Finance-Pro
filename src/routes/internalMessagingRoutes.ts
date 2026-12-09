@@ -1,13 +1,13 @@
-import { Express, Response } from 'express';
+import type { Express, Response } from 'express';
 import { desc, eq, inArray } from 'drizzle-orm';
 import { db } from '../db/index.ts';
 import { auditLogs, internalMessages, units, userGroups, users } from '../db/schema.ts';
-import { AuthRequest, getAllowedUnitIds, isUnitPermitted, requireAuth } from '../middleware/auth.ts';
+import { type AuthRequest, getAllowedUnitIds, isUnitPermitted, requireAuth } from '../middleware/auth.ts';
 import {
   getSectorMeta,
   normalizeSectorKey,
   SECTOR_CATALOG,
-  SectorKey,
+  type SectorKey,
 } from '../services/internalMessaging.ts';
 
 function sanitizeError(err: unknown, fallback: string): string {

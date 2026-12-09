@@ -2,9 +2,9 @@ import crypto from 'node:crypto';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import { db } from '../db/index.ts';
 import {
-  CustomFormField,
-  CustomFormSettings,
-  IviChecklistVerificationItem,
+  type CustomFormField,
+  type CustomFormSettings,
+  type IviChecklistVerificationItem,
   iviAudioCache,
   iviKnowledgeArticles,
   systemModuleDocs,

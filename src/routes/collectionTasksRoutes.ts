@@ -19,7 +19,7 @@ import {
   type TaskTimerPauseEntry,
 } from '../db/schema.ts';
 import {
-  AuthRequest,
+  type AuthRequest,
   getAllowedUnitIds,
   isUnitPermitted,
   requireAuth,

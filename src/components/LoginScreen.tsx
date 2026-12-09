@@ -62,20 +62,37 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
   const [mathAnswer, setMathAnswer] = useState('');
   const [selectedTiles, setSelectedTiles] = useState<string[]>([]);
   const [captcha, setCaptcha] = useState<CaptchaData | null>(null);
+  const [captchaLoading, setCaptchaLoading] = useState(true);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [forgotMode, setForgotMode] = useState(false);
   const [forgotInfo, setForgotInfo] = useState('');
   const [fetchedBranding, setFetchedBranding] = useState<PortalBrandingConfig | null>(null);
 
-  const loadCaptcha = async () => {
+  const loadCaptcha = async (attempt = 0) => {
+    setCaptchaLoading(true);
     try {
-      const res = await fetch('/api/auth/captcha');
+      const res = await fetch('/api/auth/captcha', { cache: 'no-store' });
+      if ((res.status === 502 || res.status === 503 || res.status === 504) && attempt < 3) {
+        setTimeout(() => {
+          void loadCaptcha(attempt + 1);
+        }, 900 * (attempt + 1));
+        return;
+      }
       const data = await parseJsonResponse<CaptchaData>(res, 'Falha ao carregar desafio de segurança.');
       setCaptcha(data);
       setSelectedTiles([]);
       setMathAnswer('');
+      setError((prev) => (prev.startsWith('Falha ao carregar desafio') ? '' : prev));
+      setCaptchaLoading(false);
     } catch {
+      if (attempt < 2) {
+        setTimeout(() => {
+          void loadCaptcha(attempt + 1);
+        }, 900 * (attempt + 1));
+        return;
+      }
+      setCaptchaLoading(false);
       setError('Falha ao carregar desafio de segurança.');
     }
   };
@@ -333,7 +350,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
               </div>
 
               {/* Dual CAPTCHA Block */}
-              {captcha && (
+              {captcha ? (
                 <div className="rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800/60 p-4 space-y-4">
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-xs font-semibold text-slate-700 dark:text-slate-200">
@@ -341,10 +358,11 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                     </span>
                     <button
                       type="button"
-                      onClick={loadCaptcha}
-                      className="inline-flex items-center gap-1 text-xs font-medium text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white"
+                      onClick={() => void loadCaptcha(0)}
+                      disabled={captchaLoading}
+                      className="inline-flex items-center gap-1 text-xs font-medium text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white disabled:opacity-50"
                     >
-                      <RefreshCw className="w-3.5 h-3.5" />
+                      <RefreshCw className={`w-3.5 h-3.5 ${captchaLoading ? 'animate-spin' : ''}`} />
                       Atualizar
                     </button>
                   </div>
@@ -390,6 +408,23 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                       })}
                     </div>
                   </div>
+                </div>
+              ) : (
+                <div className="rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800/60 p-4 flex items-center justify-between gap-3">
+                  <div className="text-xs text-slate-600 dark:text-slate-300">
+                    {captchaLoading
+                      ? 'Carregando desafio de segurança (CAPTCHA)...'
+                      : 'Desafio de segurança indisponível no momento. Clique para tentar novamente.'}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void loadCaptcha(0)}
+                    disabled={captchaLoading}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50 shrink-0"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${captchaLoading ? 'animate-spin' : ''}`} />
+                    {captchaLoading ? 'Carregando...' : 'Recarregar CAPTCHA'}
+                  </button>
                 </div>
               )}
 

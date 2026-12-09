@@ -1,7 +1,7 @@
 import type { Express, Response } from 'express';
 import multer from 'multer';
 import { eq, desc, asc, inArray, and, or, isNull } from 'drizzle-orm';
-import { db } from '../db/index.js';
+import { db } from '../db/index.ts';
 import {
   negotiations,
   negotiationGoals,
@@ -29,17 +29,17 @@ import {
   auditLogs,
   type NegotiationContactItem,
   type NegotiationProposalItem,
-} from '../db/schema.js';
-import { AuthRequest, requireAuth, requireModule } from '../middleware/auth.js';
-import { parsePositiveIntId, parseSafeDate, sanitizeErrorMessage } from '../utils/validation.js';
+} from '../db/schema.ts';
+import { type AuthRequest, requireAuth, requireModule } from '../middleware/auth.ts';
+import { parsePositiveIntId, parseSafeDate, sanitizeErrorMessage } from '../utils/validation.ts';
 import {
   iviAnalyzeNegotiationAdvisor,
   iviAskNegotiationCopilot,
   iviTranscribeAudioNote,
   type NegotiationAdvisorContextInput,
-} from '../services/ivi.js';
-import { dispatchIviSectorNotification } from '../services/internalMessaging.js';
-import { isProductionModeLocked } from '../services/productionModeService.js';
+} from '../services/ivi.ts';
+import { dispatchIviSectorNotification } from '../services/internalMessaging.ts';
+import { isProductionModeLocked } from '../services/productionModeService.ts';
 import {
   isGotalkConfigured,
   phonesMatchBR,
@@ -48,18 +48,18 @@ import {
   sendGotalkMessage,
   sendGotalkTemplateByName,
   toPlus55UnmaskedPhone,
-} from '../services/gotalk.js';
+} from '../services/gotalk.ts';
 import {
   sendUazapiMedia,
   sendUazapiText,
   type UazapiCredentials,
   type UazapiSendResult,
-} from '../services/uazapi.js';
+} from '../services/uazapi.ts';
 import {
   putBucketObject,
   sanitizeFileName,
   validateUploadFile,
-} from '../services/bucketStorage.js';
+} from '../services/bucketStorage.ts';
 
 export interface NegotiationsRoutesDeps {
   broadcast: (event: string, payload: unknown) => void;
@@ -185,7 +185,7 @@ function isUnitPermitted(req: AuthRequest, unitId: number | null | undefined): b
   return allowed.includes(unitId) || req.activeUnitId === unitId;
 }
 
-async function ensureNegotiationsEnrichedSeed() {
+export async function ensureNegotiationsEnrichedSeed() {
   if (await isProductionModeLocked()) {
     seedCompleted = true;
     return;
@@ -509,6 +509,7 @@ async function ensureNegotiationsEnrichedSeed() {
       }
       seedCompleted = true;
     } catch (err) {
+      seedEnrichmentPromise = null;
       console.warn('ensureNegotiationsEnrichedSeed warning:', err);
     }
   })();
@@ -516,7 +517,6 @@ async function ensureNegotiationsEnrichedSeed() {
 }
 
 export function registerNegotiationsRoutes(app: Express, deps: NegotiationsRoutesDeps) {
-  void ensureNegotiationsEnrichedSeed();
 
   // Scoped bootstrap cache keyed by user permission scope
   const bootstrapCache = new Map<string, { payload: unknown; expiresAt: number }>();

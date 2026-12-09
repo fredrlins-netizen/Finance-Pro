@@ -9,7 +9,7 @@ import {
   folderPermissionRules,
   units,
 } from '../db/schema.ts';
-import { AuthRequest, getAllowedUnitIds, isUnitPermitted, requireAdmin, requireAuth } from '../middleware/auth.ts';
+import { type AuthRequest, getAllowedUnitIds, isUnitPermitted, requireAdmin, requireAuth } from '../middleware/auth.ts';
 import { parsePositiveIntId, sanitizeErrorMessage } from '../utils/validation.ts';
 import {
   putBucketObject,

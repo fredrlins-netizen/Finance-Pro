@@ -13,7 +13,7 @@ import {
   units,
 } from '../db/schema.ts';
 import {
-  AuthRequest,
+  type AuthRequest,
   getAllowedUnitIds,
   isUnitPermitted,
   requireAnyModule,

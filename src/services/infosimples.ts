@@ -1,6 +1,6 @@
 import { eq } from 'drizzle-orm';
 import { db } from '../db/index.ts';
-import { SenatranPossuidorSnapshot, systemSettings } from '../db/schema.ts';
+import { type SenatranPossuidorSnapshot, systemSettings } from '../db/schema.ts';
 import { decryptUazapiToken, encryptUazapiToken } from './uazapi.ts';
 
 export const INFOSIMPLES_SETTINGS_KEY = 'infosimples_senatran_config';

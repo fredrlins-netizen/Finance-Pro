@@ -12,8 +12,8 @@ import {
   financialTitles,
   internalMessages,
   iviAuditDecisionsCache,
-  IviAuditAnalysisSnapshot,
-  IviChecklistVerificationItem,
+  type IviAuditAnalysisSnapshot,
+  type IviChecklistVerificationItem,
   legalMovements,
   legalProcesses,
   negotiations,
@@ -21,7 +21,7 @@ import {
   recalcScenarios,
   units,
 } from '../db/schema.ts';
-import { AuthRequest, getAllowedUnitIds, isUnitPermitted, requireAuth, requireModule } from '../middleware/auth.ts';
+import { type AuthRequest, getAllowedUnitIds, isUnitPermitted, requireAuth, requireModule } from '../middleware/auth.ts';
 import { dispatchIviSectorNotification } from '../services/internalMessaging.ts';
 import { getBucketObjectBuffer } from '../services/bucketStorage.ts';
 import { evaluateDocumentAccess, loadFolderRulesForUser } from '../services/documentAccessService.ts';

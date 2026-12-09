@@ -1,4 +1,4 @@
-import { Express } from 'express';
+import type { Express } from 'express';
 import { and, asc, desc, eq, sql } from 'drizzle-orm';
 import { db } from '../db/index.ts';
 import {
@@ -12,7 +12,7 @@ import {
   type SystemDocTrainingStep,
   type TrainingQaHistoryEntry,
 } from '../db/schema.ts';
-import { AuthRequest, requireAdmin, requireAuth } from '../middleware/auth.ts';
+import { type AuthRequest, requireAdmin, requireAuth } from '../middleware/auth.ts';
 import { ensureSystemModuleDocsSeed } from '../services/systemDocsCatalog.ts';
 import {
   iviAnswerFromDocumentation,

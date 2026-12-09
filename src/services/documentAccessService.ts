@@ -1,13 +1,13 @@
 import { eq } from 'drizzle-orm';
 import { db } from '../db/index.ts';
 import {
-  DocumentActionPermissionSet,
-  DocumentPermissionGroupMatrix,
-  DocumentPermissionUserOverrides,
   folderPermissionRules,
-  PermissionTriState,
+  type DocumentActionPermissionSet,
+  type DocumentPermissionGroupMatrix,
+  type DocumentPermissionUserOverrides,
+  type PermissionTriState,
 } from '../db/schema.ts';
-import { AuthRequest } from '../middleware/auth.ts';
+import type { AuthRequest } from '../middleware/auth.ts';
 
 export type DocActionKey = 'view' | 'print' | 'download' | 'edit' | 'delete';
 export type FolderRuleRow = typeof folderPermissionRules.$inferSelect;
