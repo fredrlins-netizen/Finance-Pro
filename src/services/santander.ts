@@ -28,6 +28,7 @@ import {
 import { putBucketObject, sanitizeFileName } from './bucketStorage.ts';
 import { phonesMatchBR, toPlus55UnmaskedPhone } from './gotalk.ts';
 import { decryptUazapiToken, encryptUazapiToken } from './uazapi.ts';
+import { assertSafeExternalUrl, isPrivateOrReservedIp } from '../utils/networkSecurity.ts';
 
 export const SANTANDER_BOLETO_URLS = {
   sandbox: 'https://trust-sandbox.api.santander.com.br',
@@ -77,18 +78,25 @@ export function validateSantanderOverrideUrl(rawUrl: string | null | undefined):
   if (parsed.protocol !== 'https:') {
     throw new Error('URL base da API Santander deve utilizar HTTPS.');
   }
-  const host = parsed.hostname.toLowerCase();
+  if (parsed.username || parsed.password) {
+    throw new Error('Credenciais embutidas na URL não são permitidas.');
+  }
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
   if (
+    !host ||
     host === 'localhost' ||
-    host === '127.0.0.1' ||
-    host === '0.0.0.0' ||
-    host === '::1' ||
-    host.startsWith('10.') ||
-    host.startsWith('192.168.') ||
-    host.startsWith('169.254.') ||
-    /^172\.(1[6-9]|2\d|3[0-1])\./.test(host)
+    host.endsWith('.local') ||
+    host.endsWith('.internal') ||
+    host.endsWith('.localhost') ||
+    /^\d+$/.test(host) ||
+    /^0x[0-9a-f]+$/i.test(host)
   ) {
     throw new Error('URL base customizada não pode apontar para endereço privado ou loopback.');
+  }
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(host) || host.includes(':')) {
+    if (isPrivateOrReservedIp(host)) {
+      throw new Error('URL base customizada não pode apontar para endereço IP privado ou reservado.');
+    }
   }
   return parsed.origin + parsed.pathname.replace(/\/$/, '');
 }
@@ -328,7 +336,7 @@ interface HttpCallResult {
   json: Record<string, unknown> | null;
 }
 
-function httpsMtlsRequest(params: {
+async function httpsMtlsRequest(params: {
   url: string;
   method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
   headers?: Record<string, string>;
@@ -336,8 +344,8 @@ function httpsMtlsRequest(params: {
   agent: https.Agent;
   timeoutMs?: number;
 }): Promise<HttpCallResult> {
+  const parsed = await assertSafeExternalUrl(params.url, { allowHttp: false });
   return new Promise((resolve, reject) => {
-    const parsed = new URL(params.url);
     const req = https.request(
       {
         hostname: parsed.hostname,
@@ -599,6 +607,8 @@ export async function saveSantanderConfigForAccount(params: {
 
   const boletoUrl = validateSantanderOverrideUrl(body.boletoBaseUrlOverride as string | undefined);
   const pixUrl = validateSantanderOverrideUrl(body.pixBaseUrlOverride as string | undefined);
+  if (boletoUrl) await assertSafeExternalUrl(boletoUrl, { allowHttp: false });
+  if (pixUrl) await assertSafeExternalUrl(pixUrl, { allowHttp: false });
 
   const clientSecretRaw = typeof body.clientSecret === 'string' ? body.clientSecret.trim() : '';
   const pfxBase64Raw = typeof body.pfxBase64 === 'string' ? body.pfxBase64.trim() : '';

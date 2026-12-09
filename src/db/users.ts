@@ -28,6 +28,14 @@ export async function getOrCreateUser(uid: string, email: string, name?: string)
       return existing[0];
     }
 
+    const totalUsersResult = await db.select({ count: sql<number>`count(*)::int` }).from(users);
+    const totalUsers = Number(totalUsersResult[0]?.count || 0);
+    const bootstrapEmail = String(process.env.ADMIN_BOOTSTRAP_EMAIL || '').trim().toLowerCase();
+
+    if (totalUsers > 0 && (!bootstrapEmail || cleanEmail !== bootstrapEmail)) {
+      throw new Error('Usuário não autorizado ou não convidado pelo administrador corporativo.');
+    }
+
     const result = await db
       .insert(users)
       .values({

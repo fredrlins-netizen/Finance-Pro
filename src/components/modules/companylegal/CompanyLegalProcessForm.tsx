@@ -43,6 +43,7 @@ import {
   replaceTemplateVariables,
   sanitizeTemplateHtml,
 } from '../../../lib/formTemplateRenderer.ts';
+import { sanitizeHtmlDom } from '../../../lib/htmlSanitizer.ts';
 import { applyThemeToHtmlDocument, useTheme } from '../../../lib/theme.tsx';
 import {
   DossierDocumentPreviewModal,
@@ -171,13 +172,13 @@ export const CompanyLegalProcessForm: React.FC<CompanyLegalProcessFormProps> = (
   useEffect(() => {
     if (activeTab === 'NOTAS' && !htmlSourceMode) {
       if (headerEditorRef.current && showHeader) {
-        headerEditorRef.current.innerHTML = notesHeader || '';
+        headerEditorRef.current.innerHTML = sanitizeHtmlDom(notesHeader || '');
       }
       if (bodyEditorRef.current) {
-        bodyEditorRef.current.innerHTML = notesBody || '<p></p>';
+        bodyEditorRef.current.innerHTML = sanitizeHtmlDom(notesBody || '<p></p>');
       }
       if (footerEditorRef.current && showFooter) {
-        footerEditorRef.current.innerHTML = notesFooter || '';
+        footerEditorRef.current.innerHTML = sanitizeHtmlDom(notesFooter || '');
       }
     }
   }, [activeTab, htmlSourceMode, showHeader, showFooter]);
@@ -1304,6 +1305,7 @@ export const CompanyLegalProcessForm: React.FC<CompanyLegalProcessFormProps> = (
           <iframe
             ref={tplPreviewIframeRef}
             title={tplPreviewModal.title}
+            sandbox="allow-same-origin allow-modals"
             srcDoc={applyThemeToHtmlDocument(tplPreviewModal.html, theme)}
             className="w-full h-full border-0 bg-white dark:bg-slate-950"
           />

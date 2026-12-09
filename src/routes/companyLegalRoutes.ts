@@ -28,6 +28,7 @@ import {
 } from '../services/bucketStorage.ts';
 import { getEntityTypeAliases, normalizeAuditLogRecord } from '../utils/auditDiff.ts';
 import { parsePositiveIntArray, parsePositiveIntId, sanitizeErrorMessage } from '../utils/validation.ts';
+import { sanitizeHtmlServer } from '../utils/htmlSanitizer.ts';
 
 interface CompanyLegalRouteDeps {
   broadcast: (event: string, payload: unknown) => void;
@@ -578,9 +579,9 @@ export function registerCompanyLegalRoutes(app: Express, deps: CompanyLegalRoute
             riskLevel: String(body.riskLevel || 'MEDIO'),
             distributionDate: String(body.distributionDate || ''),
             lastMovementDate: String(body.lastMovementDate || ''),
-            notes: String(body.notes || ''),
-            notesHeader: String(body.notesHeader || ''),
-            notesFooter: String(body.notesFooter || ''),
+            notes: sanitizeHtmlServer(String(body.notes || '')),
+            notesHeader: sanitizeHtmlServer(String(body.notesHeader || '')),
+            notesFooter: sanitizeHtmlServer(String(body.notesFooter || '')),
             tags: Array.isArray(body.tags) ? body.tags.map(String) : [],
           })
           .returning();
@@ -888,9 +889,9 @@ export function registerCompanyLegalRoutes(app: Express, deps: CompanyLegalRoute
           body.distributionDate !== undefined ? String(body.distributionDate || '') : existing.distributionDate,
         lastMovementDate:
           body.lastMovementDate !== undefined ? String(body.lastMovementDate || '') : existing.lastMovementDate,
-        notes: body.notes !== undefined ? String(body.notes || '') : existing.notes,
-        notesHeader: body.notesHeader !== undefined ? String(body.notesHeader || '') : existing.notesHeader,
-        notesFooter: body.notesFooter !== undefined ? String(body.notesFooter || '') : existing.notesFooter,
+        notes: body.notes !== undefined ? sanitizeHtmlServer(String(body.notes || '')) : existing.notes,
+        notesHeader: body.notesHeader !== undefined ? sanitizeHtmlServer(String(body.notesHeader || '')) : existing.notesHeader,
+        notesFooter: body.notesFooter !== undefined ? sanitizeHtmlServer(String(body.notesFooter || '')) : existing.notesFooter,
         tags: Array.isArray(body.tags) ? body.tags.map(String) : existing.tags,
         updatedAt: new Date(),
       };

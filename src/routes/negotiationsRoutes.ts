@@ -1677,31 +1677,39 @@ export function registerNegotiationsRoutes(app: Express, deps: NegotiationsRoute
 
       const body = req.body || {};
       const propCents = parseValueToCents(body.proposedValue);
+      if (!Number.isFinite(propCents) || propCents < 0 || propCents > 100_000_000_00) {
+        return res.status(400).json({ error: 'Valor proposto inválido ou fora do intervalo permitido.' });
+      }
       const debtCents = existing.originalDebtCents || 1;
       const calcDiscount =
         body.discountPercentage !== undefined && String(body.discountPercentage).trim() !== ''
-          ? String(body.discountPercentage)
+          ? String(Math.max(0, Math.min(99.9, Number(body.discountPercentage) || 0)))
           : Math.max(0, Math.min(99, Math.round((1 - propCents / debtCents) * 100))).toFixed(1);
 
-      const installments = Math.max(1, Number(body.installments || 1));
-      const entryCents = parseValueToCents(body.entryValue || '0');
+      const installments = Math.min(600, Math.max(1, Math.floor(Number(body.installments || 1) || 1)));
+      const entryCents = Math.max(0, Math.min(propCents, parseValueToCents(body.entryValue || '0')));
       const remainingCents = Math.max(0, propCents - entryCents);
       const installmentCents = Math.round(remainingCents / installments);
 
+      const ALLOWED_PROPOSAL_ORIGINS = new Set(['NOSSA_PROPOSTA', 'CONTRAPROPOSTA_BANCO', 'PROPOSTA_BANCO', 'CLIENTE']);
+      const ALLOWED_PROPOSAL_STATUSES = new Set(['AGUARDANDO', 'EM_ANALISE', 'CONTRAPROPOSTA', 'ACEITA', 'RECUSADA', 'CANCELADA']);
+      const rawOrigin = String(body.origin || 'NOSSA_PROPOSTA').toUpperCase();
+      const rawProposalStatus = String(body.status || 'AGUARDANDO').toUpperCase();
+
       const newProposal: NegotiationProposalItem = {
         id: Date.now(),
-        date: body.date || new Date().toISOString().slice(0, 10),
-        origin: body.origin || 'NOSSA_PROPOSTA',
+        date: String(body.date || new Date().toISOString().slice(0, 10)).slice(0, 20),
+        origin: ALLOWED_PROPOSAL_ORIGINS.has(rawOrigin) ? (rawOrigin as NegotiationProposalItem['origin']) : 'NOSSA_PROPOSTA',
         proposedValue: centsToDecimalString(propCents),
         proposedValueCents: propCents,
         discountPercentage: calcDiscount,
         installments,
         installmentValue: body.installmentValue || centsToDecimalString(installmentCents),
         entryValue: centsToDecimalString(entryCents),
-        status: body.status || 'AGUARDANDO',
+        status: ALLOWED_PROPOSAL_STATUSES.has(rawProposalStatus) ? (rawProposalStatus as NegotiationProposalItem['status']) : 'AGUARDANDO',
         bankContactId: body.bankContactId ? Number(body.bankContactId) : existing.selectedBankContactId || null,
-        bankContactName: body.bankContactName || '',
-        notes: body.notes || '',
+        bankContactName: String(body.bankContactName || '').slice(0, 160),
+        notes: String(body.notes || '').slice(0, 4000),
       };
 
       const proposals = [...(existing.proposalsJson || []), newProposal];
@@ -1765,26 +1773,35 @@ export function registerNegotiationsRoutes(app: Express, deps: NegotiationsRoute
       const body = req.body || {};
       let acceptedProposal: NegotiationProposalItem | null = null;
 
+      const ALLOWED_PROPOSAL_ORIGINS_UPD = new Set(['NOSSA_PROPOSTA', 'CONTRAPROPOSTA_BANCO', 'PROPOSTA_BANCO', 'CLIENTE']);
+      const ALLOWED_PROPOSAL_STATUSES_UPD = new Set(['AGUARDANDO', 'EM_ANALISE', 'CONTRAPROPOSTA', 'ACEITA', 'RECUSADA', 'CANCELADA']);
+
       const proposals = existingProposals.map((p) => {
         if (p.id !== pid) return p;
         const propCents =
           body.proposedValue !== undefined
-            ? parseValueToCents(body.proposedValue)
+            ? Math.max(0, Math.min(100_000_000_00, parseValueToCents(body.proposedValue)))
             : p.proposedValueCents || parseValueToCents(p.proposedValue);
+        const nextOriginRaw = body.origin !== undefined ? String(body.origin).toUpperCase() : p.origin;
+        const nextStatusRaw = body.status !== undefined ? String(body.status).toUpperCase() : p.status;
+        const nextInstallments =
+          body.installments !== undefined
+            ? Math.min(600, Math.max(1, Math.floor(Number(body.installments) || 1)))
+            : p.installments;
         const updatedProp: NegotiationProposalItem = {
           ...p,
-          date: body.date ?? p.date,
-          origin: body.origin ?? p.origin,
+          date: body.date !== undefined ? String(body.date).slice(0, 20) : p.date,
+          origin: ALLOWED_PROPOSAL_ORIGINS_UPD.has(nextOriginRaw) ? (nextOriginRaw as NegotiationProposalItem['origin']) : p.origin,
           proposedValue: body.proposedValue !== undefined ? centsToDecimalString(propCents) : p.proposedValue,
           proposedValueCents: propCents,
           discountPercentage: body.discountPercentage ?? p.discountPercentage,
-          installments: body.installments !== undefined ? Number(body.installments) : p.installments,
+          installments: nextInstallments,
           installmentValue: body.installmentValue ?? p.installmentValue,
           entryValue: body.entryValue ?? p.entryValue,
-          status: body.status ?? p.status,
+          status: ALLOWED_PROPOSAL_STATUSES_UPD.has(nextStatusRaw) ? (nextStatusRaw as NegotiationProposalItem['status']) : p.status,
           bankContactId: body.bankContactId !== undefined ? body.bankContactId : p.bankContactId,
-          bankContactName: body.bankContactName !== undefined ? body.bankContactName : p.bankContactName,
-          notes: body.notes ?? p.notes,
+          bankContactName: body.bankContactName !== undefined ? String(body.bankContactName).slice(0, 160) : p.bankContactName,
+          notes: body.notes !== undefined ? String(body.notes).slice(0, 4000) : p.notes,
         };
         if (updatedProp.status === 'ACEITA') {
           acceptedProposal = updatedProp;
@@ -3028,8 +3045,12 @@ export function registerNegotiationsRoutes(app: Express, deps: NegotiationsRoute
       if (!existing) return res.status(404).json({ error: 'Oportunidade não encontrada.' });
       if (!isUnitPermitted(req, existing.unitId)) return res.status(403).json({ error: 'Unidade não autorizada.' });
 
-      const stage = String(req.body?.stage || 'TRIAGEM').toUpperCase();
-      const lossReason = req.body?.lossReason !== undefined ? req.body.lossReason : undefined;
+      const ALLOWED_PIPELINE_STAGES = new Set(['TRIAGEM', 'PROPOSTA', 'AGUARDANDO_BANCO', 'FECHADO', 'PERDIDO']);
+      const stage = String(req.body?.stage || 'TRIAGEM').trim().toUpperCase();
+      if (!ALLOWED_PIPELINE_STAGES.has(stage)) {
+        return res.status(400).json({ error: 'Etapa do pipeline inválida.' });
+      }
+      const lossReason = req.body?.lossReason !== undefined ? String(req.body.lossReason || '').slice(0, 1000) : undefined;
 
       const [updated] = await db
         .update(commercialDeals)

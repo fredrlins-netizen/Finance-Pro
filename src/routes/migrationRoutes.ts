@@ -15,6 +15,7 @@ import {
 } from '../db/schema.ts';
 import { AuthRequest, requireAdmin, requireAuth } from '../middleware/auth.ts';
 import { parsePositiveIntId, sanitizeErrorMessage } from '../utils/validation.ts';
+import { resolveTrustedPublicOrigin } from '../utils/networkSecurity.ts';
 import {
   canPreviewInline,
   completeR2MultipartUpload,
@@ -145,7 +146,7 @@ export function registerMigrationRoutes(
         integrativeStats,
       });
     } catch (error) {
-      res.status(500).json({ error: error instanceof Error ? error.message : 'Erro ao consultar lotes de migração.' });
+      res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao consultar lotes de migração.') });
     }
   });
 
@@ -232,7 +233,7 @@ export function registerMigrationRoutes(
         agentToken: rawToken,
       });
     } catch (error) {
-      res.status(500).json({ error: error instanceof Error ? error.message : 'Erro ao criar lote de migração.' });
+      res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao criar lote de migração.') });
     }
   });
 
@@ -286,9 +287,7 @@ export function registerMigrationRoutes(
         .set({ agentSessionTokenHash: tokenHash, tokenExpiresAt: expiresAt, updatedAt: new Date() })
         .where(eq(vaultMigrationBatches.id, batchId));
 
-      const proto = (req.headers['x-forwarded-proto'] as string) || req.protocol || 'https';
-      const host = (req.headers['x-forwarded-host'] as string) || req.get('host') || 'localhost:3000';
-      const serverUrl = `${proto}://${host}`;
+      const serverUrl = resolveTrustedPublicOrigin(req);
 
       const script = buildWindowsR2AgentScript({
         serverUrl,
@@ -302,7 +301,7 @@ export function registerMigrationRoutes(
       res.setHeader('Content-Disposition', `attachment; filename="${scriptFileName}"`);
       return res.send(script);
     } catch (error) {
-      res.status(500).json({ error: error instanceof Error ? error.message : 'Erro ao gerar script do agente.' });
+      res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao gerar script do agente.') });
     }
   });
 
@@ -338,7 +337,7 @@ export function registerMigrationRoutes(
         totalMatching: items.length,
       });
     } catch (error) {
-      res.status(500).json({ error: error instanceof Error ? error.message : 'Erro ao listar itens do lote.' });
+      res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao listar itens do lote.') });
     }
   });
 
@@ -1104,7 +1103,7 @@ export function registerMigrationRoutes(
 
       res.json({ ok: true, decisions });
     } catch (error) {
-      res.status(500).json({ error: error instanceof Error ? error.message : 'Erro no diff do manifesto.' });
+      res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro no diff do manifesto.') });
     }
   });
 
@@ -1268,7 +1267,7 @@ export function registerMigrationRoutes(
         deps.broadcast('migration:progress', { batchId });
         res.json({ ok: true, storageUri: stored.storageUri });
       } catch (error) {
-        res.status(500).json({ error: error instanceof Error ? error.message : 'Erro no upload fallback.' });
+        res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro no upload fallback.') });
       }
     }
   );
@@ -1840,7 +1839,7 @@ export function registerMigrationRoutes(
       res.setHeader('Content-Disposition', `${disposition}; filename="${safeName}"`);
       return res.send(buf);
     } catch (error) {
-      res.status(500).json({ error: error instanceof Error ? error.message : 'Erro ao resolver código integrativo.' });
+      res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao resolver código integrativo.') });
     }
   });
 

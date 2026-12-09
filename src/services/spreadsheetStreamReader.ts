@@ -3,6 +3,7 @@ import path from 'node:path';
 import readline from 'node:readline';
 import ExcelJS from 'exceljs';
 import * as XLSX from 'xlsx';
+import { isSafeObjectKey } from '../utils/validation.ts';
 
 export const SPREADSHEET_CHUNK_ROWS = 250;
 
@@ -230,16 +231,18 @@ export async function streamSpreadsheetToChunks(params: {
     rowNumber: number
   ): StreamedRowRecord | null => {
     let hasValue = false;
-    const obj: StreamedRowRecord = { __rowNumber: rowNumber };
+    const obj: StreamedRowRecord = Object.assign(Object.create(null), { __rowNumber: rowNumber });
     for (let c = 0; c < headers.length; c++) {
+      const colKey = headers[c];
+      if (!isSafeObjectKey(colKey) || colKey === '__rowNumber') continue;
       const rawVal = cells[c] ?? '';
       if (!hasValue && normCellText(rawVal) !== '') {
         hasValue = true;
       }
       if (rawVal instanceof Date && !Number.isNaN(rawVal.getTime())) {
-        obj[headers[c]] = rawVal.toISOString();
+        obj[colKey] = rawVal.toISOString();
       } else {
-        obj[headers[c]] = rawVal === undefined || rawVal === null ? '' : rawVal;
+        obj[colKey] = rawVal === undefined || rawVal === null ? '' : rawVal;
       }
     }
     return hasValue ? obj : null;
@@ -568,6 +571,10 @@ async function streamWithSheetJsFallback(params: {
   writeChunkBuffer: (sheetInfo: StreamedSheetInfo, buffer: StreamedRowRecord[]) => Promise<void>;
   buildRowObj: (headers: string[], cells: unknown[], rowNumber: number) => StreamedRowRecord | null;
 }) {
+  const st = await fs.promises.stat(params.filePath);
+  if (st.size > 60 * 1024 * 1024) {
+    throw new Error('Planilha excede o limite de segurança de 60 MiB para leitura em memória.');
+  }
   const fileBuffer = await fs.promises.readFile(params.filePath);
   const wb = XLSX.read(fileBuffer, { type: 'buffer', cellDates: true, dense: true });
 

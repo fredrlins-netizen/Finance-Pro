@@ -59,6 +59,7 @@ import {
   sanitizeTemplateHtml,
   type FormMergeContext,
 } from '../../../lib/formTemplateRenderer.ts';
+import { isSafeImgSrc, sanitizeHtmlDom, sanitizeSafeLinkUrl } from '../../../lib/htmlSanitizer.ts';
 import { applyThemeToHtmlDocument, useTheme } from '../../../lib/theme.tsx';
 import {
   ensurePortalBrandingLoaded,
@@ -258,9 +259,12 @@ export const FormTemplatesManagerContainer: React.FC<FormTemplatesManagerContain
   // Sync DOM refs when opening editor or toggling code/zones
   const syncEditorDom = useCallback((h: string, b: string, f: string) => {
     window.requestAnimationFrame(() => {
-      if (headerRef.current && headerRef.current.innerHTML !== h) headerRef.current.innerHTML = h;
-      if (bodyRef.current && bodyRef.current.innerHTML !== b) bodyRef.current.innerHTML = b;
-      if (footerRef.current && footerRef.current.innerHTML !== f) footerRef.current.innerHTML = f;
+      const sh = sanitizeHtmlDom(h);
+      const sb = sanitizeHtmlDom(b);
+      const sf = sanitizeHtmlDom(f);
+      if (headerRef.current && headerRef.current.innerHTML !== sh) headerRef.current.innerHTML = sh;
+      if (bodyRef.current && bodyRef.current.innerHTML !== sb) bodyRef.current.innerHTML = sb;
+      if (footerRef.current && footerRef.current.innerHTML !== sf) footerRef.current.innerHTML = sf;
     });
   }, []);
 
@@ -350,6 +354,8 @@ export const FormTemplatesManagerContainer: React.FC<FormTemplatesManagerContain
   };
 
   const insertHtmlAtCursor = (htmlSnippet: string) => {
+    const safeSnippet = sanitizeHtmlDom(htmlSnippet);
+    if (!safeSnippet) return;
     const el = getZoneRef(activeZone) || bodyRef.current;
     if (!el) return;
     el.focus();
@@ -367,7 +373,7 @@ export const FormTemplatesManagerContainer: React.FC<FormTemplatesManagerContain
         const range = sel.getRangeAt(0);
         range.deleteContents();
         const temp = document.createElement('div');
-        temp.innerHTML = htmlSnippet;
+        temp.innerHTML = safeSnippet;
         const frag = document.createDocumentFragment();
         let lastNode: Node | null = null;
         while (temp.firstChild) {
@@ -383,10 +389,10 @@ export const FormTemplatesManagerContainer: React.FC<FormTemplatesManagerContain
           savedRangeRef.current = { zone: activeZone, range: newRange.cloneRange() };
         }
       } else {
-        el.innerHTML += htmlSnippet;
+        el.innerHTML += safeSnippet;
       }
     } else {
-      el.innerHTML += htmlSnippet;
+      el.innerHTML += safeSnippet;
     }
     handleZoneBlurOrKey(activeZone);
   };
@@ -419,16 +425,25 @@ export const FormTemplatesManagerContainer: React.FC<FormTemplatesManagerContain
   };
 
   const handleInsertLink = () => {
-    const cleanUrl = linkUrl.trim();
-    if (!cleanUrl) return;
-    const label = (linkText || cleanUrl).replace(/</g, '&lt;').replace(/>/g, '&gt;');
-    insertHtmlAtCursor(`<a href="${cleanUrl}" target="_blank" rel="noopener noreferrer">${label}</a>`);
+    const cleanUrl = sanitizeSafeLinkUrl(linkUrl);
+    if (!cleanUrl) {
+      setEditorError('URL do link inválida. Utilize apenas http://, https://, mailto: ou tel:.');
+      return;
+    }
+    const escAttr = (s: string) =>
+      s.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    const label = escAttr(linkText || cleanUrl);
+    insertHtmlAtCursor(`<a href="${escAttr(cleanUrl)}" target="_blank" rel="noopener noreferrer">${label}</a>`);
     setLinkPopoverOpen(false);
     setLinkUrl('https://');
     setLinkText('');
   };
 
   const handleUploadInlineImage = (file: File) => {
+    if (!/^image\/(png|jpeg|jpg|webp|gif)$/i.test(file.type || '')) {
+      setEditorError('Formato de imagem inválido. Utilize apenas PNG, JPG, WEBP ou GIF.');
+      return;
+    }
     if (file.size > 4 * 1024 * 1024) {
       setEditorError('Imagem muito grande para o documento HTML (máx. 4 MiB).');
       return;
@@ -436,9 +451,10 @@ export const FormTemplatesManagerContainer: React.FC<FormTemplatesManagerContain
     const reader = new FileReader();
     reader.onload = () => {
       const dataUrl = String(reader.result || '');
-      if (dataUrl) {
+      if (dataUrl && isSafeImgSrc(dataUrl)) {
+        const safeAlt = file.name.replace(/["&<>]/g, '');
         insertHtmlAtCursor(
-          `<img src="${dataUrl}" alt="${file.name.replace(/"/g, '')}" class="img-center" style="max-width: 220px; height: auto;" />`
+          `<img src="${dataUrl}" alt="${safeAlt}" class="img-center" style="max-width: 220px; height: auto;" />`
         );
       }
     };
@@ -576,7 +592,7 @@ export const FormTemplatesManagerContainer: React.FC<FormTemplatesManagerContain
         error?: string;
       }>(resp, 'Falha ao importar .docx');
 
-      const importedHtml = json.html || '<p></p>';
+      const importedHtml = sanitizeHtmlDom(json.html || '<p></p>');
       setBodyHtml(importedHtml);
       setDocxTemplate(json.docxTemplate || null);
       if (bodyRef.current) bodyRef.current.innerHTML = importedHtml;
@@ -1546,7 +1562,7 @@ export const FormTemplatesManagerContainer: React.FC<FormTemplatesManagerContain
                     if (next) {
                       setActiveZone('header');
                       window.requestAnimationFrame(() => {
-                        if (headerRef.current) headerRef.current.innerHTML = headerHtml;
+                        if (headerRef.current) headerRef.current.innerHTML = sanitizeHtmlDom(headerHtml);
                       });
                     } else if (activeZone === 'header') {
                       setActiveZone('body');
@@ -1570,7 +1586,7 @@ export const FormTemplatesManagerContainer: React.FC<FormTemplatesManagerContain
                     if (next) {
                       setActiveZone('footer');
                       window.requestAnimationFrame(() => {
-                        if (footerRef.current) footerRef.current.innerHTML = footerHtml;
+                        if (footerRef.current) footerRef.current.innerHTML = sanitizeHtmlDom(footerHtml);
                       });
                     } else if (activeZone === 'footer') {
                       setActiveZone('body');
@@ -2056,6 +2072,7 @@ export const FormTemplatesManagerContainer: React.FC<FormTemplatesManagerContain
                   <iframe
                     ref={previewIframeRef}
                     title="Pré-visualização A4"
+                    sandbox="allow-same-origin allow-modals"
                     srcDoc={applyThemeToHtmlDocument(previewHtmlDoc, theme)}
                     className="w-full h-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
                   />
@@ -2384,6 +2401,7 @@ export const FormTemplatesManagerContainer: React.FC<FormTemplatesManagerContain
               <iframe
                 ref={previewIframeRef}
                 title="Impressão A4"
+                sandbox="allow-same-origin allow-modals"
                 srcDoc={applyThemeToHtmlDocument(previewHtmlDoc, theme)}
                 className="w-full h-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
               />

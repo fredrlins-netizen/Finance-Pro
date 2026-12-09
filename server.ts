@@ -121,6 +121,11 @@ import {
   sanitizeErrorMessage,
 } from './src/utils/validation.ts';
 import {
+  assertSafeExternalUrl,
+  resolveTrustedPublicOrigin,
+  safeExternalFetch,
+} from './src/utils/networkSecurity.ts';
+import {
   getIviChainConfig,
   iviDraftCollectionMessage,
   iviRespondProspection,
@@ -210,10 +215,49 @@ const upload = multer({
   limits: { fileSize: 25 * 1024 * 1024 },
 });
 
-const CAPTCHA_SECRET = crypto
-  .createHash('sha256')
-  .update(process.env.SQL_PASSWORD || 'financepro-captcha-secret')
-  .digest('hex');
+const CAPTCHA_SECRET =
+  process.env.CAPTCHA_SECRET?.trim() ||
+  (process.env.SQL_PASSWORD?.trim()
+    ? crypto.createHash('sha256').update(process.env.SQL_PASSWORD.trim()).digest('hex')
+    : crypto.randomBytes(32).toString('hex'));
+
+const consumedCaptchaIds = new Map<string, number>();
+
+function markCaptchaConsumed(id: string, exp: number): boolean {
+  const now = Date.now();
+  if (consumedCaptchaIds.size > 5000) {
+    for (const [k, expiresAt] of consumedCaptchaIds.entries()) {
+      if (expiresAt <= now) consumedCaptchaIds.delete(k);
+    }
+  }
+  const existingExp = consumedCaptchaIds.get(id);
+  if (existingExp && existingExp > now) {
+    return false;
+  }
+  consumedCaptchaIds.set(id, exp);
+  return true;
+}
+
+const authRateBuckets = new Map<string, number[]>();
+
+function checkAuthRateLimit(key: string, maxRequests: number, windowMs: number): boolean {
+  const now = Date.now();
+  if (authRateBuckets.size > 5000) {
+    for (const [k, timestamps] of authRateBuckets.entries()) {
+      const fresh = timestamps.filter((t) => now - t < windowMs);
+      if (fresh.length === 0) authRateBuckets.delete(k);
+      else authRateBuckets.set(k, fresh);
+    }
+  }
+  const prev = (authRateBuckets.get(key) || []).filter((t) => now - t < windowMs);
+  if (prev.length >= maxRequests) {
+    authRateBuckets.set(key, prev);
+    return false;
+  }
+  prev.push(now);
+  authRateBuckets.set(key, prev);
+  return true;
+}
 
 interface CaptchaChallenge {
   id: string;
@@ -233,9 +277,9 @@ const IMAGE_CATEGORIES = [
 ];
 
 function createCaptchaChallenge(): { token: string; mathQuestion: string; imagePrompt: string; tiles: Array<{ id: string; category: string; label: string }> } {
-  const a = Math.floor(Math.random() * 14) + 4;
-  const b = Math.floor(Math.random() * 9) + 2;
-  const targetIdx = Math.floor(Math.random() * IMAGE_CATEGORIES.length);
+  const a = crypto.randomInt(4, 18);
+  const b = crypto.randomInt(2, 11);
+  const targetIdx = crypto.randomInt(0, IMAGE_CATEGORIES.length);
   const target = IMAGE_CATEGORIES[targetIdx];
   const others = IMAGE_CATEGORIES.filter((_, i) => i !== targetIdx);
 
@@ -246,7 +290,13 @@ function createCaptchaChallenge(): { token: string; mathQuestion: string; imageP
     { id: 't4', category: others[1].category, label: others[1].labels[0] },
     { id: 't5', category: others[2].category, label: others[2].labels[1] },
     { id: 't6', category: others[0].category, label: others[0].labels[2] },
-  ].sort(() => Math.random() - 0.5);
+  ];
+  for (let i = tiles.length - 1; i > 0; i--) {
+    const j = crypto.randomInt(0, i + 1);
+    const tmp = tiles[i];
+    tiles[i] = tiles[j];
+    tiles[j] = tmp;
+  }
 
   const challenge: CaptchaChallenge = {
     id: crypto.randomUUID(),
@@ -288,8 +338,11 @@ function verifyCaptchaChallenge(token: string, mathInput: string, selectedTileId
   } catch {
     return { ok: false, error: 'Token CAPTCHA corrompido.' };
   }
-  if (!challenge || typeof challenge.exp !== 'number' || challenge.exp < Date.now()) {
+  if (!challenge || !challenge.id || typeof challenge.exp !== 'number' || challenge.exp < Date.now()) {
     return { ok: false, error: 'CAPTCHA expirado. Atualize o desafio.' };
+  }
+  if (!markCaptchaConsumed(challenge.id, challenge.exp)) {
+    return { ok: false, error: 'Desafio CAPTCHA já utilizado. Solicite um novo desafio.' };
   }
   if (Number(mathInput) !== challenge.mathAnswer) {
     return { ok: false, error: 'Resposta do CAPTCHA matemático incorreta.' };
@@ -654,6 +707,12 @@ async function startServer() {
         selectedTiles: string[];
       };
 
+      const clientIp = req.ip || 'unknown';
+      const normalizedEmail = String(email || '').trim().toLowerCase();
+      if (!checkAuthRateLimit(`login:ip:${clientIp}`, 30, 60_000) || (normalizedEmail && !checkAuthRateLimit(`login:email:${normalizedEmail}`, 15, 60_000))) {
+        return res.status(429).json({ error: 'Muitas tentativas de autenticação em sequência. Aguarde 1 minuto.' });
+      }
+
       const cap = verifyCaptchaChallenge(captchaToken, mathAnswer, selectedTiles || []);
       if (!cap.ok) {
         return res.status(400).json({ error: cap.error });
@@ -683,7 +742,7 @@ async function startServer() {
         }
 
         const matchesPassword = verifyPassword(password || '', user.passwordHash);
-        const matchesTemp = Boolean(user.tempPassword && password === user.tempPassword);
+        const matchesTemp = Boolean(user.tempPassword && timingSafeEqualStr(password || '', user.tempPassword));
         if (!matchesPassword && !matchesTemp) {
           const nextAttempts = (user.failedLoginAttempts || 0) + 1;
           const lockUntil = nextAttempts >= 5 ? new Date(Date.now() + 15 * 60 * 1000) : null;
@@ -801,6 +860,10 @@ async function startServer() {
       await ensureInitialSeed();
       const { email } = req.body as { email: string };
       const cleanEmail = (email || '').trim().toLowerCase();
+      const clientIp = req.ip || 'unknown';
+      if (!checkAuthRateLimit(`forgot:ip:${clientIp}`, 10, 5 * 60_000) || (cleanEmail && !checkAuthRateLimit(`forgot:email:${cleanEmail}`, 3, 5 * 60_000))) {
+        return res.status(429).json({ error: 'Muitas solicitações de redefinição em sequência. Aguarde alguns minutos.' });
+      }
       const genericMsg =
         'Se o e-mail estiver cadastrado e ativo, substituímos a senha atual por uma senha temporária válida por 1 hora e enviamos as instruções para sua caixa de entrada. No próximo acesso será obrigatório definir uma nova senha.';
       if (!cleanEmail) {
@@ -1135,7 +1198,7 @@ async function startServer() {
   } | null> {
     if (!url || !/^https?:\/\//i.test(url)) return null;
     try {
-      const resp = await fetch(url, {
+      const resp = await safeExternalFetch(url, {
         headers: opts.headers,
         signal: AbortSignal.timeout(15000),
       });
@@ -2574,6 +2637,10 @@ async function startServer() {
       if (existing[0]) {
         return res.status(409).json({ error: `Já existe um cliente cadastrado com o CPF/CNPJ ${cpfVal}.`, client: existing[0] });
       }
+      const targetUnitId = parsePositiveIntId(b.unitId ?? req.activeUnitId ?? 1) || req.activeUnitId || 1;
+      if (!isUnitPermitted(req, targetUnitId)) {
+        return res.status(403).json({ error: 'Unidade não autorizada para cadastrar cliente.' });
+      }
       const phoneClean = (b.phone || '').replace(/\D/g, '');
       const [created] = await db
         .insert(clients)
@@ -2599,7 +2666,7 @@ async function startServer() {
           state: b.state?.trim().toUpperCase() || '',
           notes: b.notes?.trim() || '',
           clientType: b.clientType || 'titular',
-          unitId: b.unitId || req.activeUnitId || 1,
+          unitId: targetUnitId,
         })
         .returning();
       await db.insert(auditLogs).values({
@@ -2693,6 +2760,27 @@ async function startServer() {
       if (!parsedClientId || rawContractRate === null || rawBacenRate === null || rawPmt === null) {
         return res.status(400).json({ error: 'Parâmetros numéricos inválidos para recálculo.' });
       }
+      const [recalcClient] = await db
+        .select({ id: clients.id, unitId: clients.unitId })
+        .from(clients)
+        .where(eq(clients.id, parsedClientId))
+        .limit(1);
+      if (!recalcClient) {
+        return res.status(404).json({ error: 'Cliente informado para recálculo não encontrado.' });
+      }
+      if (!isUnitPermitted(req, recalcClient.unitId)) {
+        return res.status(403).json({ error: 'Unidade do cliente não autorizada para recálculo.' });
+      }
+      if (parsedAdmId) {
+        const [recalcAdm] = await db
+          .select({ id: admissions.id, unitId: admissions.unitId })
+          .from(admissions)
+          .where(eq(admissions.id, parsedAdmId))
+          .limit(1);
+        if (!recalcAdm || !isUnitPermitted(req, recalcAdm.unitId)) {
+          return res.status(403).json({ error: 'Admissão informada não encontrada ou não autorizada.' });
+        }
+      }
       const iContract = Math.max(0.001, rawContractRate / 100);
       const iBacen = Math.max(0.001, rawBacenRate / 100);
       const n = Math.max(2, Math.round(rawInst ?? 48));
@@ -2708,7 +2796,7 @@ async function startServer() {
         .values({
           clientId: parsedClientId,
           admissionId: parsedAdmId,
-          unitId: req.activeUnitId || 1,
+          unitId: recalcClient.unitId,
           contractRateMonthlyPct: String(rawContractRate),
           bacenAvgRateMonthlyPct: String(rawBacenRate),
           originalInstallmentCents: pmt,
@@ -2737,11 +2825,28 @@ async function startServer() {
         vehicleModel?: string;
         renavam?: string;
       };
+      const parsedTitularId = parsePositiveIntId(titularClientId);
+      const parsedOwnerId = parsePositiveIntId(assetOwnerClientId);
+      if (!parsedTitularId || !parsedOwnerId) {
+        return res.status(400).json({ error: 'IDs de titular e responsável pelo bem inválidos.' });
+      }
+      const linkedRows = await db
+        .select({ id: clients.id, unitId: clients.unitId })
+        .from(clients)
+        .where(inArray(clients.id, [parsedTitularId, parsedOwnerId]));
+      const titularRow = linkedRows.find((r) => r.id === parsedTitularId);
+      const ownerRow = linkedRows.find((r) => r.id === parsedOwnerId);
+      if (!titularRow || !ownerRow) {
+        return res.status(404).json({ error: 'Titular ou responsável pelo bem não encontrado.' });
+      }
+      if (!isUnitPermitted(req, titularRow.unitId) || !isUnitPermitted(req, ownerRow.unitId)) {
+        return res.status(403).json({ error: 'ACL negada: unidade não autorizada para vincular clientes.' });
+      }
       const [link] = await db
         .insert(clientAssetLinks)
         .values({
-          titularClientId,
-          assetOwnerClientId,
+          titularClientId: parsedTitularId,
+          assetOwnerClientId: parsedOwnerId,
           relationshipLabel: relationshipLabel || 'Responsável pelo Bem',
           vehiclePlate: vehiclePlate || '',
           vehicleModel: vehicleModel || '',
@@ -2820,7 +2925,21 @@ async function startServer() {
 
       const [unit] = await db.select().from(units).where(eq(units.id, targetUnitId)).limit(1);
       const computed = computeAdmissionDebtSummary(body);
-      const requestedStatus = String(body.status || 'pendente');
+      const ALLOWED_ADMISSION_STATUSES = new Set([
+        'pendente',
+        'aguardando_auditoria',
+        'rejeitada_auditoria',
+        'negociacao',
+        'aprovada',
+        'auditada',
+        'em_andamento',
+        'finalizada',
+        'concluido',
+      ]);
+      const requestedStatus = String(body.status || 'pendente').trim();
+      if (!ALLOWED_ADMISSION_STATUSES.has(requestedStatus)) {
+        return res.status(400).json({ error: 'Status de admissão inválido.' });
+      }
 
       if (
         (requestedStatus === 'aguardando_auditoria' || requestedStatus === 'aprovada') &&
@@ -2836,9 +2955,21 @@ async function startServer() {
       let titular;
       if (clientIdInput) {
         [titular] = await db.select().from(clients).where(eq(clients.id, clientIdInput)).limit(1);
+        if (!titular) {
+          return res.status(404).json({ error: 'Cliente responsável não encontrado.' });
+        }
+        if (!isUnitPermitted(req, titular.unitId)) {
+          return res.status(403).json({ error: 'Cliente responsável pertence a unidade não autorizada.' });
+        }
       }
       if (!titular && clientCpf) {
-        [titular] = await db.select().from(clients).where(eq(clients.cpfCnpj, clientCpf)).limit(1);
+        const [cpfCandidate] = await db.select().from(clients).where(eq(clients.cpfCnpj, clientCpf)).limit(1);
+        if (cpfCandidate) {
+          if (!isUnitPermitted(req, cpfCandidate.unitId)) {
+            return res.status(403).json({ error: 'CPF vinculado a cliente de unidade não autorizada.' });
+          }
+          titular = cpfCandidate;
+        }
       }
       if (!titular) {
         if (!clientFullName) {
@@ -2871,11 +3002,27 @@ async function startServer() {
         }
       }
 
-      let assetOwnerId: number | null = body.assetOwnerId ? Number(body.assetOwnerId) : null;
+      let assetOwnerId: number | null = body.assetOwnerId ? parsePositiveIntId(body.assetOwnerId) : null;
+      if (body.assetOwnerId && !assetOwnerId) {
+        return res.status(400).json({ error: 'assetOwnerId inválido.' });
+      }
+      if (assetOwnerId) {
+        const [existingOwner] = await db
+          .select({ id: clients.id, unitId: clients.unitId })
+          .from(clients)
+          .where(eq(clients.id, assetOwnerId))
+          .limit(1);
+        if (!existingOwner || !isUnitPermitted(req, existingOwner.unitId)) {
+          return res.status(403).json({ error: 'Responsável pelo bem pertence a unidade não autorizada.' });
+        }
+      }
       const assetOwnerFullName = String(body.assetOwnerFullName || '').trim();
       const assetOwnerCpf = String(body.assetOwnerCpf || '').trim();
       if (!assetOwnerId && assetOwnerFullName && assetOwnerCpf) {
         let [owner] = await db.select().from(clients).where(eq(clients.cpfCnpj, assetOwnerCpf)).limit(1);
+        if (owner && !isUnitPermitted(req, owner.unitId)) {
+          return res.status(403).json({ error: 'Responsável pelo bem pertence a unidade não autorizada.' });
+        }
         if (!owner) {
           [owner] = await db
             .insert(clients)
@@ -2921,7 +3068,7 @@ async function startServer() {
         .where(eq(admissions.series, series));
       const nextSeq = allSeriesRows.length + 1;
       const explicitContract = String(body.contractNumber || '').trim();
-      const protocolCode = `${series}-${String(nextSeq).padStart(4, '0')}-${Math.floor(10 + Math.random() * 89)}`;
+      const protocolCode = `${series}-${String(nextSeq).padStart(4, '0')}-${crypto.randomInt(10, 99)}`;
       const finalContractNumber = explicitContract || `${series}-${String(nextSeq).padStart(4, '0')}`;
 
       const installmentsCount = Math.max(2, Number(body.installmentsCount || 6));
@@ -3081,15 +3228,40 @@ async function startServer() {
         return res.json({ admission: updated });
       }
 
-      const targetUnitId = Number(body.unitId || existing.unitId);
+      const targetUnitId = parsePositiveIntId(body.unitId ?? existing.unitId);
       const bankName = String(body.bankName ?? existing.bankName).trim();
       const series = String(body.series ?? existing.series).trim().toUpperCase();
-      const clientId = Number(body.clientId ?? existing.clientId);
+      const clientId = parsePositiveIntId(body.clientId ?? existing.clientId);
       if (!clientId || !bankName || !series || !targetUnitId) {
         return res.status(400).json({ error: 'Cliente, Banco, Série e Unidade são obrigatórios.' });
       }
+      if (!isUnitPermitted(req, targetUnitId)) {
+        return res.status(403).json({ error: 'Nova unidade selecionada não autorizada.' });
+      }
+      const [targetClientRow] = await db
+        .select({ id: clients.id, unitId: clients.unitId })
+        .from(clients)
+        .where(eq(clients.id, clientId))
+        .limit(1);
+      if (!targetClientRow || !isUnitPermitted(req, targetClientRow.unitId)) {
+        return res.status(403).json({ error: 'Cliente informado pertence a unidade não autorizada.' });
+      }
 
-      const requestedStatus = String(body.status ?? existing.status);
+      const ALLOWED_ADMISSION_PATCH_STATUSES = new Set([
+        'pendente',
+        'aguardando_auditoria',
+        'rejeitada_auditoria',
+        'negociacao',
+        'aprovada',
+        'auditada',
+        'em_andamento',
+        'finalizada',
+        'concluido',
+      ]);
+      const requestedStatus = String(body.status ?? existing.status).trim();
+      if (!ALLOWED_ADMISSION_PATCH_STATUSES.has(requestedStatus)) {
+        return res.status(400).json({ error: 'Status de admissão inválido.' });
+      }
       if (requestedStatus === 'aprovada') {
         const docs = await db
           .select({ id: documentObjects.id })
@@ -3356,6 +3528,15 @@ async function startServer() {
     try {
       const id = parsePositiveIntId(req.params.id);
       if (!id) return res.status(400).json({ error: 'ID de admissão inválido.' });
+      const [admRow] = await db
+        .select({ id: admissions.id, unitId: admissions.unitId })
+        .from(admissions)
+        .where(eq(admissions.id, id))
+        .limit(1);
+      if (!admRow) return res.status(404).json({ error: 'Ficha de admissão não encontrada.' });
+      if (!isUnitPermitted(req, admRow.unitId)) {
+        return res.status(403).json({ error: 'ACL negada: histórico pertence a unidade não autorizada.' });
+      }
       const aliases = getEntityTypeAliases('admission');
       const rows = await db
         .select()
@@ -4329,7 +4510,7 @@ async function startServer() {
       res.setHeader('Content-Disposition', `attachment; filename="Admissao_${adm.contractNumber.replace(/[^a-zA-Z0-9_-]/g, '_')}.docx"`);
       res.send(outBuf);
     } catch (error) {
-      res.status(500).json({ error: error instanceof Error ? error.message : 'Erro ao exportar .docx.' });
+      res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao exportar .docx.') });
     }
   });
 
@@ -4344,12 +4525,36 @@ async function startServer() {
       };
       const file = req.file;
       if (!file) return res.status(400).json({ error: 'Nenhum arquivo enviado.' });
-      if (!clientId || !Number(clientId)) return res.status(400).json({ error: 'clientId obrigatório para indexação no bucket.' });
+      const parsedClientId = parsePositiveIntId(clientId);
+      if (!parsedClientId) return res.status(400).json({ error: 'clientId obrigatório e inválido para indexação no bucket.' });
+
+      const [clientRow] = await db
+        .select({ id: clients.id, unitId: clients.unitId })
+        .from(clients)
+        .where(eq(clients.id, parsedClientId))
+        .limit(1);
+      if (!clientRow) return res.status(404).json({ error: 'Cliente vinculado não encontrado.' });
+      if (!isUnitPermitted(req, clientRow.unitId)) {
+        return res.status(403).json({ error: 'ACL negada: unidade do cliente não autorizada.' });
+      }
+
+      if (admissionId) {
+        const parsedAdmId = parsePositiveIntId(admissionId);
+        if (!parsedAdmId) return res.status(400).json({ error: 'admissionId inválido.' });
+        const [admRow] = await db
+          .select({ id: admissions.id, unitId: admissions.unitId })
+          .from(admissions)
+          .where(eq(admissions.id, parsedAdmId))
+          .limit(1);
+        if (!admRow || !isUnitPermitted(req, admRow.unitId)) {
+          return res.status(403).json({ error: 'ACL negada: unidade da ficha não autorizada.' });
+        }
+      }
 
       const validationErr = validateUploadFile(file.originalname, file.mimetype, file.size);
       if (validationErr) return res.status(400).json({ error: validationErr });
 
-      const targetUnitId = req.activeUnitId || 1;
+      const targetUnitId = clientRow.unitId || req.activeUnitId || 1;
       const cleanUnitFolder = normalizeFolderPath(unitFolderPath || '');
       const folderRules = await loadFolderRulesForUser(targetUnitId);
       const clientDocPerms = evaluateScopePermissions({
@@ -4552,19 +4757,39 @@ async function startServer() {
       const allowedArchive = matchingArchives.find((a) => isAdmin || allowedUnits.includes(a.unitId));
       const allowedCall = matchingCallLogs.find((c) => isAdmin || allowedUnits.includes(c.unitId));
 
+      let docAccessDenied = false;
+      let permittedDoc = allowedDoc;
+      if (!isAdmin && allowedDoc) {
+        const rules = await loadFolderRulesForUser(allowedDoc.unitId);
+        const eff = evaluateDocumentAccess({
+          authUser: req.authUser!,
+          doc: allowedDoc,
+          folderRules: rules,
+          context: allowedDoc.scope === 'unit' ? 'unit_browser' : 'direct',
+        });
+        if (!eff.view) {
+          permittedDoc = undefined;
+          docAccessDenied = true;
+        }
+      }
+
       const hasAnyRecord =
         activeDocs.length > 0 || matchingArchives.length > 0 || matchingCallLogs.length > 0 || matchingMsgs.length > 0;
-      const hasAnyAllowed = Boolean(allowedDoc || allowedArchive || allowedCall || allowedMsg);
+      const hasAnyAllowed = Boolean(permittedDoc || allowedArchive || allowedCall || allowedMsg);
 
       if (!isAdmin && hasAnyRecord && !hasAnyAllowed) {
-        return res.status(403).json({ error: 'ACL negada: objeto pertencente a outra unidade.' });
+        return res.status(403).json({
+          error: docAccessDenied
+            ? 'ACL negada: acesso restrito a este documento.'
+            : 'ACL negada: objeto pertencente a outra unidade.',
+        });
       }
       if (!isAdmin && !hasAnyRecord) {
         return res.status(404).json({ error: 'Objeto não localizado no bucket.' });
       }
 
       const storageUri =
-        allowedDoc?.storageUri ||
+        permittedDoc?.storageUri ||
         allowedArchive?.storageUri ||
         allowedCall?.recordingStorageUri ||
         allowedMsg?.mediaStorageUri ||
@@ -4578,20 +4803,27 @@ async function startServer() {
       const buf = await getBucketObjectBuffer(cleanHash, storageUri);
       if (!buf) return res.status(404).json({ error: 'Objeto não localizado no bucket.' });
 
-      const mime =
-        allowedDoc?.mimeType ||
+      const rawMime =
+        permittedDoc?.mimeType ||
         allowedArchive?.mimeType ||
         allowedCall?.recordingMimeType ||
         allowedMsg?.attachmentMimeType ||
-        String(req.query.mime || 'application/octet-stream');
+        'application/octet-stream';
+      const lowerMime = String(rawMime).toLowerCase();
+      const isDangerousActiveMime =
+        lowerMime.includes('svg') ||
+        lowerMime.includes('html') ||
+        lowerMime.includes('javascript') ||
+        lowerMime.includes('xml');
+      const mime = isDangerousActiveMime ? 'application/octet-stream' : rawMime;
       const fileName = sanitizeFileName(
-        allowedDoc?.fileName ||
+        permittedDoc?.fileName ||
           allowedArchive?.fileName ||
           allowedCall?.recordingFileName ||
           allowedMsg?.attachmentName ||
           String(req.query.name || `${cleanHash}.bin`)
       );
-      const disposition = req.query.preview === '1' && canPreviewInline(mime) ? 'inline' : 'attachment';
+      const disposition = !isDangerousActiveMime && req.query.preview === '1' && canPreviewInline(mime) ? 'inline' : 'attachment';
 
       res.setHeader('Content-Type', mime);
       res.setHeader('Content-Length', String(buf.length));
@@ -9130,7 +9362,7 @@ async function startServer() {
       });
       res.json({ ok: true, synced, status });
     } catch (error) {
-      const errMsg = error instanceof Error ? error.message : 'Erro desconhecido ao autenticar na GoTalk.';
+      const errMsg = sanitizeErrorMessage(error, 'Erro desconhecido ao autenticar na GoTalk.');
       const status = getGotalkStatus();
       await db.insert(auditLogs).values({
         userId: req.authUser!.id,
@@ -9150,7 +9382,7 @@ async function startServer() {
       const results = await runGotalkPostmanParityProbe();
       res.json({ ok: true, results });
     } catch (error) {
-      res.status(500).json({ ok: false, error: error instanceof Error ? error.message : 'Erro ao validar endpoints GoTalk.' });
+      res.status(500).json({ ok: false, error: sanitizeErrorMessage(error, 'Erro ao validar endpoints GoTalk.') });
     }
   });
 
@@ -9169,7 +9401,7 @@ async function startServer() {
       });
       res.json({ ok: true, synced, status: getGotalkStatus() });
     } catch (error) {
-      const errMsg = error instanceof Error ? error.message : 'Erro ao sincronizar recursos GoTalk.';
+      const errMsg = sanitizeErrorMessage(error, 'Erro ao sincronizar recursos GoTalk.');
       res.status(400).json({ ok: false, error: errMsg, status: getGotalkStatus() });
     }
   });
@@ -9296,21 +9528,22 @@ async function startServer() {
   // Webhook Oficial GoTalk (suporta /api/integrations/gotalk/webhook e alias /api/gotalk/webhook)
   const handleGotalkWebhook = async (req: express.Request, res: express.Response) => {
     const webhookSecret = getGotalkWebhookSecret();
-    if (webhookSecret) {
-      const authHeader = req.headers.authorization;
-      const bearerToken = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : undefined;
-      const tokenHeader =
-        (req.headers['x-gotalk-token'] as string | undefined) ||
-        (req.headers['x-webhook-token'] as string | undefined) ||
-        (req.headers['x-gotalk-webhook-secret'] as string | undefined) ||
-        (req.headers['x-webhook-secret'] as string | undefined) ||
-        (req.headers['x-hub-signature'] as string | undefined) ||
-        bearerToken ||
-        (req.query.token as string | undefined) ||
-        null;
-      if (!timingSafeEqualStr(tokenHeader, webhookSecret)) {
-        return res.status(401).json({ error: 'Token webhook GoTalk inválido.' });
-      }
+    if (!webhookSecret) {
+      return res.status(401).json({ error: 'Segredo de webhook GoTalk não configurado.' });
+    }
+    const authHeader = req.headers.authorization;
+    const bearerToken = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : undefined;
+    const tokenHeader =
+      (req.headers['x-gotalk-token'] as string | undefined) ||
+      (req.headers['x-webhook-token'] as string | undefined) ||
+      (req.headers['x-gotalk-webhook-secret'] as string | undefined) ||
+      (req.headers['x-webhook-secret'] as string | undefined) ||
+      (req.headers['x-hub-signature'] as string | undefined) ||
+      bearerToken ||
+      (req.query.token as string | undefined) ||
+      null;
+    if (!timingSafeEqualStr(tokenHeader, webhookSecret)) {
+      return res.status(401).json({ error: 'Token webhook GoTalk inválido.' });
     }
 
     markGotalkWebhookReceived();
@@ -9898,6 +10131,12 @@ async function startServer() {
       const port = process.env.PORT || 3000;
       const localUrl = `http://127.0.0.1:${port}/api/integrations/gotalk/webhook`;
       const webhookSecret = getGotalkWebhookSecret();
+      if (!webhookSecret) {
+        return res.status(400).json({
+          ok: false,
+          error: 'Configure GOTALK_WEBHOOK_SECRET antes de executar o autoteste de webhook.',
+        });
+      }
       const testExtId = `selftest_${Date.now()}`;
       const testPhone = '5581999990099';
 
@@ -10010,7 +10249,7 @@ async function startServer() {
         status: getGotalkStatus(),
       });
     } catch (error) {
-      res.status(500).json({ ok: false, error: error instanceof Error ? error.message : 'Erro no autoteste do webhook.' });
+      res.status(500).json({ ok: false, error: sanitizeErrorMessage(error, 'Erro no autoteste do webhook.') });
     }
   });
 
@@ -10249,13 +10488,7 @@ async function startServer() {
   }
 
   function resolvePublicBaseUrl(req: express.Request): string {
-    const envPublic = process.env.APP_PUBLIC_URL?.trim() || process.env.APP_URL?.trim();
-    if (envPublic && !envPublic.includes('MY_APP_URL')) {
-      return envPublic.replace(/\/$/, '');
-    }
-    const proto = (req.headers['x-forwarded-proto'] as string)?.split(',')[0] || req.protocol || 'https';
-    const host = req.headers['x-forwarded-host'] || req.headers.host || 'localhost:3000';
-    return `${proto}://${host}`;
+    return resolveTrustedPublicOrigin(req);
   }
 
   app.get('/api/integrations/uazapi/status', requireAuth, async (_req: AuthRequest, res) => {
@@ -10272,7 +10505,7 @@ async function startServer() {
         ...runtime,
       });
     } catch (error) {
-      res.status(500).json({ error: error instanceof Error ? error.message : 'Erro ao consultar status UaZapi.' });
+      res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao consultar status UaZapi.') });
     }
   });
 
@@ -10381,6 +10614,7 @@ async function startServer() {
         return res.status(400).json({ error: 'Token da instância ou AdminToken UaZapi é obrigatório.' });
       }
       const resolvedServerUrl = (serverUrl || getDefaultUazapiServerUrl()).trim().replace(/\/$/, '');
+      await assertSafeExternalUrl(resolvedServerUrl, { allowHttp: false });
       const firstUnit = await db.select().from(units).orderBy(units.id).limit(1);
       const resolvedUnitId = unitId || req.activeUnitId || firstUnit[0]?.id || 1;
       const tempCreds: UazapiCredentials = { serverUrl: resolvedServerUrl, token: token.trim() };
@@ -10458,7 +10692,7 @@ async function startServer() {
         liveStatus,
       });
     } catch (error) {
-      res.status(500).json({ ok: false, error: error instanceof Error ? error.message : 'Erro ao salvar instância UaZapi.' });
+      res.status(500).json({ ok: false, error: sanitizeErrorMessage(error, 'Erro ao salvar instância UaZapi.') });
     }
   });
 
@@ -10489,7 +10723,7 @@ async function startServer() {
         instances: savedList,
       });
     } catch (error) {
-      res.status(500).json({ ok: false, error: error instanceof Error ? error.message : 'Erro ao descobrir instâncias UaZapi.' });
+      res.status(500).json({ ok: false, error: sanitizeErrorMessage(error, 'Erro ao descobrir instâncias UaZapi.') });
     }
   });
 
@@ -10548,7 +10782,7 @@ async function startServer() {
         runtime: getUazapiGlobalRuntimeState(),
       });
     } catch (error) {
-      res.status(500).json({ ok: false, error: error instanceof Error ? error.message : 'Erro ao testar UaZapi.' });
+      res.status(500).json({ ok: false, error: sanitizeErrorMessage(error, 'Erro ao testar UaZapi.') });
     }
   });
 
@@ -10571,6 +10805,7 @@ async function startServer() {
         return res.status(400).json({ ok: false, error: 'Informe o nome identificador da instância UaZapi.' });
       }
       const resolvedServerUrl = (serverUrl || getDefaultUazapiServerUrl()).trim().replace(/\/$/, '');
+      await assertSafeExternalUrl(resolvedServerUrl, { allowHttp: false });
       const created = await createUazapiInstance({
         serverUrl: resolvedServerUrl,
         adminToken,
@@ -10601,7 +10836,7 @@ async function startServer() {
 
       res.status(201).json({ ok: true, instance: saved });
     } catch (error) {
-      res.status(500).json({ ok: false, error: error instanceof Error ? error.message : 'Erro ao criar instância UaZapi.' });
+      res.status(500).json({ ok: false, error: sanitizeErrorMessage(error, 'Erro ao criar instância UaZapi.') });
     }
   });
 
@@ -10626,7 +10861,7 @@ async function startServer() {
       }
       res.status(result.ok ? 200 : 400).json(result);
     } catch (error) {
-      res.status(500).json({ ok: false, error: error instanceof Error ? error.message : 'Erro ao conectar instância UaZapi.' });
+      res.status(500).json({ ok: false, error: sanitizeErrorMessage(error, 'Erro ao conectar instância UaZapi.') });
     }
   });
 
@@ -10644,7 +10879,7 @@ async function startServer() {
       }
       res.status(result.ok ? 200 : 400).json(result);
     } catch (error) {
-      res.status(500).json({ ok: false, error: error instanceof Error ? error.message : 'Erro ao desconectar UaZapi.' });
+      res.status(500).json({ ok: false, error: sanitizeErrorMessage(error, 'Erro ao desconectar UaZapi.') });
     }
   });
 
@@ -10656,7 +10891,7 @@ async function startServer() {
       const result = await restartUazapiInstance(creds);
       res.status(result.ok ? 200 : 502).json(result);
     } catch (error) {
-      res.status(500).json({ ok: false, error: error instanceof Error ? error.message : 'Erro ao reiniciar instância UaZapi.' });
+      res.status(500).json({ ok: false, error: sanitizeErrorMessage(error, 'Erro ao reiniciar instância UaZapi.') });
     }
   });
 
@@ -10672,7 +10907,7 @@ async function startServer() {
       const checkRes = await checkUazapiWhatsappNumbers(creds, Array.isArray(phones) ? phones : []);
       res.status(checkRes.ok ? 200 : 502).json(checkRes);
     } catch (error) {
-      res.status(500).json({ ok: false, error: error instanceof Error ? error.message : 'Erro ao verificar números no UaZapi.' });
+      res.status(500).json({ ok: false, error: sanitizeErrorMessage(error, 'Erro ao verificar números no UaZapi.') });
     }
   });
 
@@ -10698,7 +10933,7 @@ async function startServer() {
       const sent = await sendUazapiMenu(creds, { phone, text, choices, footerText, type });
       res.status(sent.dispatched ? 200 : 502).json({ ok: sent.dispatched, delivery: sent });
     } catch (error) {
-      res.status(500).json({ ok: false, error: error instanceof Error ? error.message : 'Erro ao enviar menu interativo UaZapi.' });
+      res.status(500).json({ ok: false, error: sanitizeErrorMessage(error, 'Erro ao enviar menu interativo UaZapi.') });
     }
   });
 
@@ -10731,7 +10966,7 @@ async function startServer() {
         detail: reg.detail,
       });
     } catch (error) {
-      res.status(500).json({ ok: false, error: error instanceof Error ? error.message : 'Erro ao registrar webhook UaZapi.' });
+      res.status(500).json({ ok: false, error: sanitizeErrorMessage(error, 'Erro ao registrar webhook UaZapi.') });
     }
   });
 
@@ -10837,7 +11072,7 @@ async function startServer() {
 
       res.json({ ok: true, chatsFound: chats.length, threadsSynced, messagesSynced });
     } catch (error) {
-      res.status(500).json({ ok: false, error: error instanceof Error ? error.message : 'Erro ao sincronizar chats UaZapi.' });
+      res.status(500).json({ ok: false, error: sanitizeErrorMessage(error, 'Erro ao sincronizar chats UaZapi.') });
     }
   });
 
@@ -10859,20 +11094,21 @@ async function startServer() {
       const envSecret = getUazapiWebhookSecret();
       const expectedTokens = [envSecret, creds?.token].filter((v): v is string => Boolean(v));
 
-      if (expectedTokens.length > 0) {
-        const authHeader = req.headers.authorization;
-        const bearerToken = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : undefined;
-        const providedToken =
-          (typeof req.query.token === 'string' ? req.query.token.trim() : undefined) ||
-          (req.headers['x-webhook-token'] as string | undefined) ||
-          (req.headers['x-uazapi-token'] as string | undefined) ||
-          (req.headers['token'] as string | undefined) ||
-          bearerToken ||
-          null;
-        const authorized = expectedTokens.some((expected) => timingSafeEqualStr(providedToken, expected));
-        if (!authorized) {
-          return res.status(401).json({ error: 'Token webhook UaZapi inválido.' });
-        }
+      if (expectedTokens.length === 0) {
+        return res.status(401).json({ error: 'Token webhook UaZapi não configurado.' });
+      }
+      const authHeader = req.headers.authorization;
+      const bearerToken = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : undefined;
+      const providedToken =
+        (typeof req.query.token === 'string' ? req.query.token.trim() : undefined) ||
+        (req.headers['x-webhook-token'] as string | undefined) ||
+        (req.headers['x-uazapi-token'] as string | undefined) ||
+        (req.headers['token'] as string | undefined) ||
+        bearerToken ||
+        null;
+      const authorized = expectedTokens.some((expected) => timingSafeEqualStr(providedToken, expected));
+      if (!authorized) {
+        return res.status(401).json({ error: 'Token webhook UaZapi inválido.' });
       }
 
       markUazapiWebhookReceived();
@@ -11621,6 +11857,12 @@ async function startServer() {
       const localUrl = `http://127.0.0.1:${port}/api/integrations/uazapi/webhook`;
       const creds = await resolveUazapiCredentials({ unitId: req.activeUnitId });
       const activeSecret = getUazapiWebhookSecret() || creds?.token || null;
+      if (!activeSecret) {
+        return res.status(400).json({
+          ok: false,
+          error: 'Configure UAZAPI_WEBHOOK_SECRET ou o token da instância antes de executar o autoteste.',
+        });
+      }
       const testExtId = `uaz_selftest_${Date.now()}`;
       const testPhone = '5581999990088';
 
@@ -11729,7 +11971,7 @@ async function startServer() {
         },
       });
     } catch (error) {
-      res.status(500).json({ ok: false, error: error instanceof Error ? error.message : 'Erro no autoteste UaZapi.' });
+      res.status(500).json({ ok: false, error: sanitizeErrorMessage(error, 'Erro no autoteste UaZapi.') });
     }
   });
 
@@ -11738,28 +11980,39 @@ async function startServer() {
   // ---------------------------------------------------------------------------
   app.get('/api/whatsapp/uazapi/calls', requireAuth, async (req: AuthRequest, res) => {
     try {
-      const clientId = req.query.clientId ? Number(req.query.clientId) : null;
+      const clientId = req.query.clientId ? parsePositiveIntId(req.query.clientId) : null;
       const phoneQuery = typeof req.query.phone === 'string' ? req.query.phone : '';
-      const threadIdQuery = req.query.threadId ? Number(req.query.threadId) : null;
+      const threadIdQuery = req.query.threadId ? parsePositiveIntId(req.query.threadId) : null;
 
       let targetPhones: string[] = [];
       let threadIds: number[] = [];
 
-      if (clientId && Number.isFinite(clientId)) {
+      if (clientId) {
         const [clientRows, clientThreadRows] = await Promise.all([
           db.select().from(clients).where(eq(clients.id, clientId)).limit(1),
           db.select().from(whatsappThreads).where(eq(whatsappThreads.clientId, clientId)),
         ]);
         const cl = clientRows[0];
+        if (cl && !isUnitPermitted(req, cl.unitId)) {
+          return res.status(403).json({ error: 'ACL negada: unidade do cliente não autorizada.' });
+        }
         if (cl?.whatsapp) targetPhones.push(cl.whatsapp);
         if (cl?.phone) targetPhones.push(cl.phone);
         for (const th of clientThreadRows) {
-          threadIds.push(th.id);
-          if (th.contactPhone) targetPhones.push(th.contactPhone);
+          if (isUnitPermitted(req, th.unitId)) {
+            threadIds.push(th.id);
+            if (th.contactPhone) targetPhones.push(th.contactPhone);
+          }
         }
       }
       if (phoneQuery) targetPhones.push(phoneQuery);
-      if (threadIdQuery && Number.isFinite(threadIdQuery)) threadIds.push(threadIdQuery);
+      if (threadIdQuery) {
+        const [thRow] = await db.select().from(whatsappThreads).where(eq(whatsappThreads.id, threadIdQuery)).limit(1);
+        if (thRow && !isUnitPermitted(req, thRow.unitId)) {
+          return res.status(403).json({ error: 'ACL negada: conversa pertence a unidade não autorizada.' });
+        }
+        threadIds.push(threadIdQuery);
+      }
 
       const tailDigits = Array.from(
         new Set(
@@ -11776,6 +12029,7 @@ async function startServer() {
       ]);
 
       const filteredLogs = allLogs.filter((l) => {
+        if (!isUnitPermitted(req, l.unitId)) return false;
         if (l.threadId && threadIdSet.has(l.threadId)) return true;
         const toTail = String(l.toNumber || '').replace(/\D/g, '').slice(-8);
         return toTail.length >= 8 && tailDigits.includes(toTail);
@@ -11804,12 +12058,20 @@ async function startServer() {
         assistedIviMode?: boolean;
       };
 
-      const clientRow = body.clientId
-        ? (await db.select().from(clients).where(eq(clients.id, Number(body.clientId))).limit(1))[0]
+      const parsedClientId = body.clientId ? parsePositiveIntId(body.clientId) : null;
+      const parsedThreadId = body.threadId ? parsePositiveIntId(body.threadId) : null;
+      const clientRow = parsedClientId
+        ? (await db.select().from(clients).where(eq(clients.id, parsedClientId)).limit(1))[0]
         : undefined;
-      let threadRow = body.threadId
-        ? (await db.select().from(whatsappThreads).where(eq(whatsappThreads.id, Number(body.threadId))).limit(1))[0]
+      if (clientRow && !isUnitPermitted(req, clientRow.unitId)) {
+        return res.status(403).json({ ok: false, error: 'ACL negada: unidade do cliente não autorizada.' });
+      }
+      let threadRow = parsedThreadId
+        ? (await db.select().from(whatsappThreads).where(eq(whatsappThreads.id, parsedThreadId)).limit(1))[0]
         : undefined;
+      if (threadRow && !isUnitPermitted(req, threadRow.unitId)) {
+        return res.status(403).json({ ok: false, error: 'ACL negada: conversa pertence a unidade não autorizada.' });
+      }
 
       const rawPhone = String(
         body.phone || threadRow?.contactPhone || clientRow?.whatsapp || clientRow?.phone || ''
@@ -11824,6 +12086,9 @@ async function startServer() {
       }
 
       const unitId = threadRow?.unitId || clientRow?.unitId || req.activeUnitId || 1;
+      if (!isUnitPermitted(req, unitId)) {
+        return res.status(403).json({ ok: false, error: 'ACL negada: unidade não autorizada.' });
+      }
       const creds = await resolveUazapiCredentials({
         instanceId: body.instanceId || threadRow?.uazapiInstanceId || null,
         unitId,

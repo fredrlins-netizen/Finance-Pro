@@ -50,16 +50,13 @@ import {
   verifyAndPollPixTitleFallback,
 } from '../services/santander.ts';
 import { parsePositiveIntId, sanitizeErrorMessage } from '../utils/validation.ts';
+import { resolveTrustedPublicOrigin, timingSafeEqualStr } from '../utils/networkSecurity.ts';
 
 type BroadcastFn = (event: string, payload: unknown) => void;
 
 function deriveRequestHttpsOrigin(req: Request): string {
-  const protoHeader = String(req.headers['x-forwarded-proto'] || req.protocol || '').split(',')[0].trim().toLowerCase();
-  const hostHeader = String(req.headers['x-forwarded-host'] || req.get('host') || '').split(',')[0].trim();
-  if (protoHeader !== 'https' || !hostHeader || !/^[a-zA-Z0-9.:-]+$/.test(hostHeader)) {
-    return '';
-  }
-  return `https://${hostHeader}`;
+  const origin = resolveTrustedPublicOrigin(req);
+  return origin.startsWith('https://') ? origin : '';
 }
 
 function broadcastPixSettlementEvents(
@@ -934,9 +931,10 @@ export function registerSantanderRoutes(app: Express, broadcast: BroadcastFn) {
   // 11. Webhook Receptor Santander Boletos (Notificação assíncrona de liquidação/baixa)
   app.post('/api/santander/webhooks/boleto', async (req: Request, res: Response) => {
     try {
-      const configuredSecret = process.env.SANTANDER_WEBHOOK_SECRET;
-      if (configuredSecret && req.headers['x-webhook-secret'] !== configuredSecret) {
-        return res.status(401).json({ error: 'Assinatura de webhook inválida.' });
+      const configuredSecret = String(process.env.SANTANDER_WEBHOOK_SECRET || '').trim();
+      const providedSecret = String(req.headers['x-webhook-secret'] || '');
+      if (!configuredSecret || !timingSafeEqualStr(providedSecret, configuredSecret)) {
+        return res.status(401).json({ error: 'Assinatura de webhook ausente ou inválida.' });
       }
       const payload = (req.body || {}) as Record<string, unknown>;
       const workspaceId = String(payload.workspaceId || '').trim();
@@ -1020,9 +1018,10 @@ export function registerSantanderRoutes(app: Express, broadcast: BroadcastFn) {
 
   app.post('/api/santander/webhooks/pix', async (req: Request, res: Response) => {
     try {
-      const configuredSecret = process.env.SANTANDER_WEBHOOK_SECRET;
-      if (configuredSecret && req.headers['x-webhook-secret'] !== configuredSecret) {
-        return res.status(401).json({ error: 'Assinatura de webhook PIX inválida.' });
+      const configuredSecret = String(process.env.SANTANDER_WEBHOOK_SECRET || '').trim();
+      const providedSecret = String(req.headers['x-webhook-secret'] || '');
+      if (!configuredSecret || !timingSafeEqualStr(providedSecret, configuredSecret)) {
+        return res.status(401).json({ error: 'Assinatura de webhook PIX ausente ou inválida.' });
       }
       const body = (req.body || {}) as {
         pix?: Array<{
@@ -1273,7 +1272,7 @@ export function registerSantanderRoutes(app: Express, broadcast: BroadcastFn) {
               documentNumber: t.documentNumber || t.titleCode,
               mode: hadBoleto ? 'REEMISSAO' : 'EMISSAO',
               ok: false,
-              error: err instanceof Error ? err.message : 'Erro ao processar boleto.',
+              error: sanitizeErrorMessage(err, 'Erro ao processar boleto.'),
             });
           }
         }

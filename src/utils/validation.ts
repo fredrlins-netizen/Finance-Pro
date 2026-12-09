@@ -43,12 +43,19 @@ export function parseFiniteNumber(raw: unknown): number | null {
   return Number.isFinite(n) ? n : null;
 }
 
+export const FORBIDDEN_OBJECT_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+export function isSafeObjectKey(key: string): boolean {
+  return Boolean(key) && !FORBIDDEN_OBJECT_KEYS.has(key);
+}
+
 export function sanitizeErrorMessage(error: unknown, fallback: string): string {
   if (!(error instanceof Error)) return fallback;
-  const msg = String(error.message || '');
+  const msg = String(error.message || '').trim();
   if (
     !msg ||
-    /failed query:|invalid input syntax|violates foreign key|violates unique constraint|syntax error at or near|column ".*" does not exist|relation ".*" does not exist/i.test(
+    msg.length > 260 ||
+    /failed query:|invalid input syntax|violates foreign key|violates unique constraint|syntax error at or near|column ".*" does not exist|relation ".*" does not exist|duplicate key value|econnrefused|econnreset|etimedout|enotfound|select\s+["a-z0-9_]|insert\s+into|update\s+[a-z0-9_"]+\s+set|delete\s+from|stack trace|at\s+[a-zA-Z0-9_.$]+\s+\(|\/app\/|\/node_modules\/|postgres:\/\/|postgresql:\/\/|bearer\s+[a-z0-9._-]+|sk-[a-z0-9]+/i.test(
       msg
     )
   ) {

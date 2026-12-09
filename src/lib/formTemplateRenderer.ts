@@ -3,6 +3,7 @@ import {
   getCachedLogoNeedsDarkBackdrop,
   getCachedPortalBranding,
 } from './portalBrandingCache.ts';
+import { isSafeImgSrc, sanitizeHtmlDom } from './htmlSanitizer.ts';
 
 export interface FormMergeContext {
   client?: Partial<Client> | Record<string, any> | null;
@@ -87,12 +88,7 @@ function escapeHtmlValue(val: string): string {
 
 export function sanitizeTemplateHtml(html: string): string {
   if (!html) return '';
-  return String(html)
-    .replace(/<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi, '')
-    .replace(/<iframe\b[^<]*(?:(?!<\/iframe>)<[^<]*)*<\/iframe>/gi, '')
-    .replace(/\son[a-z]+\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi, '')
-    .replace(/href\s*=\s*(['"])\s*javascript:[^'"]*\1/gi, 'href="#"')
-    .replace(/src\s*=\s*(['"])\s*javascript:[^'"]*\1/gi, 'src=""');
+  return sanitizeHtmlDom(html);
 }
 
 export function buildTemplateVariableMap(ctx: FormMergeContext): Record<string, string> {
@@ -453,10 +449,11 @@ export function buildPrintableHtmlDocument(params: {
   const pages = splitBodyByPageBreaks(sanitizeTemplateHtml(params.bodyHtml || ''));
 
   const cachedBranding = getCachedPortalBranding();
-  const resolvedLogo =
+  const rawLogo =
     params.includeDefaultLogo === false
       ? ''
       : (params.companyLogoDataUrl ?? cachedBranding?.logoDataUrl ?? '').trim();
+  const resolvedLogo = rawLogo && isSafeImgSrc(rawLogo) ? rawLogo : '';
   const resolvedCompanyName = (params.companyName ?? cachedBranding?.companyName ?? '').trim();
   const useDarkBadge = params.logoDarkBackdrop ?? getCachedLogoNeedsDarkBackdrop();
 
@@ -630,13 +627,6 @@ export function buildPrintableHtmlDocument(params: {
 </head>
 <body>
   ${sheetsHtml}
-  <script>
-    window.addEventListener('load', function () {
-      setTimeout(function () {
-        try { window.print(); } catch (e) {}
-      }, 280);
-    });
-  </script>
 </body>
 </html>`;
 }
@@ -661,6 +651,7 @@ export function openPrintWindow(params: {
   }
 
   const iframe = document.createElement('iframe');
+  iframe.setAttribute('sandbox', 'allow-same-origin allow-modals');
   iframe.setAttribute('aria-hidden', 'true');
   iframe.style.position = 'fixed';
   iframe.style.right = '0';

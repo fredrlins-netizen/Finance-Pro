@@ -27,7 +27,7 @@ import {
   units,
 } from '../db/schema.ts';
 import { ensureCommonCadastrosSeed } from '../db/seed.ts';
-import { AuthRequest, getAllowedUnitIds, isUnitPermitted, requireAuth } from '../middleware/auth.ts';
+import { AuthRequest, getAllowedUnitIds, isUnitPermitted, requireAnyModule, requireAuth } from '../middleware/auth.ts';
 import { syncClientLegalAndEscavadorStatus } from '../services/legalSync.ts';
 import { getEntityTypeAliases, normalizeAuditLogRecord } from '../utils/auditDiff.ts';
 import { parsePositiveIntId, sanitizeErrorMessage } from '../utils/validation.ts';
@@ -103,7 +103,7 @@ export async function syncFebrabanBanksFromBrasilApi(): Promise<{ ok: boolean; c
     }
     return { ok: true, count: valid.length };
   } catch (err) {
-    return { ok: false, count: 0, detail: err instanceof Error ? err.message : 'Erro ao consultar BrasilAPI.' };
+    return { ok: false, count: 0, detail: sanitizeErrorMessage(err, 'Erro ao consultar BrasilAPI.') };
   }
 }
 
@@ -205,7 +205,7 @@ export function registerCadastrosRoutes(
         state: data.uf || '',
       });
     } catch (error) {
-      res.status(502).json({ error: error instanceof Error ? error.message : 'Falha ao consultar ViaCEP.' });
+      res.status(502).json({ error: sanitizeErrorMessage(error, 'Falha ao consultar ViaCEP.') });
     }
   });
 
@@ -260,7 +260,7 @@ export function registerCadastrosRoutes(
 
       res.json({ logs: rows.map((r) => normalizeAuditLogRecord(r)), total: rows.length });
     } catch (error) {
-      res.status(500).json({ error: error instanceof Error ? error.message : 'Erro ao consultar auditoria.' });
+      res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao consultar auditoria.') });
     }
   });
 
@@ -272,11 +272,11 @@ export function registerCadastrosRoutes(
       await ensureCommonCadastrosSeed();
       res.json({ options: await getMaritalStatusesList() });
     } catch (error) {
-      res.status(500).json({ error: error instanceof Error ? error.message : 'Erro ao listar estados civis.' });
+      res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao listar estados civis.') });
     }
   });
 
-  app.post('/api/cadastros/marital-statuses', requireAuth, async (req: AuthRequest, res) => {
+  app.post('/api/cadastros/marital-statuses', requireAuth, requireAnyModule('cad_clientes', 'config'), async (req: AuthRequest, res) => {
     try {
       const label = String((req.body || {}).label || '').trim();
       if (!label) return res.status(400).json({ error: 'Informe a descrição do estado civil.' });
@@ -295,11 +295,11 @@ export function registerCadastrosRoutes(
       }
       res.json({ options: current });
     } catch (error) {
-      res.status(500).json({ error: error instanceof Error ? error.message : 'Erro ao salvar estado civil.' });
+      res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao salvar estado civil.') });
     }
   });
 
-  app.delete('/api/cadastros/marital-statuses/:label', requireAuth, async (req: AuthRequest, res) => {
+  app.delete('/api/cadastros/marital-statuses/:label', requireAuth, requireAnyModule('cad_clientes', 'config'), async (req: AuthRequest, res) => {
     try {
       const label = decodeURIComponent(String(req.params.label || '')).trim();
       const current = await getMaritalStatusesList();
@@ -314,7 +314,7 @@ export function registerCadastrosRoutes(
       await logAudit(req, 'MARITAL_STATUS_DELETE', 'marital_status', label, { label });
       res.json({ options: next });
     } catch (error) {
-      res.status(500).json({ error: error instanceof Error ? error.message : 'Erro ao remover estado civil.' });
+      res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao remover estado civil.') });
     }
   });
 
@@ -607,11 +607,11 @@ export function registerCadastrosRoutes(
       const rows = await db.select().from(rolesCatalog).orderBy(asc(rolesCatalog.sortOrder), asc(rolesCatalog.name));
       res.json({ data: rows });
     } catch (error) {
-      res.status(500).json({ error: error instanceof Error ? error.message : 'Erro ao listar cargos.' });
+      res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao listar cargos.') });
     }
   });
 
-  app.post('/api/cadastros/roles', requireAuth, async (req: AuthRequest, res) => {
+  app.post('/api/cadastros/roles', requireAuth, requireAnyModule('cad_cargos', 'config'), async (req: AuthRequest, res) => {
     try {
       const b = (req.body || {}) as { name?: string; participatesInScheduleQueue?: boolean; sortOrder?: number; active?: boolean };
       if (!b.name?.trim()) return res.status(400).json({ error: 'Nome do cargo é obrigatório.' });
@@ -627,11 +627,11 @@ export function registerCadastrosRoutes(
       await logAudit(req, 'ROLE_CREATE', 'role', created.id, { name: created.name, fila: created.participatesInScheduleQueue });
       res.status(201).json({ data: created });
     } catch (error) {
-      res.status(500).json({ error: error instanceof Error ? error.message : 'Erro ao criar cargo.' });
+      res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao criar cargo.') });
     }
   });
 
-  app.put('/api/cadastros/roles/:id', requireAuth, async (req: AuthRequest, res) => {
+  app.put('/api/cadastros/roles/:id', requireAuth, requireAnyModule('cad_cargos', 'config'), async (req: AuthRequest, res) => {
     try {
       const id = parsePositiveIntId(req.params.id);
       if (!id) return res.status(400).json({ error: 'ID do cargo inválido.' });
@@ -660,7 +660,7 @@ export function registerCadastrosRoutes(
     }
   });
 
-  app.delete('/api/cadastros/roles/:id', requireAuth, async (req: AuthRequest, res) => {
+  app.delete('/api/cadastros/roles/:id', requireAuth, requireAnyModule('cad_cargos', 'config'), async (req: AuthRequest, res) => {
     try {
       const id = parsePositiveIntId(req.params.id);
       if (!id) return res.status(400).json({ error: 'ID do cargo inválido.' });
@@ -697,7 +697,7 @@ export function registerCadastrosRoutes(
     }
   });
 
-  app.post('/api/cadastros/departments', requireAuth, async (req: AuthRequest, res) => {
+  app.post('/api/cadastros/departments', requireAuth, requireAnyModule('cad_departamentos', 'config'), async (req: AuthRequest, res) => {
     try {
       const b = (req.body || {}) as { code?: string; name?: string; managerName?: string; status?: string };
       if (!String(b.name || '').trim()) return res.status(400).json({ error: 'Nome do departamento é obrigatório.' });
@@ -717,7 +717,7 @@ export function registerCadastrosRoutes(
     }
   });
 
-  app.put('/api/cadastros/departments/:id', requireAuth, async (req: AuthRequest, res) => {
+  app.put('/api/cadastros/departments/:id', requireAuth, requireAnyModule('cad_departamentos', 'config'), async (req: AuthRequest, res) => {
     try {
       const id = parsePositiveIntId(req.params.id);
       if (!id) return res.status(400).json({ error: 'ID do departamento inválido.' });
@@ -741,7 +741,7 @@ export function registerCadastrosRoutes(
     }
   });
 
-  app.delete('/api/cadastros/departments/:id', requireAuth, async (req: AuthRequest, res) => {
+  app.delete('/api/cadastros/departments/:id', requireAuth, requireAnyModule('cad_departamentos', 'config'), async (req: AuthRequest, res) => {
     try {
       const id = parsePositiveIntId(req.params.id);
       if (!id) return res.status(400).json({ error: 'ID do departamento inválido.' });
@@ -771,7 +771,7 @@ export function registerCadastrosRoutes(
       const rows = await db.select().from(collaborators).orderBy(asc(collaborators.name));
       res.json({ data: rows });
     } catch (error) {
-      res.status(500).json({ error: error instanceof Error ? error.message : 'Erro ao listar colaboradores.' });
+      res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao listar colaboradores.') });
     }
   });
 
@@ -1023,7 +1023,7 @@ export function registerCadastrosRoutes(
       const rows = await db.select().from(febrabanBanks).orderBy(asc(febrabanBanks.name));
       res.json({ banks: rows });
     } catch (error) {
-      res.status(500).json({ error: error instanceof Error ? error.message : 'Erro ao listar bancos FEBRABAN.' });
+      res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao listar bancos FEBRABAN.') });
     }
   });
 
@@ -1042,11 +1042,11 @@ export function registerCadastrosRoutes(
       }));
       res.json({ data });
     } catch (error) {
-      res.status(500).json({ error: error instanceof Error ? error.message : 'Erro ao listar bancos.' });
+      res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao listar bancos.') });
     }
   });
 
-  app.post('/api/cadastros/banks', requireAuth, async (req: AuthRequest, res) => {
+  app.post('/api/cadastros/banks', requireAuth, requireAnyModule('cad_bancos', 'config'), async (req: AuthRequest, res) => {
     try {
       const b = (req.body || {}) as {
         code?: string;
@@ -1124,7 +1124,7 @@ export function registerCadastrosRoutes(
     }
   });
 
-  app.put('/api/cadastros/banks/:id', requireAuth, async (req: AuthRequest, res) => {
+  app.put('/api/cadastros/banks/:id', requireAuth, requireAnyModule('cad_bancos', 'config'), async (req: AuthRequest, res) => {
     try {
       const id = parsePositiveIntId(req.params.id);
       if (!id) return res.status(400).json({ error: 'ID do banco inválido.' });
@@ -1210,7 +1210,7 @@ export function registerCadastrosRoutes(
     }
   });
 
-  app.delete('/api/cadastros/banks/:id', requireAuth, async (req: AuthRequest, res) => {
+  app.delete('/api/cadastros/banks/:id', requireAuth, requireAnyModule('cad_bancos', 'config'), async (req: AuthRequest, res) => {
     try {
       const id = parsePositiveIntId(req.params.id);
       if (!id) return res.status(400).json({ error: 'ID do banco inválido.' });
@@ -1245,11 +1245,11 @@ export function registerCadastrosRoutes(
       const rows = await db.select().from(modalities).orderBy(asc(modalities.type), asc(modalities.description));
       res.json({ data: rows });
     } catch (error) {
-      res.status(500).json({ error: error instanceof Error ? error.message : 'Erro ao listar modalidades.' });
+      res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao listar modalidades.') });
     }
   });
 
-  app.post('/api/cadastros/modalities', requireAuth, async (req: AuthRequest, res) => {
+  app.post('/api/cadastros/modalities', requireAuth, requireAnyModule('cad_modalidades', 'config'), async (req: AuthRequest, res) => {
     try {
       const b = (req.body || {}) as { type?: string; description?: string; hasVehicleSection?: boolean; active?: boolean };
       if (!b.type?.trim() || !b.description?.trim()) {
@@ -1267,11 +1267,11 @@ export function registerCadastrosRoutes(
       await logAudit(req, 'MODALITY_CREATE', 'modality', created.id, { type: created.type, description: created.description });
       res.status(201).json({ data: created });
     } catch (error) {
-      res.status(500).json({ error: error instanceof Error ? error.message : 'Erro ao criar modalidade.' });
+      res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao criar modalidade.') });
     }
   });
 
-  app.put('/api/cadastros/modalities/:id', requireAuth, async (req: AuthRequest, res) => {
+  app.put('/api/cadastros/modalities/:id', requireAuth, requireAnyModule('cad_modalidades', 'config'), async (req: AuthRequest, res) => {
     try {
       const id = parsePositiveIntId(req.params.id);
       if (!id) return res.status(400).json({ error: 'ID da modalidade inválido.' });
@@ -1297,7 +1297,7 @@ export function registerCadastrosRoutes(
     }
   });
 
-  app.delete('/api/cadastros/modalities/:id', requireAuth, async (req: AuthRequest, res) => {
+  app.delete('/api/cadastros/modalities/:id', requireAuth, requireAnyModule('cad_modalidades', 'config'), async (req: AuthRequest, res) => {
     try {
       const id = parsePositiveIntId(req.params.id);
       if (!id) return res.status(400).json({ error: 'ID da modalidade inválido.' });
@@ -1339,7 +1339,7 @@ export function registerCadastrosRoutes(
     }
   });
 
-  app.post('/api/cadastros/measurement-units', requireAuth, async (req: AuthRequest, res) => {
+  app.post('/api/cadastros/measurement-units', requireAuth, requireAnyModule('cad_produtos', 'config'), async (req: AuthRequest, res) => {
     try {
       const b = (req.body || {}) as { name?: string; conversionFactor?: string | number };
       const name = String(b.name || '').trim().toUpperCase().slice(0, 5);
@@ -1358,7 +1358,7 @@ export function registerCadastrosRoutes(
     }
   });
 
-  app.put('/api/cadastros/measurement-units/:id', requireAuth, async (req: AuthRequest, res) => {
+  app.put('/api/cadastros/measurement-units/:id', requireAuth, requireAnyModule('cad_produtos', 'config'), async (req: AuthRequest, res) => {
     try {
       const id = parsePositiveIntId(req.params.id);
       if (!id) return res.status(400).json({ error: 'ID da unidade de medida inválido.' });
@@ -1398,7 +1398,7 @@ export function registerCadastrosRoutes(
     }
   });
 
-  app.post('/api/cadastros/products', requireAuth, async (req: AuthRequest, res) => {
+  app.post('/api/cadastros/products', requireAuth, requireAnyModule('cad_produtos', 'config'), async (req: AuthRequest, res) => {
     try {
       const b = (req.body || {}) as { type?: string; description?: string; unitId?: number | null };
       if (!String(b.description || '').trim()) return res.status(400).json({ error: 'Descrição do produto/serviço é obrigatória.' });
@@ -1422,7 +1422,7 @@ export function registerCadastrosRoutes(
     }
   });
 
-  app.put('/api/cadastros/products/:id', requireAuth, async (req: AuthRequest, res) => {
+  app.put('/api/cadastros/products/:id', requireAuth, requireAnyModule('cad_produtos', 'config'), async (req: AuthRequest, res) => {
     try {
       const id = parsePositiveIntId(req.params.id);
       if (!id) return res.status(400).json({ error: 'ID do produto inválido.' });
@@ -1450,7 +1450,7 @@ export function registerCadastrosRoutes(
     }
   });
 
-  app.delete('/api/cadastros/products/:id', requireAuth, async (req: AuthRequest, res) => {
+  app.delete('/api/cadastros/products/:id', requireAuth, requireAnyModule('cad_produtos', 'config'), async (req: AuthRequest, res) => {
     try {
       const id = parsePositiveIntId(req.params.id);
       if (!id) return res.status(400).json({ error: 'ID do produto inválido.' });
@@ -1484,7 +1484,7 @@ export function registerCadastrosRoutes(
     }
   });
 
-  app.post('/api/cadastros/series', requireAuth, async (req: AuthRequest, res) => {
+  app.post('/api/cadastros/series', requireAuth, requireAnyModule('cad_series', 'config'), async (req: AuthRequest, res) => {
     try {
       const b = (req.body || {}) as {
         sigla?: string;
@@ -1542,7 +1542,7 @@ export function registerCadastrosRoutes(
     }
   });
 
-  app.put('/api/cadastros/series/:id', requireAuth, async (req: AuthRequest, res) => {
+  app.put('/api/cadastros/series/:id', requireAuth, requireAnyModule('cad_series', 'config'), async (req: AuthRequest, res) => {
     try {
       const id = parsePositiveIntId(req.params.id);
       if (!id) return res.status(400).json({ error: 'ID da série inválido.' });
@@ -1607,7 +1607,7 @@ export function registerCadastrosRoutes(
     }
   });
 
-  app.delete('/api/cadastros/series/:id', requireAuth, async (req: AuthRequest, res) => {
+  app.delete('/api/cadastros/series/:id', requireAuth, requireAnyModule('cad_series', 'config'), async (req: AuthRequest, res) => {
     try {
       const id = parsePositiveIntId(req.params.id);
       if (!id) return res.status(400).json({ error: 'ID da série inválido.' });

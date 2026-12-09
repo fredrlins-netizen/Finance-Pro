@@ -896,7 +896,7 @@ export function registerAppointmentsRoutes(
       deps.broadcast('appointments:update', { configUpdated: true });
       res.json({ ok: true, config: next });
     } catch (error) {
-      res.status(500).json({ error: error instanceof Error ? error.message : 'Erro ao salvar configurações da agenda.' });
+      res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao salvar configurações da agenda.') });
     }
   });
 
@@ -1078,7 +1078,7 @@ export function registerAppointmentsRoutes(
       res.json({ ok: true, appointment: updated, whatsappNotification });
     } catch (error) {
       console.error('Update appointment error:', error);
-      res.status(500).json({ error: error instanceof Error ? error.message : 'Erro ao atualizar agendamento.' });
+      res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao atualizar agendamento.') });
     }
   });
 

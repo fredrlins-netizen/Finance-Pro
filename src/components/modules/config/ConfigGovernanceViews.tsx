@@ -24,6 +24,7 @@ import {
   X,
 } from 'lucide-react';
 import { apiFetch, formatDateTimeBR } from '../../../lib/api.ts';
+import { sanitizeHtmlDom } from '../../../lib/htmlSanitizer.ts';
 import {
   AuditChecklistItem,
   AuditLogEntry,
@@ -49,11 +50,7 @@ import {
 
 export function sanitizeHelpHtml(rawHtml: string): string {
   if (!rawHtml) return '';
-  return rawHtml
-    .replace(/<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi, '')
-    .replace(/<(iframe|object|embed|form|meta|link)\b[^>]*>/gi, '')
-    .replace(/\son\w+\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi, '')
-    .replace(/javascript:/gi, '');
+  return sanitizeHtmlDom(rawHtml);
 }
 
 const RBAC_MODULE_LIST: Array<{ key: string; label: string }> = [

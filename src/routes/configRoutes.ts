@@ -36,10 +36,12 @@ import {
   workSchedules,
 } from '../db/schema.ts';
 import { ensureCommonCadastrosSeed, ensureInitialSeed } from '../db/seed.ts';
-import { AuthRequest, getAllowedUnitIds, hashPassword, isUnitPermitted, requireAdmin, requireAuth } from '../middleware/auth.ts';
+import { AuthRequest, getAllowedUnitIds, hashPassword, isUnitPermitted, requireAdmin, requireAuth, requireModule } from '../middleware/auth.ts';
 import { markManualAuditLogged } from '../utils/auditContext.ts';
 import { computeRecordDiff } from '../utils/auditDiff.ts';
 import { parsePositiveIntArray, parsePositiveIntId, sanitizeErrorMessage } from '../utils/validation.ts';
+import { assertSafeExternalUrl, resolveTrustedPublicOrigin } from '../utils/networkSecurity.ts';
+import { sanitizeHtmlServer } from '../utils/htmlSanitizer.ts';
 import {
   fetchGotalkAllChannels,
   normalizePhone,
@@ -170,13 +172,7 @@ function isValidEmailFormat(email: string): boolean {
 }
 
 function resolvePublicBaseUrl(req: Request): string {
-  const envPublic = process.env.APP_PUBLIC_URL?.trim() || process.env.APP_URL?.trim();
-  if (envPublic && !envPublic.includes('MY_APP_URL')) {
-    return envPublic.replace(/\/$/, '');
-  }
-  const proto = (req.headers['x-forwarded-proto'] as string)?.split(',')[0] || req.protocol || 'https';
-  const host = req.headers['x-forwarded-host'] || req.headers.host || 'localhost:3000';
-  return `${proto}://${host}`;
+  return resolveTrustedPublicOrigin(req);
 }
 
 async function logConfigAudit(
@@ -608,7 +604,8 @@ export function registerConfigRoutes(
       const serverUrl = String(body.uazapiServerUrl || DEFAULT_UAZAPI_SERVER_URL)
         .trim()
         .replace(/\/$/, '');
-      const unitId = Number(body.unitId || req.activeUnitId || 1);
+      await assertSafeExternalUrl(serverUrl, { allowHttp: false });
+      const unitId = parsePositiveIntId(body.unitId ?? req.activeUnitId ?? 1) || req.activeUnitId || 1;
       const defaultPhone = String(body.defaultPhone || '').trim();
       const allowedGroupIds = Array.isArray(body.allowedGroupIds)
         ? body.allowedGroupIds.map((n) => Number(n)).filter((n) => Number.isFinite(n) && n > 0)
@@ -862,7 +859,7 @@ export function registerConfigRoutes(
   });
 
   // Histórico Paginado de Mensagens UaZapi (50 por página)
-  app.get('/api/config/uazapi/history', requireAuth, async (req: AuthRequest, res) => {
+  app.get('/api/config/uazapi/history', requireAuth, requireModule('config'), async (req: AuthRequest, res) => {
     try {
       const page = Math.max(1, Number(req.query.page || 1));
       const pageSize = 50;
@@ -971,8 +968,8 @@ export function registerConfigRoutes(
         clearAdminToken?: boolean;
         clearWebhookSecret?: boolean;
       };
-      if (defaultServerUrl && !/^https?:\/\//i.test(defaultServerUrl.trim())) {
-        return res.status(400).json({ error: 'Server URL UaZapi deve começar com http:// ou https://.' });
+      if (defaultServerUrl && defaultServerUrl.trim()) {
+        await assertSafeExternalUrl(defaultServerUrl.trim(), { allowHttp: false });
       }
       const saved = await saveUazapiGlobalPersistedConfig({
         defaultServerUrl,
@@ -1011,8 +1008,8 @@ export function registerConfigRoutes(
         webhookSecret?: string;
         clearWebhookSecret?: boolean;
       };
-      if (baseUrl && !/^https?:\/\//i.test(baseUrl.trim())) {
-        return res.status(400).json({ error: 'Base URL GoTalk deve começar com http:// ou https://.' });
+      if (baseUrl && baseUrl.trim()) {
+        await assertSafeExternalUrl(baseUrl.trim(), { allowHttp: false });
       }
       const saved = await saveGotalkPersistedCredentials({
         baseUrl,
@@ -1245,7 +1242,7 @@ export function registerConfigRoutes(
     } catch (error) {
       uazapiImportState.running = false;
       uazapiImportState.finishedAt = new Date().toISOString();
-      uazapiImportState.lastError = error instanceof Error ? error.message : 'Erro durante importação UaZapi.';
+      uazapiImportState.lastError = sanitizeErrorMessage(error, 'Erro durante importação UaZapi.');
       res.status(500).json({ ok: false, error: uazapiImportState.lastError, importState: uazapiImportState });
     }
   });
@@ -1253,7 +1250,7 @@ export function registerConfigRoutes(
   // ---------------------------------------------------------------------------
   // 5. MENSAGENS GOTALK, CANAIS CRUD, MENUS CHATBOT & ATENDIMENTOS
   // ---------------------------------------------------------------------------
-  app.get('/api/config/gotalk/messages', requireAuth, async (req: AuthRequest, res) => {
+  app.get('/api/config/gotalk/messages', requireAuth, requireModule('config'), async (req: AuthRequest, res) => {
     try {
       const page = Math.max(1, Number(req.query.page || 1));
       const pageSize = 50;
@@ -1337,7 +1334,7 @@ export function registerConfigRoutes(
     }
   });
 
-  app.get('/api/config/gotalk/phone-history/:phone', requireAuth, async (req: AuthRequest, res) => {
+  app.get('/api/config/gotalk/phone-history/:phone', requireAuth, requireModule('config'), async (req: AuthRequest, res) => {
     try {
       const rawPhone = String(req.params.phone || '');
       const page = Math.max(1, Number(req.query.page || 1));
@@ -1579,12 +1576,12 @@ export function registerConfigRoutes(
         suggestions,
       });
     } catch (error) {
-      res.status(500).json({ error: error instanceof Error ? error.message : 'Erro ao buscar sugestões de canais GoTalk.' });
+      res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao buscar sugestões de canais GoTalk.') });
     }
   });
 
   // Menus do Chatbot (Somente Leitura em Árvore — Seção 7.5 do Manual)
-  app.get('/api/config/gotalk/chatbot-menus', requireAuth, async (_req: AuthRequest, res) => {
+  app.get('/api/config/gotalk/chatbot-menus', requireAuth, requireModule('config'), async (_req: AuthRequest, res) => {
     const menus = [
       {
         id: 'menu_triagem_principal',
@@ -1652,7 +1649,7 @@ export function registerConfigRoutes(
   });
 
   // Histórico de Atendimentos GoTalk (20 por página — Seção 7.6 do Manual)
-  app.get('/api/config/gotalk/attendances', requireAuth, async (req: AuthRequest, res) => {
+  app.get('/api/config/gotalk/attendances', requireAuth, requireModule('config'), async (req: AuthRequest, res) => {
     try {
       const page = Math.max(1, Number(req.query.page || 1));
       const pageSize = 20;
@@ -1724,7 +1721,7 @@ export function registerConfigRoutes(
     }
   });
 
-  app.get('/api/config/gotalk/attendances/:threadId/messages', requireAuth, async (req: AuthRequest, res) => {
+  app.get('/api/config/gotalk/attendances/:threadId/messages', requireAuth, requireModule('config'), async (req: AuthRequest, res) => {
     try {
       const threadId = parsePositiveIntId(req.params.threadId);
       if (!threadId) return res.status(400).json({ error: 'ID da conversa inválido.' });
@@ -2434,7 +2431,7 @@ export function registerConfigRoutes(
           title: title.trim(),
           summary: String(summary || '').trim(),
           keywords: kwList,
-          htmlContent: String(htmlContent || '').trim(),
+          htmlContent: sanitizeHtmlServer(String(htmlContent || '').trim()),
         })
         .returning();
 
@@ -2473,7 +2470,7 @@ export function registerConfigRoutes(
           title: title.trim(),
           summary: String(summary || '').trim(),
           keywords: kwList,
-          htmlContent: String(htmlContent || '').trim(),
+          htmlContent: sanitizeHtmlServer(String(htmlContent || '').trim()),
           updatedAt: new Date(),
         })
         .where(eq(helpCenterTopics.id, id))

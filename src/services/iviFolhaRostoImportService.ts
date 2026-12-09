@@ -22,6 +22,7 @@ import {
 } from '../db/schema.ts';
 import { EMBEDDED_FORM_TEMPLATES } from '../data/embeddedFormTemplates.ts';
 import { FORM_VARIABLE_CATEGORIES } from '../lib/formTemplateCatalog.ts';
+import { sanitizeHtmlServer } from '../utils/htmlSanitizer.ts';
 import { generateIntegrativeCode } from './integrativeVaultService.ts';
 import { readFolhaRostoPdfAsSheets, type PdfExtractionMetadata } from './iviFolhaRostoPdfParser.ts';
 import {
@@ -237,10 +238,7 @@ function extractVariablesFromMarkup(markup: string): string[] {
 }
 
 function sanitizePreviewHtml(html: string): string {
-  return String(html || '')
-    .replace(/<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi, '')
-    .replace(/<iframe\b[^<]*(?:(?!<\/iframe>)<[^<]*)*<\/iframe>/gi, '')
-    .replace(/\son[a-z]+\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi, '');
+  return sanitizeHtmlServer(String(html || ''));
 }
 
 function inferGroupFromKey(varKey: string): FolhaRostoTargetGroup {

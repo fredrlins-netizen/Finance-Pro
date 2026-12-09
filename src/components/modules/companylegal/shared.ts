@@ -7,6 +7,7 @@ import type {
   Unit,
 } from '../../../types.ts';
 import type { FormMergeContext } from '../../../lib/formTemplateRenderer.ts';
+import { sanitizeHtmlDom } from '../../../lib/htmlSanitizer.ts';
 
 export const PROCESS_TYPES: Array<{ value: CompanyProcessType; label: string }> = [
   { value: 'TRABALHISTA', label: 'Trabalhista' },
@@ -150,12 +151,7 @@ export function getUnitDisplayName(unit?: Unit | null): string {
 
 export function sanitizeLegalHtml(rawHtml: string): string {
   if (!rawHtml) return '';
-  return String(rawHtml)
-    .replace(/<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi, '')
-    .replace(/<(iframe|object|embed|form|meta|link)\b[^>]*>/gi, '')
-    .replace(/\son\w+\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi, '')
-    .replace(/href\s*=\s*(['"])\s*javascript:[^'"]*\1/gi, 'href="#"')
-    .replace(/src\s*=\s*(['"])\s*javascript:[^'"]*\1/gi, 'src=""');
+  return sanitizeHtmlDom(rawHtml);
 }
 
 export function buildCompanyLegalMergeContext(

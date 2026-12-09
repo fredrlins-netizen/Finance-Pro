@@ -31,6 +31,7 @@ import {
 import { EMBEDDED_FORM_TEMPLATES } from '../data/embeddedFormTemplates.ts';
 import { requireAuth, requireModule, type AuthRequest } from '../middleware/auth.ts';
 import { parsePositiveIntId, sanitizeErrorMessage } from '../utils/validation.ts';
+import { sanitizeHtmlServer } from '../utils/htmlSanitizer.ts';
 import { fillDocxTemplateBuffer } from '../services/docx.ts';
 import {
   iviAnalyzeFormSubmission,
@@ -1531,9 +1532,9 @@ export function registerFormsRoutes(
         .values({
           name,
           description: String(body.description || '').trim(),
-          content: String(body.content || ''),
-          header: String(body.header || ''),
-          footer: String(body.footer || ''),
+          content: sanitizeHtmlServer(String(body.content || '')),
+          header: sanitizeHtmlServer(String(body.header || '')),
+          footer: sanitizeHtmlServer(String(body.footer || '')),
           menuIds,
           docxTemplate: body.docxTemplate ? String(body.docxTemplate) : null,
         })
@@ -1601,9 +1602,9 @@ export function registerFormsRoutes(
         .set({
           name: nextName,
           ...(body.description !== undefined ? { description: String(body.description || '') } : {}),
-          ...(body.content !== undefined ? { content: String(body.content || '') } : {}),
-          ...(body.header !== undefined ? { header: String(body.header || '') } : {}),
-          ...(body.footer !== undefined ? { footer: String(body.footer || '') } : {}),
+          ...(body.content !== undefined ? { content: sanitizeHtmlServer(String(body.content || '')) } : {}),
+          ...(body.header !== undefined ? { header: sanitizeHtmlServer(String(body.header || '')) } : {}),
+          ...(body.footer !== undefined ? { footer: sanitizeHtmlServer(String(body.footer || '')) } : {}),
           menuIds: nextMenuIds,
           ...(body.docxTemplate !== undefined
             ? { docxTemplate: body.docxTemplate ? String(body.docxTemplate) : null }

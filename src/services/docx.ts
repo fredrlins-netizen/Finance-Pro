@@ -88,7 +88,20 @@ export function buildZip(entries: ZipEntry[]): Buffer {
   return Buffer.concat([...localParts, centralDir, endRecord]);
 }
 
+const MAX_ZIP_ENTRIES = 1000;
+const MAX_ZIP_ENTRY_BYTES = 20 * 1024 * 1024;
+const MAX_ZIP_TOTAL_BYTES = 50 * 1024 * 1024;
+
+function isSafeZipEntryName(name: string): boolean {
+  if (!name || name.includes('\0') || name.includes('\\') || name.startsWith('/')) return false;
+  const segments = name.split('/');
+  return !segments.some((seg) => seg === '..' || seg === '.');
+}
+
 export function parseZip(buffer: Buffer): ZipEntry[] {
+  if (!Buffer.isBuffer(buffer) || buffer.length < 22) {
+    throw new Error('Arquivo .docx inválido (tamanho insuficiente).');
+  }
   const entries: ZipEntry[] = [];
   let eocdOffset = -1;
   for (let i = buffer.length - 22; i >= Math.max(0, buffer.length - 65558); i--) {
@@ -97,35 +110,66 @@ export function parseZip(buffer: Buffer): ZipEntry[] {
       break;
     }
   }
-  if (eocdOffset < 0) {
+  if (eocdOffset < 0 || eocdOffset + 22 > buffer.length) {
     throw new Error('Arquivo .docx inválido (estrutura ZIP não reconhecida).');
   }
   const totalEntries = buffer.readUInt16LE(eocdOffset + 10);
+  if (totalEntries > MAX_ZIP_ENTRIES) {
+    throw new Error('Arquivo .docx excede o limite máximo de entradas permitido.');
+  }
   let cdOffset = buffer.readUInt32LE(eocdOffset + 16);
+  let totalUncompressedBytes = 0;
 
   for (let idx = 0; idx < totalEntries; idx++) {
+    if (cdOffset + 46 > buffer.length) {
+      throw new Error('Arquivo .docx corrompido (diretório central fora dos limites).');
+    }
     if (buffer.readUInt32LE(cdOffset) !== 0x02014b50) break;
     const compMethod = buffer.readUInt16LE(cdOffset + 10);
     const compSize = buffer.readUInt32LE(cdOffset + 20);
+    const uncompSize = buffer.readUInt32LE(cdOffset + 24);
     const nameLen = buffer.readUInt16LE(cdOffset + 28);
     const extraLen = buffer.readUInt16LE(cdOffset + 30);
     const commentLen = buffer.readUInt16LE(cdOffset + 32);
     const localHeaderOffset = buffer.readUInt32LE(cdOffset + 42);
-    const name = buffer.subarray(cdOffset + 46, cdOffset + 46 + nameLen).toString('utf8');
 
+    if (cdOffset + 46 + nameLen > buffer.length) {
+      throw new Error('Arquivo .docx corrompido (nome de entrada inválido).');
+    }
+    const name = buffer.subarray(cdOffset + 46, cdOffset + 46 + nameLen).toString('utf8');
+    if (!isSafeZipEntryName(name)) {
+      throw new Error('Arquivo .docx contém caminho de entrada não permitido.');
+    }
+
+    if (uncompSize > MAX_ZIP_ENTRY_BYTES || compSize > MAX_ZIP_ENTRY_BYTES) {
+      throw new Error('Entrada do arquivo .docx excede o tamanho máximo permitido.');
+    }
+
+    if (localHeaderOffset + 30 > buffer.length || buffer.readUInt32LE(localHeaderOffset) !== 0x04034b50) {
+      throw new Error('Cabeçalho local ZIP inválido no arquivo .docx.');
+    }
     const localNameLen = buffer.readUInt16LE(localHeaderOffset + 26);
     const localExtraLen = buffer.readUInt16LE(localHeaderOffset + 28);
     const dataStart = localHeaderOffset + 30 + localNameLen + localExtraLen;
+    if (dataStart < 0 || dataStart + compSize > buffer.length) {
+      throw new Error('Payload compactado fora dos limites do arquivo .docx.');
+    }
     const rawData = buffer.subarray(dataStart, dataStart + compSize);
 
     let data: Buffer;
     if (compMethod === 0) {
       data = Buffer.from(rawData);
     } else if (compMethod === 8) {
-      data = zlib.inflateRawSync(rawData);
+      data = zlib.inflateRawSync(rawData, { maxOutputLength: MAX_ZIP_ENTRY_BYTES });
     } else {
       throw new Error(`Método de compressão ZIP não suportado (${compMethod}).`);
     }
+
+    totalUncompressedBytes += data.length;
+    if (totalUncompressedBytes > MAX_ZIP_TOTAL_BYTES) {
+      throw new Error('Tamanho total descompactado do arquivo .docx excede o limite de segurança.');
+    }
+
     entries.push({ name, data });
     cdOffset += 46 + nameLen + extraLen + commentLen;
   }

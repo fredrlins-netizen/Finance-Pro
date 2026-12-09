@@ -160,6 +160,9 @@ function parseExcelDateCell(val: unknown): string {
 }
 
 export function parseXlsxBuffer(buffer: ArrayBuffer): ImportedStatementRow[] {
+  if (!buffer || buffer.byteLength > 25 * 1024 * 1024) {
+    throw new Error('Planilha excede o limite máximo de 25 MiB para leitura de extrato.');
+  }
   const wb = XLSX.read(buffer, { type: 'array', cellDates: true });
   const firstSheetName = wb.SheetNames[0];
   if (!firstSheetName) {

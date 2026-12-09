@@ -194,7 +194,7 @@ export function registerDataHubRoutes(
         maxUploadBytes: MAX_EXCEL_UPLOAD_BYTES,
       });
     } catch (error) {
-      res.status(500).json({ error: error instanceof Error ? error.message : 'Erro ao listar layouts Excel.' });
+      res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao listar layouts Excel.') });
     }
   });
 

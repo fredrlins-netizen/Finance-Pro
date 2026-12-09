@@ -9,11 +9,10 @@ import { setAuditContextUser } from '../utils/auditContext.ts';
 import { ensureSecuritySchemaAndAutoAudit } from '../services/autoAudit.ts';
 
 const SESSION_SECRET =
-  process.env.SESSION_SECRET ||
-  crypto
-    .createHash('sha256')
-    .update(process.env.SQL_PASSWORD || 'financepro-corp-secret-2026')
-    .digest('hex');
+  process.env.SESSION_SECRET?.trim() ||
+  (process.env.SQL_PASSWORD?.trim()
+    ? crypto.createHash('sha256').update(process.env.SQL_PASSWORD.trim()).digest('hex')
+    : crypto.randomBytes(32).toString('hex'));
 
 export const SESSION_IDLE_TIMEOUT_MS = 3 * 60 * 60 * 1000; // 3 horas sem interação -> desconexão LGPD
 const SESSION_TOKEN_MAX_TTL_MS = 1000 * 60 * 60 * 12;
