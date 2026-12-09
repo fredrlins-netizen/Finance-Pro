@@ -1,19 +1,42 @@
-import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
+import { apiFetch, getAuthToken } from './api.ts';
 
 export type ThemeMode = 'light' | 'dark';
 
+export const DEFAULT_THEME: ThemeMode = 'dark';
+
 const THEME_STORAGE_KEY = 'fp_theme_mode';
+const USER_THEME_STORAGE_PREFIX = 'fp_theme_mode_user_';
 const listeners = new Set<(theme: ThemeMode) => void>();
 
+export function normalizeThemeMode(raw: unknown): ThemeMode | null {
+  if (raw === 'light' || raw === 'dark') return raw;
+  return null;
+}
+
 export function getStoredTheme(): ThemeMode {
-  if (typeof window === 'undefined') return 'light';
+  if (typeof window === 'undefined') return DEFAULT_THEME;
   try {
     const saved = window.localStorage.getItem(THEME_STORAGE_KEY);
-    if (saved === 'dark' || saved === 'light') return saved;
+    if (saved === 'light' || saved === 'dark') return saved;
   } catch {
     // ignore storage errors
   }
-  return 'light';
+  return DEFAULT_THEME;
+}
+
+export function getStoredThemeForUser(userId?: number | null, serverPreference?: unknown): ThemeMode {
+  const fromServer = normalizeThemeMode(serverPreference);
+  if (fromServer) return fromServer;
+  if (typeof window !== 'undefined' && typeof userId === 'number' && userId > 0) {
+    try {
+      const saved = window.localStorage.getItem(`${USER_THEME_STORAGE_PREFIX}${userId}`);
+      if (saved === 'light' || saved === 'dark') return saved;
+    } catch {
+      // ignore storage errors
+    }
+  }
+  return DEFAULT_THEME;
 }
 
 export function applyThemeToDom(theme: ThemeMode): void {
@@ -32,16 +55,31 @@ export function applyThemeToDom(theme: ThemeMode): void {
   }
 }
 
-export function setStoredTheme(theme: ThemeMode): void {
+export function setStoredTheme(theme: ThemeMode, userId?: number | null): void {
   try {
     if (typeof window !== 'undefined') {
       window.localStorage.setItem(THEME_STORAGE_KEY, theme);
+      if (typeof userId === 'number' && userId > 0) {
+        window.localStorage.setItem(`${USER_THEME_STORAGE_PREFIX}${userId}`, theme);
+      }
     }
   } catch {
     // ignore storage errors
   }
   applyThemeToDom(theme);
   listeners.forEach((fn) => fn(theme));
+}
+
+export function resetActiveThemeToDefault(): void {
+  try {
+    if (typeof window !== 'undefined') {
+      window.localStorage.setItem(THEME_STORAGE_KEY, DEFAULT_THEME);
+    }
+  } catch {
+    // ignore storage errors
+  }
+  applyThemeToDom(DEFAULT_THEME);
+  listeners.forEach((fn) => fn(DEFAULT_THEME));
 }
 
 export function subscribeTheme(fn: (theme: ThemeMode) => void): () => void {
@@ -56,6 +94,8 @@ interface ThemeContextValue {
   isDark: boolean;
   setTheme: (next: ThemeMode) => void;
   toggleTheme: () => void;
+  applyAuthenticatedUserTheme: (userId: number, serverPreference?: unknown) => ThemeMode;
+  resetThemeToDefault: () => void;
   sidebarCollapsed: boolean;
   hasOpenDossierDoc: boolean;
   setSidebarCollapsed: (collapsed: boolean) => void;
@@ -64,10 +104,12 @@ interface ThemeContextValue {
 }
 
 const ThemeContext = createContext<ThemeContextValue>({
-  theme: 'light',
-  isDark: false,
+  theme: DEFAULT_THEME,
+  isDark: true,
   setTheme: () => {},
   toggleTheme: () => {},
+  applyAuthenticatedUserTheme: () => DEFAULT_THEME,
+  resetThemeToDefault: () => {},
   sidebarCollapsed: false,
   hasOpenDossierDoc: false,
   setSidebarCollapsed: () => {},
@@ -75,12 +117,24 @@ const ThemeContext = createContext<ThemeContextValue>({
   acquireDocumentFocus: () => () => {},
 });
 
+function persistUserThemePreference(next: ThemeMode, userId: number | null) {
+  if (!userId || userId <= 0 || !getAuthToken()) return;
+  apiFetch('/api/auth/preferences/theme', {
+    method: 'PUT',
+    body: JSON.stringify({ themePreference: next }),
+    passive: true,
+  }).catch(() => {
+    // Keep local per-user theme preference if network request fails transiently
+  });
+}
+
 export const ThemeProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [theme, setThemeState] = useState<ThemeMode>(() => {
     const initial = getStoredTheme();
     applyThemeToDom(initial);
     return initial;
   });
+  const activeUserIdRef = useRef<number | null>(null);
   const [manualSidebarCollapsed, setManualSidebarCollapsed] = useState(false);
   const [openDocumentCount, setOpenDocumentCount] = useState(0);
 
@@ -90,14 +144,35 @@ export const ThemeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   }, [theme]);
 
   const setTheme = useCallback((next: ThemeMode) => {
-    setStoredTheme(next);
+    const userId = activeUserIdRef.current;
+    setStoredTheme(next, userId);
     setThemeState(next);
+    persistUserThemePreference(next, userId);
   }, []);
 
   const toggleTheme = useCallback(() => {
     const next: ThemeMode = getStoredTheme() === 'dark' ? 'light' : 'dark';
-    setStoredTheme(next);
+    const userId = activeUserIdRef.current;
+    setStoredTheme(next, userId);
     setThemeState(next);
+    persistUserThemePreference(next, userId);
+  }, []);
+
+  const applyAuthenticatedUserTheme = useCallback(
+    (userId: number, serverPreference?: unknown): ThemeMode => {
+      activeUserIdRef.current = userId > 0 ? userId : null;
+      const resolved = getStoredThemeForUser(userId, serverPreference);
+      setStoredTheme(resolved, userId);
+      setThemeState(resolved);
+      return resolved;
+    },
+    []
+  );
+
+  const resetThemeToDefault = useCallback(() => {
+    activeUserIdRef.current = null;
+    resetActiveThemeToDefault();
+    setThemeState(DEFAULT_THEME);
   }, []);
 
   const toggleSidebar = useCallback(() => {
@@ -124,6 +199,8 @@ export const ThemeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         isDark: theme === 'dark',
         setTheme,
         toggleTheme,
+        applyAuthenticatedUserTheme,
+        resetThemeToDefault,
         sidebarCollapsed,
         hasOpenDossierDoc,
         setSidebarCollapsed: setManualSidebarCollapsed,

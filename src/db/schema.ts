@@ -93,6 +93,7 @@ export const users = pgTable('users', {
   tempPassword: text('temp_password'),
   mustChangePassword: boolean('must_change_password').notNull().default(false),
   whatsappPhone: text('whatsapp_phone').notNull().default(''),
+  themePreference: text('theme_preference').notNull().default('dark'),
   active: boolean('active').notNull().default(true),
   points: integer('points').notNull().default(0),
   failedLoginAttempts: integer('failed_login_attempts').notNull().default(0),

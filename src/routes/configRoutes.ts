@@ -306,6 +306,7 @@ function sanitizeUserResponse(u: typeof users.$inferSelect) {
     allowedUnitIds: u.allowedUnitIds,
     documentPermissionOverrides: u.documentPermissionOverrides || {},
     whatsappPhone: u.whatsappPhone,
+    themePreference: (u.themePreference === 'light' ? 'light' : 'dark') as 'light' | 'dark',
     active: u.active,
     points: u.points,
     mustChangePassword: u.mustChangePassword,
@@ -1819,6 +1820,7 @@ export function registerConfigRoutes(
         allowedUnitIds?: number[];
         documentPermissionOverrides?: DocumentPermissionUserOverrides;
         whatsappPhone?: string;
+        themePreference?: string;
         password?: string;
         mustChangePassword?: boolean;
         active?: boolean;
@@ -1861,6 +1863,9 @@ export function registerConfigRoutes(
           whatsappPhone,
           active,
         };
+        if (body.themePreference === 'light' || body.themePreference === 'dark') {
+          updateSet.themePreference = body.themePreference;
+        }
         if (body.documentPermissionOverrides !== undefined) {
           updateSet.documentPermissionOverrides = normalizeUserDocOverrides(body.documentPermissionOverrides);
         }
@@ -1946,6 +1951,7 @@ export function registerConfigRoutes(
               ? normalizeUserDocOverrides(body.documentPermissionOverrides)
               : {},
             whatsappPhone,
+            themePreference: body.themePreference === 'light' ? 'light' : 'dark',
             passwordHash: hashPassword(rawPwd),
             mustChangePassword: body.mustChangePassword !== false,
             active,

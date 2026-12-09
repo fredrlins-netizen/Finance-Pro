@@ -65,13 +65,14 @@ export async function ensureSecuritySchemaAndAutoAudit(): Promise<void> {
         : pool;
 
     try {
-      // 1. Idempotent DDL for User Suspension & Work Schedules Multi-Scope + 15m Warning
+      // 1. Idempotent DDL for User Suspension, Theme Preference & Work Schedules Multi-Scope + 15m Warning
       await exec.query(`
         ALTER TABLE public.users
           ADD COLUMN IF NOT EXISTS suspended boolean NOT NULL DEFAULT false,
           ADD COLUMN IF NOT EXISTS suspended_reason text NOT NULL DEFAULT '',
           ADD COLUMN IF NOT EXISTS suspended_at timestamp without time zone,
-          ADD COLUMN IF NOT EXISTS suspended_by text NOT NULL DEFAULT '';
+          ADD COLUMN IF NOT EXISTS suspended_by text NOT NULL DEFAULT '',
+          ADD COLUMN IF NOT EXISTS theme_preference text NOT NULL DEFAULT 'dark';
 
         ALTER TABLE public.work_schedules
           ADD COLUMN IF NOT EXISTS unit_id integer,

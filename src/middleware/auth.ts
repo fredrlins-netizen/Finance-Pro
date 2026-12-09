@@ -217,6 +217,7 @@ export interface AuthRequest extends Request {
     allowedUnitIds: number[];
     mustChangePassword: boolean;
     points: number;
+    themePreference?: 'light' | 'dark';
     modulePermissions: Record<string, boolean>;
     documentPermissionOverrides?: import('../db/schema.ts').DocumentPermissionUserOverrides;
     groupDocumentPermissions?: import('../db/schema.ts').DocumentPermissionGroupMatrix | null;
@@ -491,6 +492,7 @@ export const requireAuth = async (req: AuthRequest, res: Response, next: NextFun
       allowedUnitIds: Array.isArray(dbUser.allowedUnitIds) ? dbUser.allowedUnitIds : [1],
       mustChangePassword: dbUser.mustChangePassword,
       points: dbUser.points,
+      themePreference: dbUser.themePreference === 'light' ? 'light' : 'dark',
       modulePermissions,
       documentPermissionOverrides: dbUser.documentPermissionOverrides || {},
       groupDocumentPermissions,

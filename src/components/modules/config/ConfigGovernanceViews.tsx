@@ -150,6 +150,7 @@ export const ConfigGroupsAndUsersView: React.FC<{
   const [usrAllowedUnits, setUsrAllowedUnits] = useState<number[]>([]);
   const [usrDocOverrides, setUsrDocOverrides] = useState<DocumentPermissionUserOverrides>(DEFAULT_USER_DOC_OVERRIDES);
   const [usrPhone, setUsrPhone] = useState('');
+  const [usrThemePreference, setUsrThemePreference] = useState<'dark' | 'light'>('dark');
   const [usrPassword, setUsrPassword] = useState('');
   const [usrMustChangePwd, setUsrMustChangePwd] = useState(true);
   const [usrActive, setUsrActive] = useState(true);
@@ -253,6 +254,7 @@ export const ConfigGroupsAndUsersView: React.FC<{
     setUsrAllowedUnits([firstUnit]);
     setUsrDocOverrides(DEFAULT_USER_DOC_OVERRIDES);
     setUsrPhone('');
+    setUsrThemePreference('dark');
     setUsrPassword('');
     setUsrMustChangePwd(true);
     setUsrActive(true);
@@ -279,6 +281,7 @@ export const ConfigGroupsAndUsersView: React.FC<{
       clientDocs: { ...DEFAULT_USER_DOC_OVERRIDES.clientDocs, ...(u.documentPermissionOverrides?.clientDocs || {}) },
     });
     setUsrPhone(u.whatsappPhone || '');
+    setUsrThemePreference(u.themePreference === 'light' ? 'light' : 'dark');
     setUsrPassword('');
     setUsrMustChangePwd(false);
     setUsrActive(u.active !== false);
@@ -338,6 +341,7 @@ export const ConfigGroupsAndUsersView: React.FC<{
           allowedUnitIds: usrAllowedUnits.length > 0 ? usrAllowedUnits : [usrDefaultUnitId],
           documentPermissionOverrides: usrDocOverrides,
           whatsappPhone: usrPhone.trim(),
+          themePreference: usrThemePreference,
           password: usrPassword.trim() || undefined,
           mustChangePassword: usrMustChangePwd,
           active: usrActive,
@@ -1001,16 +1005,29 @@ export const ConfigGroupsAndUsersView: React.FC<{
                   className="w-full rounded-lg border border-slate-200 px-3 py-2 font-mono tabular-nums dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                 />
               </div>
-              <div className="sm:col-span-2">
+              <div>
                 <label className="block font-semibold text-slate-700 mb-1 dark:text-slate-200">
-                  {editUsrId ? 'Nova Senha (Opcional — mínimo 6 caracteres)' : 'Senha Inicial (Opcional — aleatória automática se vazia)'}
+                  Tema da Interface (Padrão: Dark)
+                </label>
+                <select
+                  value={usrThemePreference}
+                  onChange={(e) => setUsrThemePreference(e.target.value === 'light' ? 'light' : 'dark')}
+                  className="w-full rounded-lg border border-slate-200 px-3 py-2 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                >
+                  <option value="dark">Escuro (Dark · Padrão)</option>
+                  <option value="light">Claro (White)</option>
+                </select>
+              </div>
+              <div>
+                <label className="block font-semibold text-slate-700 mb-1 dark:text-slate-200">
+                  {editUsrId ? 'Nova Senha (Opcional — mín. 6 car.)' : 'Senha Inicial (Opcional)'}
                 </label>
                 <input
                   type="password"
                   value={usrPassword}
                   onChange={(e) => setUsrPassword(e.target.value)}
-                  placeholder={editUsrId ? 'Deixe vazio para não alterar' : 'Mínimo 6 caracteres (ou deixe vazio)'}
-                  className="w-full rounded-lg border border-slate-200 px-3 py-2 font-mono dark:border-slate-700"
+                  placeholder={editUsrId ? 'Deixe vazio para não alterar' : 'Mínimo 6 caracteres (ou vazio)'}
+                  className="w-full rounded-lg border border-slate-200 px-3 py-2 font-mono dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                 />
               </div>
             </div>

@@ -143,6 +143,7 @@ export interface AuthUser {
   allowedUnitIds: number[];
   mustChangePassword: boolean;
   points: number;
+  themePreference?: 'light' | 'dark';
   documentPermissionOverrides?: DocumentPermissionUserOverrides;
 }
 
@@ -1209,6 +1210,7 @@ export interface ConfigUserItem {
   allowedUnitIds: number[];
   documentPermissionOverrides?: DocumentPermissionUserOverrides;
   whatsappPhone: string;
+  themePreference?: 'light' | 'dark';
   active: boolean;
   points: number;
   failedLoginAttempts?: number;

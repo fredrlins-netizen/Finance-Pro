@@ -197,7 +197,16 @@ const NAV_GROUPS: Array<{ key: NavItem['group']; title: string }> = [
 ];
 
 export default function App() {
-  const { isDark, toggleTheme, sidebarCollapsed, hasOpenDossierDoc, toggleSidebar } = useTheme();
+  const {
+    theme,
+    isDark,
+    toggleTheme,
+    applyAuthenticatedUserTheme,
+    resetThemeToDefault,
+    sidebarCollapsed,
+    hasOpenDossierDoc,
+    toggleSidebar,
+  } = useTheme();
   const [tokenReady, setTokenReady] = useState(false);
   const [authChecking, setAuthChecking] = useState(true);
   const [currentUser, setCurrentUser] = useState<AuthUser | null>(null);
@@ -356,6 +365,7 @@ export default function App() {
         docPermissionSummary?: UserDocPermissionSummary | null;
       }>('/api/auth/me');
       setCurrentUser(me.user);
+      applyAuthenticatedUserTheme(me.user.id, me.user.themePreference);
       setUnits(me.units);
       setAllUnits(me.allUnits);
       setGroup(me.group);
@@ -373,7 +383,7 @@ export default function App() {
     } finally {
       setAuthChecking(false);
     }
-  }, [refreshNavCounts]);
+  }, [applyAuthenticatedUserTheme, refreshNavCounts]);
 
   const tokenReadyRef = React.useRef(false);
   useEffect(() => {
@@ -650,7 +660,7 @@ export default function App() {
     setNavIntent(null);
   }, []);
 
-  const handleAuthenticated = async (token: string) => {
+  const handleAuthenticated = async (token: string, loggedUser?: AuthUser) => {
     setForcedLockMessage('');
     try {
       localStorage.setItem('fp_last_activity_at', String(Date.now()));
@@ -659,6 +669,9 @@ export default function App() {
     }
     if (token.startsWith('corp.')) {
       sessionStorage.setItem('fp_corp_token', token);
+    }
+    if (loggedUser?.id) {
+      applyAuthenticatedUserTheme(loggedUser.id, loggedUser.themePreference);
     }
     activeModuleRef.current = 'home';
     setActiveModule('home');
@@ -681,6 +694,7 @@ export default function App() {
     } catch {
       // ignore storage failure
     }
+    resetThemeToDefault();
     setAuthToken(null);
     setCurrentUser(null);
     setDocPermissionSummary(null);
@@ -700,7 +714,7 @@ export default function App() {
     setSearchModalOpen(false);
     setLiveAlert('');
     await signOut(auth).catch(() => {});
-  }, []);
+  }, [resetThemeToDefault]);
 
   // Monitor de Inatividade (3 horas) + Listener de bloqueio/expiração de sessão
   useEffect(() => {
@@ -1153,11 +1167,19 @@ export default function App() {
 
           <PWAInstallButton />
 
-          {/* Dark / White Theme Toggle */}
+          {/* Dark / White Theme Toggle (persisted per authenticated user) */}
           <button
             type="button"
-            onClick={toggleTheme}
-            title={isDark ? 'Alternar para Modo Claro (White)' : 'Alternar para Modo Escuro (Dark)'}
+            onClick={() => {
+              const nextTheme = theme === 'dark' ? 'light' : 'dark';
+              setCurrentUser((prev) => (prev ? { ...prev, themePreference: nextTheme } : prev));
+              toggleTheme();
+            }}
+            title={
+              isDark
+                ? 'Alternar para Modo Claro (White) · Preferência salva no seu usuário'
+                : 'Alternar para Modo Escuro (Dark) · Preferência salva no seu usuário'
+            }
             aria-label={isDark ? 'Alternar para Modo Claro' : 'Alternar para Modo Escuro'}
             className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2.5 py-1.5 text-xs font-semibold text-slate-700 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-700 whitespace-nowrap min-h-[38px] transition-colors"
           >

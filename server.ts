@@ -85,7 +85,7 @@ import {
 } from './src/services/documentAccessService.ts';
 import { ensureSystemModuleDocsSeed } from './src/services/systemDocsCatalog.ts';
 import { dispatchIviSectorNotification } from './src/services/internalMessaging.ts';
-import { autoAuditRequestMiddleware } from './src/services/autoAudit.ts';
+import { autoAuditRequestMiddleware, ensureSecuritySchemaAndAutoAudit } from './src/services/autoAudit.ts';
 import { getEntityTypeAliases, normalizeAuditLogRecord } from './src/utils/auditDiff.ts';
 import { startBackupScheduler } from './src/services/backupScheduler.ts';
 import { syncClientLegalAndEscavadorStatus } from './src/services/legalSync.ts';
@@ -486,6 +486,9 @@ async function ensureSqlHostProxySocket(force = false): Promise<void> {
 
 async function startServer() {
   await ensureSqlHostProxySocket(true);
+  await ensureSecuritySchemaAndAutoAudit().catch((err) => {
+    console.warn('Startup schema ensure warning:', err instanceof Error ? err.message : err);
+  });
   await hydrateMessagingConfigsFromDb();
   const app = express();
   app.disable('x-powered-by');
@@ -640,6 +643,7 @@ async function startServer() {
       }
 
       const authPayload = await runWithSqlReconnect(async () => {
+        await ensureSecuritySchemaAndAutoAudit();
         await ensureInitialSeed();
         const rows = await db
           .select()
@@ -726,6 +730,7 @@ async function startServer() {
               allowedUnitIds: user.allowedUnitIds,
               mustChangePassword: user.mustChangePassword || matchesTemp,
               points: user.points,
+              themePreference: user.themePreference === 'light' ? 'light' : 'dark',
             },
           },
         };
@@ -850,6 +855,26 @@ async function startServer() {
     } catch (error) {
       console.error('Change password error:', error);
       res.status(500).json({ error: 'Erro ao atualizar senha.' });
+    }
+  });
+
+  // Protected: Persist per-user UI theme preference ('dark' default | 'light')
+  app.put('/api/auth/preferences/theme', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const rawTheme = String((req.body as { themePreference?: unknown })?.themePreference || '')
+        .trim()
+        .toLowerCase();
+      if (rawTheme !== 'dark' && rawTheme !== 'light') {
+        return res.status(400).json({ error: 'Tema inválido. Utilize "dark" ou "light".' });
+      }
+      await db
+        .update(users)
+        .set({ themePreference: rawTheme })
+        .where(eq(users.id, req.authUser!.id));
+      res.json({ ok: true, themePreference: rawTheme });
+    } catch (error) {
+      console.error('Update theme preference error:', error);
+      res.status(500).json({ error: 'Erro ao salvar preferência de tema do usuário.' });
     }
   });
 
@@ -11277,7 +11302,7 @@ async function startServer() {
       const [allUnits, allGroups, allUsers, schedules, fields, categories, settings, logs, channels, operators, templates] = await Promise.all([
         db.select().from(units).orderBy(units.id),
         db.select().from(userGroups).orderBy(userGroups.id),
-        db.select({ id: users.id, uid: users.uid, email: users.email, name: users.name, role: users.role, groupId: users.groupId, defaultUnitId: users.defaultUnitId, allowedUnitIds: users.allowedUnitIds, documentPermissionOverrides: users.documentPermissionOverrides, active: users.active, whatsappPhone: users.whatsappPhone, points: users.points }).from(users),
+        db.select({ id: users.id, uid: users.uid, email: users.email, name: users.name, role: users.role, groupId: users.groupId, defaultUnitId: users.defaultUnitId, allowedUnitIds: users.allowedUnitIds, documentPermissionOverrides: users.documentPermissionOverrides, active: users.active, whatsappPhone: users.whatsappPhone, themePreference: users.themePreference, points: users.points }).from(users),
         db.select().from(workSchedules).orderBy(workSchedules.id),
         db.select().from(customFields).orderBy(customFields.id),
         db.select().from(paymentCategories).orderBy(paymentCategories.id),

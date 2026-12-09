@@ -9,7 +9,7 @@
     <meta property="og:description" content="Plataforma corporativa multi-unidade para gestão de negociações bancárias, auditoria, jurídico e cobrança." />
     <meta property="og:type" content="website" />
     <meta name="twitter:card" content="summary_large_image" />
-    <meta name="theme-color" content="#0F172A" />
+    <meta name="theme-color" content="#020617" />
     <meta name="mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="default" />
@@ -23,7 +23,10 @@
       (function () {
         try {
           var t = localStorage.getItem('fp_theme_mode');
-          if (t === 'dark') {
+          if (t === 'light') {
+            document.documentElement.classList.remove('dark');
+            document.documentElement.style.colorScheme = 'light';
+          } else {
             document.documentElement.classList.add('dark');
             document.documentElement.style.colorScheme = 'dark';
           }
