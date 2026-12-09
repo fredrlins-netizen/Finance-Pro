@@ -158,7 +158,10 @@ function attachAuditPoolHooks(pool: Pool) {
 
 export const createPool = () => {
   if (!global._postgresPool) {
-    const instance = new Pool({
+    const connectionString = process.env.DATABASE_URL?.trim();
+    const instance = new Pool(connectionString
+      ? { connectionString }
+      : {
       host: process.env.SQL_HOST,
       user: process.env.SQL_USER,
       password: process.env.SQL_PASSWORD,
@@ -180,7 +183,10 @@ export const createPool = () => {
 };
 
 export async function probeDatabaseHealth(timeoutMs = 3500): Promise<boolean> {
-  const client = new Client({
+  const connectionString = process.env.DATABASE_URL?.trim();
+  const client = new Client(connectionString
+    ? { connectionString }
+    : {
     host: process.env.SQL_HOST,
     user: process.env.SQL_USER,
     password: process.env.SQL_PASSWORD,
