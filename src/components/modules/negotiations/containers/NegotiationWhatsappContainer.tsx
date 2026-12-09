@@ -5,12 +5,14 @@ import {
   Download,
   FileText,
   Paperclip,
+  Phone,
   RefreshCw,
   Send,
   Sparkles,
   Zap,
 } from 'lucide-react';
-import { apiFetch, fetchAuthenticatedBlob } from '../../../../lib/api.ts';
+import { apiFetch, fetchAuthenticatedBlob, toPlus55UnmaskedPhone } from '../../../../lib/api.ts';
+import { WhatsappVoiceCallIviBar } from '../../../WhatsappVoiceCallIviBar.tsx';
 import type { BankContactItem, Negotiation, NegotiationIviAdvisorPayload } from '../../../../types.ts';
 import type { WhatsappDualPayload, WhatsappMessageItem } from '../types.ts';
 
@@ -58,6 +60,7 @@ export const NegotiationWhatsappContainer: React.FC<NegotiationWhatsappContainer
     detail?: string;
   } | null>(null);
   const [showHsmDrawer, setShowHsmDrawer] = useState(false);
+  const [showVoiceCallBar, setShowVoiceCallBar] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const filteredWaMessages = useMemo(() => {
@@ -91,10 +94,15 @@ export const NegotiationWhatsappContainer: React.FC<NegotiationWhatsappContainer
     return list[0] || null;
   }, [waData?.bankContacts, bankContactsList, waBankContactFilterId, negotiation.selectedBankContactId]);
 
-  const activeRecipientPhone =
+  const rawRecipientPhone =
     waChannelTarget === 'BANCO'
-      ? activeBankContact?.mobile || activeBankContact?.phone || 'Sem número'
-      : waData?.client?.mobile || waData?.client?.phone || 'Sem número';
+      ? activeBankContact?.mobile || activeBankContact?.phone || ''
+      : waData?.client?.mobile || waData?.client?.phone || '';
+  const activeRecipientPhone = toPlus55UnmaskedPhone(rawRecipientPhone) || rawRecipientPhone || 'Sem número';
+  const activeThreadForCall = useMemo(() => {
+    const list = waChannelTarget === 'BANCO' ? waData?.bankThreads || [] : waData?.clientThreads || [];
+    return list[0] || null;
+  }, [waChannelTarget, waData?.bankThreads, waData?.clientThreads]);
 
   const handleSendText = async () => {
     const text = waMessageInput.trim();
@@ -443,6 +451,18 @@ export const NegotiationWhatsappContainer: React.FC<NegotiationWhatsappContainer
           </div>
 
           <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setShowVoiceCallBar((v) => !v)}
+              className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-semibold whitespace-nowrap ${
+                showVoiceCallBar
+                  ? 'border-emerald-600 bg-emerald-50 text-emerald-800 dark:border-emerald-500 dark:bg-emerald-950/60 dark:text-emerald-300'
+                  : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800'
+              }`}
+            >
+              <Phone className="w-3 h-3 text-emerald-600 dark:text-emerald-400" />
+              Ligar + Ivi
+            </button>
             {(providersMeta?.gotalkHsmTemplates?.length || 0) > 0 && provider === 'gotalk' && (
               <button
                 type="button"
@@ -463,6 +483,23 @@ export const NegotiationWhatsappContainer: React.FC<NegotiationWhatsappContainer
             </button>
           </div>
         </div>
+
+        {showVoiceCallBar && (
+          <div className="border-b border-slate-200 bg-slate-50/60 px-3 py-2 dark:border-slate-700 dark:bg-slate-900">
+            <WhatsappVoiceCallIviBar
+              compact
+              clientId={negotiation.clientId}
+              thread={activeThreadForCall}
+              phone={activeRecipientPhone === 'Sem número' ? '' : activeRecipientPhone}
+              contactName={
+                waChannelTarget === 'BANCO'
+                  ? `${activeBankContact ? activeBankContact.name : 'Mesa'} · ${negotiation.bankName}`
+                  : negotiation.clientName || ''
+              }
+              onCallCompleted={onRefreshWhatsapp}
+            />
+          </div>
+        )}
 
         {/* HSM Template Selector Strip */}
         {showHsmDrawer && (providersMeta?.gotalkHsmTemplates?.length || 0) > 0 && (
@@ -512,9 +549,14 @@ export const NegotiationWhatsappContainer: React.FC<NegotiationWhatsappContainer
                       : 'mr-auto bg-white border border-slate-200 text-slate-800 dark:bg-slate-900 dark:border-slate-700 dark:text-slate-100'
                   }`}
                 >
-                  <div className="flex items-center justify-between gap-4 text-[10px] opacity-80 mb-1">
-                    <strong>{m.senderName}</strong>
-                    <span className="inline-flex items-center gap-1 font-mono tabular-nums">
+                  <div className="flex items-center justify-between gap-4 text-[10px] opacity-85 mb-1">
+                    <span className="truncate">
+                      <strong>{m.senderName}</strong>
+                      {m.operatorName && m.operatorName !== m.senderName && (
+                        <span className="ml-1 font-normal opacity-90">· Op: {m.operatorName}</span>
+                      )}
+                    </span>
+                    <span className="inline-flex items-center gap-1 font-mono tabular-nums shrink-0">
                       {m.createdAt ? new Date(m.createdAt).toLocaleString('pt-BR') : ''}
                       {isOutbound &&
                         (m.ackStatus && m.ackStatus >= 2 ? (

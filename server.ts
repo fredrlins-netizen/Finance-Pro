@@ -37,6 +37,7 @@ import {
   bankAccountApiConfigs,
   bankMovements,
   banks,
+  bankContacts,
   unitWhatsappCredentials,
   whatsappThreads,
   whatsappMessages,
@@ -117,6 +118,8 @@ import {
   getIviChainConfig,
   iviDraftCollectionMessage,
   iviRespondProspection,
+  iviSummarizeCallTranscript,
+  iviSummarizeCollectionWhatsapp,
   iviSummarizeConversation,
   iviTranscribeAudioNote,
   iviTranslateLegalDispatch,
@@ -124,7 +127,12 @@ import {
 } from './src/services/ivi.ts';
 import {
   authenticate as authenticateGotalk,
+  brPhoneKey,
+  extractGotalkOperatorInfo,
   fetchGotalkAllChannels,
+  fetchGotalkAttendances,
+  fetchGotalkAttendanceMessages,
+  fetchGotalkContactsPage,
   fetchGotalkHsmTemplates,
   fetchGotalkOperators,
   getGotalkStatus,
@@ -141,6 +149,7 @@ import {
   sendGotalkTemplateByName,
   timingSafeEqualStr,
   toGotalkPhone,
+  toPlus55UnmaskedPhone,
 } from './src/services/gotalk.ts';
 import {
   connectUazapiInstance,
@@ -1759,14 +1768,99 @@ async function startServer() {
       if (!lead) return res.status(404).json({ error: 'Lead não encontrado.' });
       if (!isUnitPermitted(req, lead.unitId)) return res.status(403).json({ error: 'Unidade do lead não autorizada.' });
 
+      const baseTranscript = Array.isArray(lead.aiTranscript) ? [...lead.aiTranscript] : [];
+      const [allThreads, allUsers] = await Promise.all([
+        db.select().from(whatsappThreads).orderBy(desc(whatsappThreads.updatedAt)),
+        db.select({ id: users.id, name: users.name }).from(users),
+      ]);
+      const userMap = new Map(allUsers.map((u) => [u.id, u.name]));
+      const matchingThreads = allThreads.filter(
+        (t) =>
+          (lead.primaryThreadId && t.id === lead.primaryThreadId) ||
+          (lead.phone && phonesMatchBR(t.contactPhone, lead.phone))
+      );
+
+      let mergedTranscript = baseTranscript;
+      let resolvedPrimaryThreadId = lead.primaryThreadId ?? null;
+
+      if (matchingThreads.length > 0) {
+        if (!resolvedPrimaryThreadId) {
+          const preferredThread =
+            matchingThreads.find((t) =>
+              lead.channel === 'whatsapp_gotalk'
+                ? t.provider === 'gotalk'
+                : lead.channel === 'whatsapp_uazapi'
+                ? t.provider === 'uazapi'
+                : true
+            ) || matchingThreads[0];
+          resolvedPrimaryThreadId = preferredThread?.id ?? null;
+        }
+        const threadIds = matchingThreads.map((t) => t.id);
+        const threadMap = new Map(matchingThreads.map((t) => [t.id, t]));
+        const waMsgs = await db
+          .select()
+          .from(whatsappMessages)
+          .where(inArray(whatsappMessages.threadId, threadIds))
+          .orderBy(asc(whatsappMessages.createdAt));
+
+        const seenExtIds = new Set(
+          baseTranscript
+            .map((item) => item.externalMessageId)
+            .filter((v): v is string => Boolean(v && v.trim()))
+        );
+        const seenKeys = new Set(
+          baseTranscript.map((item) => `${item.sender}:${String(item.text || '').trim().slice(0, 60)}`)
+        );
+
+        const extraItems: typeof baseTranscript = [];
+        for (const m of waMsgs) {
+          const th = threadMap.get(m.threadId);
+          const resolvedOp =
+            (!isGenericOperatorPlaceholder(m.operatorName) ? m.operatorName : null) ||
+            (!isGenericOperatorPlaceholder(th?.operatorName) ? th?.operatorName : null) ||
+            (th?.assignedOperatorId ? userMap.get(th.assignedOperatorId) || null : null) ||
+            'Operador';
+          const senderKey = m.direction === 'inbound' ? 'cliente' : 'operador';
+          const bodyClean = String(m.body || '').trim();
+          const dedupKey = `${senderKey}:${bodyClean.slice(0, 60)}`;
+          if (m.externalMessageId && seenExtIds.has(m.externalMessageId)) continue;
+          if (seenKeys.has(dedupKey)) continue;
+          if (m.externalMessageId) seenExtIds.add(m.externalMessageId);
+          seenKeys.add(dedupKey);
+
+          extraItems.push({
+            sender: senderKey,
+            text:
+              m.attachmentName && !bodyClean.includes(m.attachmentName)
+                ? `${bodyClean ? `${bodyClean} ` : ''}[Anexo: ${m.attachmentName}]`
+                : bodyClean || (m.attachmentName ? `[Anexo: ${m.attachmentName}]` : `[${m.contentType}]`),
+            provider: th?.provider || 'gotalk',
+            type: (m.contentType === 'audio' ? 'audio' : 'text') as 'text' | 'audio',
+            audioTranscript: m.iviAudioTranscript || undefined,
+            authorName: m.direction === 'inbound' ? th?.contactName || lead.name || 'Cliente' : resolvedOp,
+            sourceProvider: th?.provider || 'gotalk',
+            externalMessageId: m.externalMessageId || `wa-msg-${m.id}`,
+            timestamp: (m.createdAt ? new Date(m.createdAt) : new Date()).toISOString(),
+          });
+        }
+
+        if (extraItems.length > 0) {
+          mergedTranscript = [...baseTranscript, ...extraItems].sort(
+            (a, b) => new Date(a.timestamp || 0).getTime() - new Date(b.timestamp || 0).getTime()
+          );
+        }
+      }
+
       const sumRes = await iviSummarizeConversation({
-        leadName: lead.name || 'Cliente sem nome',
+        leadName: lead.name || matchingThreads[0]?.contactName || 'Cliente sem nome',
         channel: lead.channel,
-        transcript: Array.isArray(lead.aiTranscript) ? lead.aiTranscript : [],
+        transcript: mergedTranscript,
       });
       const [updated] = await db
         .update(prospectionLeads)
         .set({
+          primaryThreadId: resolvedPrimaryThreadId,
+          aiTranscript: mergedTranscript,
           summaryText: sumRes.summary,
           summaryAuthor: `Ivi IA (${req.authUser!.name})`,
           summaryUpdatedAt: new Date(),
@@ -1774,7 +1868,7 @@ async function startServer() {
         .where(eq(prospectionLeads.id, leadId))
         .returning();
 
-      res.json({ lead: updated });
+      res.json({ lead: updated, syncedWhatsappMessages: mergedTranscript.length - baseTranscript.length });
     } catch (error) {
       console.error('Summarize lead error:', error);
       res.status(500).json({ error: 'Erro ao gerar resumo com a Ivi.' });
@@ -1865,6 +1959,7 @@ async function startServer() {
         callRes = await makeUazapiCall(creds, lead.phone, Boolean(isVideo));
       }
 
+      const unmaskedToNumber = toPlus55UnmaskedPhone(lead.phone) || formatPhoneWithPlus55(lead.phone);
       const [callLog] = await db
         .insert(whatsappCallLogs)
         .values({
@@ -1874,7 +1969,7 @@ async function startServer() {
           callId: callRes.callId || '',
           direction: 'outbound',
           fromNumber,
-          toNumber: formatPhoneWithPlus55(lead.phone),
+          toNumber: unmaskedToNumber,
           callType: isVideo ? 'video' : 'voice',
           status: callRes.status,
           provider: chosenProvider,
@@ -1986,17 +2081,27 @@ async function startServer() {
       });
 
       const trans = await iviTranscribeAudioNote(audioDataUri, parsed.mimeType);
+      const durSec = Number(durationSeconds || callLog.durationSeconds || 0);
+      const callSumRes = await iviSummarizeCallTranscript({
+        contactName: lead.name || 'Cliente WhatsApp',
+        phone: toPlus55UnmaskedPhone(lead.phone) || lead.phone,
+        callType: callLog.callType || 'voice',
+        durationSeconds: durSec,
+        operatorName: req.authUser!.name,
+        transcriptText: trans.transcript,
+      });
 
       const [updatedCall] = await db
         .update(whatsappCallLogs)
         .set({
           status: 'ended',
-          durationSeconds: Number(durationSeconds || callLog.durationSeconds || 0),
+          durationSeconds: durSec,
           recordingSha256: stored.sha256Hash,
           recordingStorageUri: stored.storageUri,
           recordingMimeType: parsed.mimeType,
           recordingFileName: safeName,
           audioTranscript: trans.transcript,
+          callSummary: callSumRes.summary,
           endedAt: callLog.endedAt || new Date(),
         })
         .where(eq(whatsappCallLogs.id, callLog.id))
@@ -2010,7 +2115,7 @@ async function startServer() {
         provider: callLog.provider,
         archiveType: 'call_recording',
         contactName: lead.name || 'Cliente WhatsApp',
-        contactPhone: lead.phone,
+        contactPhone: toPlus55UnmaskedPhone(lead.phone) || lead.phone,
         fileName: safeName,
         mimeType: parsed.mimeType,
         sizeBytes: stored.sizeBytes,
@@ -2020,12 +2125,44 @@ async function startServer() {
         createdByName: req.authUser!.name,
       });
 
+      if (lead.primaryThreadId) {
+        const [callMsg] = await db
+          .insert(whatsappMessages)
+          .values({
+            threadId: lead.primaryThreadId,
+            externalMessageId: `call-summary-${callLog.id}`,
+            direction: 'outbound',
+            contentType: 'audio',
+            body: `📞 Resumo Ivi da Ligação (${durSec}s):\n${callSumRes.summary}`,
+            attachmentUrl: `/api/bucket/objects/${stored.sha256Hash}?name=${encodeURIComponent(safeName)}&mime=${encodeURIComponent(parsed.mimeType)}&preview=1`,
+            attachmentName: safeName,
+            attachmentMimeType: parsed.mimeType,
+            mediaSha256: stored.sha256Hash,
+            mediaStorageUri: stored.storageUri,
+            iviAudioTranscript: trans.transcript,
+            ackStatus: 2,
+            deliveryProvider: callLog.provider || 'uazapi',
+            deliveryStatus: 'sent',
+            operatorName: req.authUser!.name,
+            senderName: 'Ivi IA · Resumo de Ligação',
+          })
+          .returning();
+        await db
+          .update(whatsappThreads)
+          .set({
+            lastMessagePreview: `📞 Resumo Ivi: ${callSumRes.summary.slice(0, 80)}`,
+            updatedAt: new Date(),
+          })
+          .where(eq(whatsappThreads.id, lead.primaryThreadId));
+        broadcast('whatsapp:message', callMsg);
+      }
+
       const nextTranscript = [
         ...(Array.isArray(lead.aiTranscript) ? lead.aiTranscript : []),
         {
           sender: 'operador',
           type: 'audio' as const,
-          text: `[Gravação de Ligação ${callLog.provider.toUpperCase()}]: ${safeName}`,
+          text: `[Gravação de Ligação ${callLog.provider.toUpperCase()}]: ${safeName}\n\n${callSumRes.summary}`,
           audioTranscript: trans.transcript,
           provider: trans.provider,
           authorName: req.authUser!.name,
@@ -2050,7 +2187,7 @@ async function startServer() {
         .set({
           hasPhoneCall: true,
           aiTranscript: nextTranscript,
-          summaryText: sumRes.summary,
+          summaryText: callSumRes.summary || sumRes.summary,
           summaryAuthor: `Ivi IA (${req.authUser!.name})`,
           summaryUpdatedAt: new Date(),
           lastMessageAt: new Date(),
@@ -2058,7 +2195,13 @@ async function startServer() {
         .where(eq(prospectionLeads.id, leadId));
 
       const snap = await archiveLeadConversationSnapshot(leadId, callLog.provider, req.authUser!.name);
-      res.json({ lead: snap?.lead, callLog: updatedCall, archive: snap?.archive, transcript: trans.transcript });
+      res.json({
+        lead: snap?.lead,
+        callLog: updatedCall,
+        archive: snap?.archive,
+        transcript: trans.transcript,
+        callSummary: callSumRes.summary,
+      });
     } catch (error) {
       console.error('Save call recording error:', error);
       res.status(500).json({ error: 'Erro ao gravar e transcrever ligação no BucketDaInvicta.' });
@@ -3132,8 +3275,339 @@ async function startServer() {
     }
   });
 
+  function isGenericOperatorPlaceholder(name: string | null | undefined): boolean {
+    const clean = String(name || '').trim().toLowerCase();
+    return (
+      !clean ||
+      clean === 'consultor uazapi' ||
+      clean === 'operador uazapi' ||
+      clean === 'consultor gotalk' ||
+      clean === 'operador gotalk' ||
+      clean === 'gotalk' ||
+      clean === 'fila automática ivi' ||
+      clean === 'fila automatica ivi' ||
+      clean === 'operador' ||
+      clean === 'sistema' ||
+      clean === 'cliente' ||
+      clean === '[object object]'
+    );
+  }
+
+  function normalizePersonNameForMatch(value: string | null | undefined): string {
+    return String(value || '')
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toLowerCase()
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  async function resolveGotalkOperatorBinding(opts: {
+    gotalkOperatorId?: string | null;
+    operatorName?: string | null;
+    operatorEmail?: string | null;
+    operatorPhone?: string | null;
+  }): Promise<{ operatorName: string | null; assignedOperatorId: number | null }> {
+    const [gtOps, allUsers] = await Promise.all([
+      db.select().from(gotalkOperators),
+      db
+        .select({ id: users.id, name: users.name, email: users.email, whatsappPhone: users.whatsappPhone })
+        .from(users),
+    ]);
+    const rawName = !isGenericOperatorPlaceholder(opts.operatorName) ? String(opts.operatorName || '').trim() : '';
+    const normName = normalizePersonNameForMatch(rawName);
+    const normEmail = String(opts.operatorEmail || '').trim().toLowerCase();
+
+    const matchedGtOp =
+      (opts.gotalkOperatorId ? gtOps.find((o) => o.gotalkOperatorId === opts.gotalkOperatorId) : undefined) ||
+      (normEmail ? gtOps.find((o) => (o.email || '').trim().toLowerCase() === normEmail) : undefined) ||
+      (opts.operatorPhone ? gtOps.find((o) => o.phone && phonesMatchBR(o.phone, opts.operatorPhone)) : undefined) ||
+      (normName ? gtOps.find((o) => normalizePersonNameForMatch(o.name) === normName) : undefined);
+
+    const matchedUser =
+      (matchedGtOp?.collaboratorId ? allUsers.find((u) => u.id === matchedGtOp.collaboratorId) : undefined) ||
+      (normEmail ? allUsers.find((u) => u.email.trim().toLowerCase() === normEmail) : undefined) ||
+      (opts.operatorPhone
+        ? allUsers.find((u) => u.whatsappPhone && phonesMatchBR(u.whatsappPhone, opts.operatorPhone))
+        : undefined) ||
+      (normName ? allUsers.find((u) => normalizePersonNameForMatch(u.name) === normName) : undefined) ||
+      (matchedGtOp?.name
+        ? allUsers.find((u) => normalizePersonNameForMatch(u.name) === normalizePersonNameForMatch(matchedGtOp.name))
+        : undefined);
+
+    const resolvedName =
+      matchedUser?.name ||
+      (!isGenericOperatorPlaceholder(matchedGtOp?.name) ? matchedGtOp?.name || null : null) ||
+      (rawName || null);
+
+    return {
+      operatorName: resolvedName,
+      assignedOperatorId: matchedUser?.id ?? matchedGtOp?.collaboratorId ?? null,
+    };
+  }
+
+  async function buildUazapiInstanceOperatorMap(): Promise<Map<string, string>> {
+    const [instRows, collabRows] = await Promise.all([
+      db.select().from(unitWhatsappCredentials),
+      db.select({ id: collaborators.id, name: collaborators.name }).from(collaborators),
+    ]);
+    const collabNameMap = new Map(collabRows.map((c) => [c.id, c.name]));
+    const map = new Map<string, string>();
+    for (const r of instRows) {
+      const op =
+        (r.assignedCollaboratorId ? collabNameMap.get(r.assignedCollaboratorId) : null) ||
+        (r.profileName && !isGenericOperatorPlaceholder(r.profileName) ? r.profileName : null) ||
+        (r.label && !isGenericOperatorPlaceholder(r.label) ? r.label : null) ||
+        '';
+      if (r.uazapiInstanceId && op) {
+        map.set(r.uazapiInstanceId, op.trim());
+      }
+    }
+    return map;
+  }
+
+  function pickUazapiOperatorName(opts: {
+    fromMe: boolean;
+    explicitOperator?: string | null;
+    senderCandidate?: string | null;
+    instanceOperator?: string | null;
+    threadOperator?: string | null;
+    fallbackUserName?: string | null;
+    rawPhoneDigits?: string | null;
+  }): string | null {
+    const phoneDigits = String(opts.rawPhoneDigits || '').replace(/\D/g, '');
+    const isPhoneStr = (val: string) => {
+      const d = val.replace(/\D/g, '');
+      return Boolean(d && phoneDigits && (d === phoneDigits || d.slice(-8) === phoneDigits.slice(-8)));
+    };
+    const valid = (v?: string | null) => {
+      const s = String(v || '').trim();
+      if (!s || isGenericOperatorPlaceholder(s) || isPhoneStr(s)) return '';
+      return s;
+    };
+
+    if (opts.fromMe) {
+      return (
+        valid(opts.explicitOperator) ||
+        valid(opts.instanceOperator) ||
+        valid(opts.senderCandidate) ||
+        valid(opts.fallbackUserName) ||
+        valid(opts.threadOperator) ||
+        'Operador UaZapi'
+      );
+    }
+    return (
+      valid(opts.explicitOperator) ||
+      valid(opts.threadOperator) ||
+      valid(opts.instanceOperator) ||
+      valid(opts.fallbackUserName) ||
+      null
+    );
+  }
+
+  async function normalizeAndLinkWhatsappThreads(scopeUnitIds?: number[] | null) {
+    try {
+      const [allThreads, allClients, allBankContacts, allBanks, allUsers, gtOps, gtChannels, instOpMap, missingMsgOpRows] =
+        await Promise.all([
+          scopeUnitIds === undefined || scopeUnitIds === null
+            ? db.select().from(whatsappThreads)
+            : scopeUnitIds.length === 0
+            ? Promise.resolve([])
+            : db.select().from(whatsappThreads).where(inArray(whatsappThreads.unitId, scopeUnitIds)),
+          db
+            .select({
+              id: clients.id,
+              fullName: clients.fullName,
+              phone: clients.phone,
+              whatsapp: clients.whatsapp,
+              unitId: clients.unitId,
+            })
+            .from(clients),
+          db.select().from(bankContacts),
+          db.select({ id: banks.id, name: banks.name }).from(banks),
+          db.select({ id: users.id, name: users.name, email: users.email }).from(users),
+          db.select().from(gotalkOperators),
+          db.select().from(gotalkChannels),
+          buildUazapiInstanceOperatorMap(),
+          db
+            .selectDistinct({ threadId: whatsappMessages.threadId })
+            .from(whatsappMessages)
+            .where(and(eq(whatsappMessages.direction, 'outbound'), isNull(whatsappMessages.operatorName))),
+        ]);
+
+      const userById = new Map(allUsers.map((u) => [u.id, u]));
+      const userByNormName = new Map(allUsers.map((u) => [normalizePersonNameForMatch(u.name), u]));
+      const gtOpByNormName = new Map(gtOps.filter((o) => Boolean(o.name)).map((o) => [normalizePersonNameForMatch(o.name!), o]));
+      const bankNameById = new Map(allBanks.map((b) => [b.id, b.name]));
+      const activeGtChannels = gtChannels.filter((c) => c.isActive);
+      const missingMsgOpSet = new Set(missingMsgOpRows.map((r) => r.threadId));
+
+      const addKeyed = <T,>(map: Map<string, T[]>, rawPhone: string | null | undefined, val: T) => {
+        const k = brPhoneKey(rawPhone);
+        const l10 = normalizePhone(rawPhone).slice(-10);
+        if (k) {
+          const arr = map.get(k);
+          if (arr) arr.push(val);
+          else map.set(k, [val]);
+        }
+        if (l10 && l10.length >= 8 && l10 !== k) {
+          const arr = map.get(l10);
+          if (arr) arr.push(val);
+          else map.set(l10, [val]);
+        }
+      };
+      const lookupKeyed = <T,>(map: Map<string, T[]>, rawPhone: string | null | undefined): T[] => {
+        const k = brPhoneKey(rawPhone);
+        const l10 = normalizePhone(rawPhone).slice(-10);
+        const primary = k ? map.get(k) : undefined;
+        if (primary && primary.length > 0) return primary;
+        return l10 && l10.length >= 8 ? map.get(l10) || [] : [];
+      };
+
+      const clientByPhoneMap = new Map<string, typeof allClients>();
+      for (const c of allClients) {
+        addKeyed(clientByPhoneMap, c.whatsapp, c);
+        addKeyed(clientByPhoneMap, c.phone, c);
+      }
+      const bcByPhoneMap = new Map<string, typeof allBankContacts>();
+      for (const bc of allBankContacts) {
+        addKeyed(bcByPhoneMap, bc.mobile, bc);
+        addKeyed(bcByPhoneMap, bc.phone, bc);
+      }
+
+      for (const t of allThreads) {
+        const canonicalPhone = toPlus55UnmaskedPhone(t.contactPhone);
+        const needsPhoneFix = Boolean(canonicalPhone && canonicalPhone !== t.contactPhone);
+        let nextClientId = t.clientId;
+        let nextBankId = t.bankId;
+        let nextBankContactId = t.bankContactId;
+        let nextContactName = t.contactName;
+        let nextChannelDbId = t.channelDbId;
+
+        if (!nextClientId && !nextBankContactId && t.contactPhone) {
+          const candidateClients = lookupKeyed(clientByPhoneMap, t.contactPhone);
+          const matchedClient =
+            candidateClients.find(
+              (c) =>
+                c.unitId === t.unitId &&
+                (phonesMatchBR(c.whatsapp, t.contactPhone) || phonesMatchBR(c.phone, t.contactPhone))
+            ) ||
+            candidateClients.find(
+              (c) => phonesMatchBR(c.whatsapp, t.contactPhone) || phonesMatchBR(c.phone, t.contactPhone)
+            );
+          if (matchedClient) {
+            nextClientId = matchedClient.id;
+            if (
+              !t.contactName ||
+              /^\+?\d[\d\s()-]+$/.test(t.contactName) ||
+              t.contactName === 'Contato UaZapi' ||
+              t.contactName === 'Contato GoTalk'
+            ) {
+              nextContactName = matchedClient.fullName;
+            }
+          } else {
+            const candidateBcs = lookupKeyed(bcByPhoneMap, t.contactPhone);
+            const matchedBc = candidateBcs.find(
+              (bc) => phonesMatchBR(bc.mobile, t.contactPhone) || phonesMatchBR(bc.phone, t.contactPhone)
+            );
+            if (matchedBc) {
+              nextBankContactId = matchedBc.id;
+              nextBankId = matchedBc.bankId;
+              if (
+                !t.contactName ||
+                /^\+?\d[\d\s()-]+$/.test(t.contactName) ||
+                t.contactName === 'Contato UaZapi' ||
+                t.contactName === 'Contato GoTalk'
+              ) {
+                const bName = bankNameById.get(matchedBc.bankId);
+                nextContactName = bName ? `${matchedBc.name} (${bName})` : matchedBc.name;
+              }
+            }
+          }
+        }
+
+        if (t.provider === 'gotalk' && !nextChannelDbId && activeGtChannels.length > 0) {
+          const unitCh =
+            activeGtChannels.find((c) => c.unitId === t.unitId) ||
+            activeGtChannels.find((c) => c.isPrimary) ||
+            activeGtChannels[0];
+          nextChannelDbId = unitCh?.id ?? null;
+        }
+
+        let nextOperatorName = t.operatorName;
+        let nextAssignedOperatorId = t.assignedOperatorId;
+
+        if (nextAssignedOperatorId) {
+          const linkedUser = userById.get(nextAssignedOperatorId);
+          if (linkedUser && isGenericOperatorPlaceholder(nextOperatorName)) {
+            nextOperatorName = linkedUser.name;
+          }
+        } else if (nextOperatorName && !isGenericOperatorPlaceholder(nextOperatorName)) {
+          const normOp = normalizePersonNameForMatch(nextOperatorName);
+          const matchedUser = userByNormName.get(normOp);
+          const matchedGtOp = gtOpByNormName.get(normOp);
+          nextAssignedOperatorId = matchedUser?.id ?? matchedGtOp?.collaboratorId ?? null;
+        }
+
+        if (t.provider === 'uazapi' && isGenericOperatorPlaceholder(nextOperatorName)) {
+          const instOp = t.uazapiInstanceId ? instOpMap.get(t.uazapiInstanceId) || '' : '';
+          if (instOp) {
+            nextOperatorName = instOp;
+            if (!nextAssignedOperatorId) {
+              const matchedUser = userByNormName.get(normalizePersonNameForMatch(instOp));
+              if (matchedUser) nextAssignedOperatorId = matchedUser.id;
+            }
+          }
+        }
+
+        const threadDirty =
+          needsPhoneFix ||
+          nextClientId !== t.clientId ||
+          nextBankId !== t.bankId ||
+          nextBankContactId !== t.bankContactId ||
+          nextContactName !== t.contactName ||
+          nextChannelDbId !== t.channelDbId ||
+          nextOperatorName !== t.operatorName ||
+          nextAssignedOperatorId !== t.assignedOperatorId;
+
+        if (threadDirty) {
+          await db
+            .update(whatsappThreads)
+            .set({
+              ...(needsPhoneFix ? { contactPhone: canonicalPhone } : {}),
+              ...(nextClientId !== t.clientId ? { clientId: nextClientId } : {}),
+              ...(nextBankId !== t.bankId ? { bankId: nextBankId } : {}),
+              ...(nextBankContactId !== t.bankContactId ? { bankContactId: nextBankContactId } : {}),
+              ...(nextContactName !== t.contactName ? { contactName: nextContactName } : {}),
+              ...(nextChannelDbId !== t.channelDbId ? { channelDbId: nextChannelDbId } : {}),
+              ...(nextOperatorName !== t.operatorName ? { operatorName: nextOperatorName } : {}),
+              ...(nextAssignedOperatorId !== t.assignedOperatorId
+                ? { assignedOperatorId: nextAssignedOperatorId }
+                : {}),
+            })
+            .where(eq(whatsappThreads.id, t.id));
+        }
+
+        if (missingMsgOpSet.has(t.id) && nextOperatorName && !isGenericOperatorPlaceholder(nextOperatorName)) {
+          await db
+            .update(whatsappMessages)
+            .set({ operatorName: nextOperatorName })
+            .where(
+              and(
+                eq(whatsappMessages.threadId, t.id),
+                eq(whatsappMessages.direction, 'outbound'),
+                isNull(whatsappMessages.operatorName)
+              )
+            );
+        }
+      }
+    } catch (err) {
+      console.warn('normalizeAndLinkWhatsappThreads warning:', err);
+    }
+  }
+
   async function resolveClientWhatsappInteractions(clientId: number, assetOwnerId?: number | null) {
-    const [respRows, ownerRows, allThreads, allLeads, uazapiInstances] = await Promise.all([
+    const [respRows, ownerRows, allThreads, allLeads, uazapiInstances, instOpMap] = await Promise.all([
       db.select().from(clients).where(eq(clients.id, clientId)).limit(1),
       assetOwnerId ? db.select().from(clients).where(eq(clients.id, assetOwnerId)).limit(1) : Promise.resolve([]),
       db.select().from(whatsappThreads).orderBy(desc(whatsappThreads.updatedAt)),
@@ -3146,6 +3620,7 @@ async function startServer() {
           isConnected: unitWhatsappCredentials.isConnected,
         })
         .from(unitWhatsappCredentials),
+      buildUazapiInstanceOperatorMap(),
     ]);
 
     const resp = respRows[0];
@@ -3177,21 +3652,38 @@ async function startServer() {
     const threadMap = new Map(matchedThreads.map((t) => [t.id, t]));
     const instanceLabelMap = new Map(uazapiInstances.map((i) => [i.uazapiInstanceId, i.label]));
 
-    const enrichedThreads = matchedThreads.map((t) => ({
-      ...t,
-      instanceLabel: t.uazapiInstanceId ? instanceLabelMap.get(t.uazapiInstanceId) || t.uazapiInstanceId : null,
-      ownerRole:
-        owner && (t.clientId === owner.id || phonesMatchBR(t.contactPhone, owner.phone) || phonesMatchBR(t.contactPhone, owner.whatsapp))
-          ? 'titular'
-          : 'responsavel',
-    }));
+    const enrichedThreads = matchedThreads.map((t) => {
+      const instOp = t.uazapiInstanceId ? instOpMap.get(t.uazapiInstanceId) || null : null;
+      const opName = !isGenericOperatorPlaceholder(t.operatorName) ? t.operatorName : instOp;
+      return {
+        ...t,
+        contactPhone: toPlus55UnmaskedPhone(t.contactPhone) || t.contactPhone,
+        operatorName: opName,
+        instanceLabel: t.uazapiInstanceId ? instanceLabelMap.get(t.uazapiInstanceId) || t.uazapiInstanceId : null,
+        ownerRole:
+          owner && (t.clientId === owner.id || phonesMatchBR(t.contactPhone, owner.phone) || phonesMatchBR(t.contactPhone, owner.whatsapp))
+            ? 'titular'
+            : 'responsavel',
+      };
+    });
 
     const messages = rawMessages.reverse().map((m) => {
       const th = threadMap.get(m.threadId);
+      const instOp = th?.uazapiInstanceId ? instOpMap.get(th.uazapiInstanceId) || null : null;
+      const thOp = th && !isGenericOperatorPlaceholder(th.operatorName) ? th.operatorName : instOp;
+      const msgOp = !isGenericOperatorPlaceholder(m.operatorName) ? m.operatorName : thOp;
+      const cleanSender =
+        !isGenericOperatorPlaceholder(m.senderName)
+          ? m.senderName
+          : m.direction === 'outbound'
+          ? msgOp || 'Operador'
+          : th?.contactName || 'Cliente';
       return {
         ...m,
+        operatorName: msgOp,
+        senderName: cleanSender,
         provider: th?.provider || 'gotalk',
-        contactPhone: th?.contactPhone || '',
+        contactPhone: toPlus55UnmaskedPhone(th?.contactPhone) || th?.contactPhone || '',
         contactName: th?.contactName || '',
         uazapiInstanceId: th?.uazapiInstanceId || null,
       };
@@ -3205,18 +3697,24 @@ async function startServer() {
       threads: enrichedThreads,
       messages,
       atendimentos: matchedLeads,
-      matchedPhones: candidatePhones,
+      matchedPhones: candidatePhones.map((p) => toPlus55UnmaskedPhone(p) || p),
       clientName: resp?.fullName || null,
       titularName: owner?.fullName || null,
     };
   }
 
-  async function syncClientWhatsappConversations(clientId: number, assetOwnerId?: number | null, unitId?: number) {
-    const [respRows, ownerRows, existingThreads, allCreds] = await Promise.all([
+  async function syncClientWhatsappConversations(
+    clientId: number,
+    assetOwnerId?: number | null,
+    unitId?: number,
+    fallbackOperatorName?: string | null
+  ) {
+    const [respRows, ownerRows, existingThreads, allCreds, instOpMap] = await Promise.all([
       db.select().from(clients).where(eq(clients.id, clientId)).limit(1),
       assetOwnerId ? db.select().from(clients).where(eq(clients.id, assetOwnerId)).limit(1) : Promise.resolve([]),
       db.select().from(whatsappThreads),
       db.select().from(unitWhatsappCredentials),
+      buildUazapiInstanceOperatorMap(),
     ]);
 
     const resp = respRows[0];
@@ -3232,14 +3730,31 @@ async function startServer() {
     let syncedMessages = 0;
     let syncedThreads = 0;
 
-    // 1. Auto-link any existing GoTalk or UaZapi threads that match client/titular phone
+    // 1. Auto-link and normalize +55 unmasked phone on any existing GoTalk or UaZapi threads matching client/titular phone
+    const allUsersList = await db.select({ id: users.id, name: users.name }).from(users);
+    const userByIdMap = new Map(allUsersList.map((u) => [u.id, u.name]));
     for (const t of existingThreads) {
-      if (!t.clientId && phoneCandidates.some((p) => phonesMatchBR(t.contactPhone, p))) {
+      if (phoneCandidates.some((p) => phonesMatchBR(t.contactPhone, p))) {
         const matchedOwner = owner && (phonesMatchBR(t.contactPhone, owner.phone) || phonesMatchBR(t.contactPhone, owner.whatsapp));
-        await db
-          .update(whatsappThreads)
-          .set({ clientId: matchedOwner ? owner.id : clientId })
-          .where(eq(whatsappThreads.id, t.id));
+        const unmasked = toPlus55UnmaskedPhone(t.contactPhone) || t.contactPhone;
+        const nextClientId = t.clientId ?? (matchedOwner ? owner.id : clientId);
+        const resolvedOp =
+          !isGenericOperatorPlaceholder(t.operatorName)
+            ? t.operatorName
+            : (t.assignedOperatorId ? userByIdMap.get(t.assignedOperatorId) : null) || t.operatorName;
+        if (nextClientId !== t.clientId || unmasked !== t.contactPhone || resolvedOp !== t.operatorName) {
+          await db
+            .update(whatsappThreads)
+            .set({
+              clientId: nextClientId,
+              contactPhone: unmasked,
+              operatorName: resolvedOp,
+            })
+            .where(eq(whatsappThreads.id, t.id));
+          t.clientId = nextClientId;
+          t.contactPhone = unmasked;
+          t.operatorName = resolvedOp;
+        }
       }
     }
 
@@ -3258,12 +3773,15 @@ async function startServer() {
           serverUrl: credRow.uazapiServerUrl,
           token,
         };
+        const instanceOp = instOpMap.get(credRow.uazapiInstanceId) || credRow.profileName || credRow.label || null;
         try {
           const chats = await findUazapiChats(creds, 35, 0);
           for (const ch of chats) {
             if (!phoneCandidates.some((p) => phonesMatchBR(ch.phone, p))) continue;
             const matchedOwner = owner && (phonesMatchBR(ch.phone, owner.phone) || phonesMatchBR(ch.phone, owner.whatsapp));
             const targetClientId = matchedOwner ? owner.id : clientId;
+            const unmaskedPhone = toPlus55UnmaskedPhone(ch.phone) || normalizePhone(ch.phone) || ch.phone;
+            const clientDisplayName = (matchedOwner ? owner?.fullName : resp?.fullName) || ch.name || unmaskedPhone;
 
             let thread = existingThreads.find(
               (t) => t.provider === 'uazapi' && phonesMatchBR(t.contactPhone, ch.phone) && (!t.uazapiInstanceId || t.uazapiInstanceId === credRow.uazapiInstanceId)
@@ -3274,10 +3792,11 @@ async function startServer() {
                 .values({
                   unitId: unitId || credRow.unitId || resp?.unitId || 1,
                   clientId: targetClientId,
-                  contactName: ch.name || (matchedOwner ? owner?.fullName : resp?.fullName) || ch.phone,
-                  contactPhone: normalizePhone(ch.phone) || ch.phone,
+                  contactName: clientDisplayName,
+                  contactPhone: unmaskedPhone,
                   provider: 'uazapi',
                   uazapiInstanceId: credRow.uazapiInstanceId,
+                  operatorName: instanceOp || fallbackOperatorName || null,
                   unreadCount: ch.unreadCount,
                   lastMessagePreview: ch.lastMessagePreview || 'Conversa UaZapi',
                   updatedAt: new Date(),
@@ -3286,16 +3805,33 @@ async function startServer() {
               thread = created;
               existingThreads.push(created);
               syncedThreads++;
-            } else if (!thread.clientId) {
+            } else {
               await db
                 .update(whatsappThreads)
-                .set({ clientId: targetClientId, uazapiInstanceId: credRow.uazapiInstanceId })
+                .set({
+                  clientId: thread.clientId ?? targetClientId,
+                  contactPhone: unmaskedPhone,
+                  operatorName:
+                    !isGenericOperatorPlaceholder(thread.operatorName)
+                      ? thread.operatorName
+                      : instanceOp || fallbackOperatorName || null,
+                  uazapiInstanceId: credRow.uazapiInstanceId || thread.uazapiInstanceId,
+                })
                 .where(eq(whatsappThreads.id, thread.id));
             }
 
             const msgs = await findUazapiMessages(creds, ch.chatId, 25);
             for (const m of msgs) {
               if (!m.body) continue;
+              const resolvedOp = pickUazapiOperatorName({
+                fromMe: m.fromMe,
+                explicitOperator: m.operatorName,
+                senderCandidate: m.senderName,
+                instanceOperator: instanceOp,
+                threadOperator: thread.operatorName,
+                fallbackUserName: fallbackOperatorName,
+                rawPhoneDigits: ch.phone,
+              });
               const dup = await db
                 .select({ id: whatsappMessages.id })
                 .from(whatsappMessages)
@@ -3309,7 +3845,12 @@ async function startServer() {
                 contentType: m.type,
                 body: m.body,
                 ackStatus: m.fromMe ? 2 : null,
-                senderName: m.fromMe ? 'Consultor UaZapi' : m.senderName || thread.contactName,
+                deliveryProvider: 'uazapi',
+                deliveryStatus: m.fromMe ? 'sent' : 'received',
+                operatorName: resolvedOp,
+                senderName: m.fromMe
+                  ? resolvedOp || 'Operador UaZapi'
+                  : m.senderName || clientDisplayName,
                 createdAt: new Date(m.timestampMs),
               });
               syncedMessages++;
@@ -3318,6 +3859,120 @@ async function startServer() {
         } catch {
           // keep resilient across multi-instances
         }
+      }
+    }
+
+    // 3. Pull matching GoTalk attendances & messages when GoTalk credentials are active
+    if (phoneCandidates.length > 0 && isGotalkConfigured()) {
+      try {
+        await authenticateGotalk();
+        const gtChannels = (await db.select().from(gotalkChannels).where(eq(gotalkChannels.isActive, true))).filter((c) => Boolean(c.channelId));
+        const attPerChannel = await Promise.all(
+          gtChannels.map(async (ch) => ({
+            ch,
+            attendances: await fetchGotalkAttendances(ch.channelId!).catch(() => []),
+          }))
+        );
+        for (const { ch, attendances } of attPerChannel) {
+          for (const att of attendances) {
+            if (!phoneCandidates.some((p) => phonesMatchBR(att.contactPhone, p))) continue;
+            const matchedOwner =
+              owner && (phonesMatchBR(att.contactPhone, owner.phone) || phonesMatchBR(att.contactPhone, owner.whatsapp));
+            const targetClientId = matchedOwner ? owner.id : clientId;
+            const unmaskedPhone = toPlus55UnmaskedPhone(att.contactPhone) || att.contactPhone;
+            const opBinding = await resolveGotalkOperatorBinding({
+              gotalkOperatorId: att.operatorId,
+              operatorName: att.operatorName,
+            });
+            let thread = existingThreads.find(
+              (t) =>
+                t.provider === 'gotalk' &&
+                ((att.attendanceId && t.gotalkAttendanceId === att.attendanceId) ||
+                  phonesMatchBR(t.contactPhone, unmaskedPhone))
+            );
+            const displayContactName = (matchedOwner ? owner?.fullName : resp?.fullName) || att.contactName || unmaskedPhone;
+            if (!thread) {
+              const [created] = await db
+                .insert(whatsappThreads)
+                .values({
+                  unitId: unitId || ch.unitId || resp?.unitId || 1,
+                  clientId: targetClientId,
+                  contactName: displayContactName,
+                  contactPhone: unmaskedPhone,
+                  provider: 'gotalk',
+                  gotalkContactId: att.contactId,
+                  gotalkAttendanceId: att.attendanceId,
+                  channelDbId: ch.id,
+                  operatorName: opBinding.operatorName || fallbackOperatorName || null,
+                  assignedOperatorId: opBinding.assignedOperatorId,
+                  department: att.department,
+                  lastMessagePreview: att.lastMessagePreview || 'Atendimento GoTalk',
+                  updatedAt: att.updatedAtMs ? new Date(att.updatedAtMs) : new Date(),
+                })
+                .returning();
+              thread = created;
+              existingThreads.push(created);
+              syncedThreads++;
+            } else {
+              await db
+                .update(whatsappThreads)
+                .set({
+                  clientId: thread.clientId ?? targetClientId,
+                  contactPhone: unmaskedPhone,
+                  gotalkContactId: att.contactId ?? thread.gotalkContactId,
+                  gotalkAttendanceId: att.attendanceId ?? thread.gotalkAttendanceId,
+                  channelDbId: ch.id ?? thread.channelDbId,
+                  operatorName: !isGenericOperatorPlaceholder(thread.operatorName)
+                    ? thread.operatorName
+                    : opBinding.operatorName || fallbackOperatorName || null,
+                  assignedOperatorId: thread.assignedOperatorId ?? opBinding.assignedOperatorId,
+                  department: att.department ?? thread.department,
+                })
+                .where(eq(whatsappThreads.id, thread.id));
+            }
+
+            const remoteMsgs =
+              att.messages.length > 0
+                ? att.messages
+                : att.attendanceId
+                ? await fetchGotalkAttendanceMessages(att.attendanceId, unmaskedPhone).catch(() => [])
+                : [];
+            for (const m of remoteMsgs) {
+              if (!m.body && !m.mediaUrl) continue;
+              if (m.id) {
+                const dup = await db
+                  .select({ id: whatsappMessages.id })
+                  .from(whatsappMessages)
+                  .where(eq(whatsappMessages.externalMessageId, m.id))
+                  .limit(1);
+                if (dup[0]) continue;
+              }
+              const msgDirection = m.fromMe ? 'outbound' : 'inbound';
+              const msgOp = m.operatorName || opBinding.operatorName || thread.operatorName || fallbackOperatorName || null;
+              await db.insert(whatsappMessages).values({
+                threadId: thread.id,
+                externalMessageId: m.id,
+                direction: msgDirection,
+                contentType: m.contentType,
+                body: m.body || m.fileName || '[Mídia GoTalk]',
+                mediaUrl: m.mediaUrl,
+                attachmentUrl: m.mediaUrl,
+                attachmentName: m.fileName,
+                attachmentMimeType: m.mimeType,
+                ackStatus: msgDirection === 'outbound' ? 2 : null,
+                deliveryProvider: 'gotalk',
+                deliveryStatus: msgDirection === 'outbound' ? 'sent' : 'received',
+                operatorName: msgDirection === 'outbound' ? msgOp : thread.operatorName || msgOp,
+                department: att.department ?? thread.department,
+                senderName: msgDirection === 'outbound' ? msgOp || 'Consultor GoTalk' : displayContactName,
+                createdAt: m.timestampMs ? new Date(m.timestampMs) : new Date(),
+              });
+              syncedMessages++;
+            }
+          }
+        }
+      } catch {
+        // non-fatal if GoTalk external server is unreachable
       }
     }
 
@@ -3362,7 +4017,7 @@ async function startServer() {
       const [adm] = await db.select().from(admissions).where(eq(admissions.id, id)).limit(1);
       if (!adm) return res.status(404).json({ error: 'Admissão não encontrada.' });
       if (!isUnitPermitted(req, adm.unitId)) return res.status(403).json({ error: 'Unidade da ficha não autorizada.' });
-      const data = await syncClientWhatsappConversations(adm.clientId, adm.assetOwnerId, adm.unitId);
+      const data = await syncClientWhatsappConversations(adm.clientId, adm.assetOwnerId, adm.unitId, req.authUser?.name);
       res.json({ ok: true, ...data });
     } catch (error) {
       res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao sincronizar conversas WhatsApp.') });
@@ -3378,7 +4033,7 @@ async function startServer() {
       if (client && !isUnitPermitted(req, client.unitId)) {
         return res.status(403).json({ error: 'Unidade do cliente não autorizada.' });
       }
-      const data = await syncClientWhatsappConversations(clientId, titularId || null, unitId || req.activeUnitId);
+      const data = await syncClientWhatsappConversations(clientId, titularId || null, unitId || req.activeUnitId, req.authUser?.name);
       res.json({ ok: true, ...data });
     } catch (error) {
       res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao sincronizar conversas do cliente.') });
@@ -3398,7 +4053,8 @@ async function startServer() {
       if (!client) return res.status(404).json({ error: 'Cliente não encontrado.' });
       if (!isUnitPermitted(req, client.unitId)) return res.status(403).json({ error: 'Unidade do cliente não autorizada.' });
 
-      const chosenPhone = normalizePhone(phone || client.whatsapp || client.phone || '');
+      const rawChosen = String(phone || client.whatsapp || client.phone || '').trim();
+      const chosenPhone = toPlus55UnmaskedPhone(rawChosen) || normalizePhone(rawChosen);
       if (!chosenPhone || chosenPhone.replace(/\D/g, '').length < 8) {
         return res.status(400).json({ error: 'Telefone válido obrigatório para iniciar conversa.' });
       }
@@ -3410,10 +4066,19 @@ async function startServer() {
         (t) => t.provider === chosenProvider && (t.clientId === client.id || phonesMatchBR(t.contactPhone, chosenPhone))
       );
       if (existing) {
-        if (!existing.clientId) {
-          await db.update(whatsappThreads).set({ clientId: client.id }).where(eq(whatsappThreads.id, existing.id));
-        }
-        return res.json({ thread: existing, created: false });
+        const nextPhone = toPlus55UnmaskedPhone(existing.contactPhone || chosenPhone) || chosenPhone;
+        const [updated] = await db
+          .update(whatsappThreads)
+          .set({
+            clientId: existing.clientId ?? client.id,
+            contactPhone: nextPhone,
+            operatorName: !isGenericOperatorPlaceholder(existing.operatorName)
+              ? existing.operatorName
+              : req.authUser!.name,
+          })
+          .where(eq(whatsappThreads.id, existing.id))
+          .returning();
+        return res.json({ thread: updated || existing, created: false });
       }
 
       let uazapiInstanceId: string | null = null;
@@ -3441,6 +4106,7 @@ async function startServer() {
           uazapiInstanceId,
           channelDbId,
           operatorName: req.authUser!.name,
+          assignedOperatorId: req.authUser!.id,
           lastMessagePreview: `Conversa iniciada via ${chosenProvider.toUpperCase()}`,
           updatedAt: new Date(),
         })
@@ -6208,7 +6874,9 @@ async function startServer() {
     try {
       await ensureInitialSeed();
       const allowedUnits = getAllowedUnitIds(req);
-      const [threads, rawInstances, rawChannels] = await Promise.all([
+      await normalizeAndLinkWhatsappThreads(allowedUnits);
+
+      const [threads, rawInstances, rawChannels, instOpMap] = await Promise.all([
         allowedUnits === null
           ? db.select().from(whatsappThreads).orderBy(desc(whatsappThreads.updatedAt))
           : allowedUnits.length === 0
@@ -6230,9 +6898,10 @@ async function startServer() {
           })
           .from(gotalkChannels)
           .orderBy(gotalkChannels.id),
+        buildUazapiInstanceOperatorMap(),
       ]);
       const threadIds = threads.map((t) => t.id);
-      const msgs =
+      const rawMsgs =
         allowedUnits === null
           ? await db.select().from(whatsappMessages).orderBy(whatsappMessages.createdAt)
           : threadIds.length === 0
@@ -6242,6 +6911,34 @@ async function startServer() {
               .from(whatsappMessages)
               .where(inArray(whatsappMessages.threadId, threadIds))
               .orderBy(whatsappMessages.createdAt);
+
+      const threadMap = new Map(threads.map((t) => [t.id, t]));
+      const enrichedThreads = threads.map((t) => {
+        const instOp = t.uazapiInstanceId ? instOpMap.get(t.uazapiInstanceId) || null : null;
+        return {
+          ...t,
+          contactPhone: toPlus55UnmaskedPhone(t.contactPhone) || t.contactPhone,
+          operatorName: !isGenericOperatorPlaceholder(t.operatorName) ? t.operatorName : instOp,
+        };
+      });
+
+      const msgs = rawMsgs.map((m) => {
+        const th = threadMap.get(m.threadId);
+        const instOp = th?.uazapiInstanceId ? instOpMap.get(th.uazapiInstanceId) || null : null;
+        const thOp = th && !isGenericOperatorPlaceholder(th.operatorName) ? th.operatorName : instOp;
+        const msgOp = !isGenericOperatorPlaceholder(m.operatorName) ? m.operatorName : thOp;
+        const cleanSender =
+          !isGenericOperatorPlaceholder(m.senderName)
+            ? m.senderName
+            : m.direction === 'outbound'
+            ? msgOp || 'Operador'
+            : th?.contactName || 'Cliente';
+        return {
+          ...m,
+          operatorName: msgOp,
+          senderName: cleanSender,
+        };
+      });
 
       const userGroupId = req.authUser?.groupId ?? null;
       const isAdminUser = req.authUser?.role === 'admin';
@@ -6258,7 +6955,7 @@ async function startServer() {
       );
 
       res.json({
-        threads,
+        threads: enrichedThreads,
         messages: msgs,
         instances,
         channels,
@@ -6283,8 +6980,9 @@ async function startServer() {
         uazapiInstanceId?: string | null;
         channelDbId?: number | null;
       };
-      const normalized = normalizePhone(contactPhone);
-      if (!normalized || normalized.length < 8) {
+      const unmaskedPhone = toPlus55UnmaskedPhone(contactPhone);
+      const normalized = unmaskedPhone || normalizePhone(contactPhone);
+      if (!normalized || normalized.replace(/\D/g, '').length < 8) {
         return res.status(400).json({ error: 'Informe um telefone/WhatsApp válido com DDD (mínimo 8 dígitos).' });
       }
       const chosenProvider: 'gotalk' | 'uazapi' = provider === 'uazapi' ? 'uazapi' : 'gotalk';
@@ -6303,13 +7001,16 @@ async function startServer() {
           resolvedName = clRows[0].fullName;
         }
       } else {
-        const unitClients = await db
-          .select({ id: clients.id, fullName: clients.fullName, phone: clients.phone, whatsapp: clients.whatsapp })
-          .from(clients)
-          .where(eq(clients.unitId, targetUnitId));
-        const matched = unitClients.find(
-          (c) => phonesMatchBR(c.whatsapp, normalized) || phonesMatchBR(c.phone, normalized)
-        );
+        const allClientsList = await db
+          .select({ id: clients.id, fullName: clients.fullName, phone: clients.phone, whatsapp: clients.whatsapp, unitId: clients.unitId })
+          .from(clients);
+        const matched =
+          allClientsList.find(
+            (c) => c.unitId === targetUnitId && (phonesMatchBR(c.whatsapp, normalized) || phonesMatchBR(c.phone, normalized))
+          ) ||
+          allClientsList.find(
+            (c) => phonesMatchBR(c.whatsapp, normalized) || phonesMatchBR(c.phone, normalized)
+          );
         if (matched) {
           resolvedClientId = matched.id;
           if (!resolvedName) resolvedName = matched.fullName;
@@ -6348,6 +7049,11 @@ async function startServer() {
           .set({
             clientId: existing.clientId ?? resolvedClientId,
             contactName: resolvedName || existing.contactName,
+            contactPhone: unmaskedPhone || existing.contactPhone,
+            operatorName: !isGenericOperatorPlaceholder(existing.operatorName)
+              ? existing.operatorName
+              : req.authUser!.name,
+            assignedOperatorId: existing.assignedOperatorId ?? req.authUser!.id,
             uazapiInstanceId: chosenProvider === 'uazapi' ? resolvedUazapiInstanceId ?? existing.uazapiInstanceId : existing.uazapiInstanceId,
             channelDbId: chosenProvider === 'gotalk' ? resolvedChannelDbId ?? existing.channelDbId : existing.channelDbId,
             updatedAt: new Date(),
@@ -6363,7 +7069,7 @@ async function startServer() {
           clientId: resolvedClientId,
           unitId: targetUnitId,
           contactName: resolvedName || normalized,
-          contactPhone: normalized,
+          contactPhone: unmaskedPhone || normalized,
           provider: chosenProvider,
           uazapiInstanceId: chosenProvider === 'uazapi' ? resolvedUazapiInstanceId : null,
           channelDbId: chosenProvider === 'gotalk' ? resolvedChannelDbId : null,
@@ -6501,10 +7207,19 @@ async function startServer() {
         return true;
       });
 
-      const [allThreads, allClients, firstUnit] = await Promise.all([
+      const [allThreads, allClients, firstUnit, instOpMap] = await Promise.all([
         db.select().from(whatsappThreads),
-        db.select({ id: clients.id, phone: clients.phone, whatsapp: clients.whatsapp, unitId: clients.unitId }).from(clients),
+        db
+          .select({
+            id: clients.id,
+            fullName: clients.fullName,
+            phone: clients.phone,
+            whatsapp: clients.whatsapp,
+            unitId: clients.unitId,
+          })
+          .from(clients),
         db.select().from(units).orderBy(units.id).limit(1),
+        buildUazapiInstanceOperatorMap(),
       ]);
 
       let instancesChecked = 0;
@@ -6523,6 +7238,7 @@ async function startServer() {
           serverUrl: row.uazapiServerUrl || getDefaultUazapiServerUrl(),
           token: plainToken,
         };
+        const instanceOp = instOpMap.get(row.uazapiInstanceId) || row.profileName || row.label || null;
 
         const liveStatus = await getUazapiInstanceStatus(creds);
         if (liveStatus.ok) {
@@ -6541,9 +7257,15 @@ async function startServer() {
 
         const chats = await findUazapiChats(creds, 12, 0).catch(() => []);
         for (const ch of chats) {
-          const matchedClient = allClients.find(
-            (c) => phonesMatchBR(c.whatsapp, ch.phone) || phonesMatchBR(c.phone, ch.phone)
-          );
+          const matchedClient =
+            allClients.find(
+              (c) => c.unitId === creds.unitId && (phonesMatchBR(c.whatsapp, ch.phone) || phonesMatchBR(c.phone, ch.phone))
+            ) ||
+            allClients.find(
+              (c) => phonesMatchBR(c.whatsapp, ch.phone) || phonesMatchBR(c.phone, ch.phone)
+            );
+          const unmaskedPhone = toPlus55UnmaskedPhone(ch.phone) || normalizePhone(ch.phone) || ch.phone;
+          const displayContactName = matchedClient?.fullName || ch.name || unmaskedPhone;
           let thread =
             allThreads.find(
               (t) =>
@@ -6563,10 +7285,11 @@ async function startServer() {
               .values({
                 unitId: creds.unitId || matchedClient?.unitId || firstUnit[0]?.id || 1,
                 clientId: matchedClient?.id ?? null,
-                contactName: ch.name || ch.phone,
-                contactPhone: normalizePhone(ch.phone) || ch.phone,
+                contactName: displayContactName,
+                contactPhone: unmaskedPhone,
                 provider: 'uazapi',
                 uazapiInstanceId: creds.instanceId || null,
+                operatorName: instanceOp || req.authUser?.name || null,
                 unreadCount: ch.unreadCount,
                 lastMessagePreview: ch.lastMessagePreview || 'Conversa sincronizada UaZapi',
                 updatedAt: new Date(),
@@ -6578,6 +7301,16 @@ async function startServer() {
             await db
               .update(whatsappThreads)
               .set({
+                clientId: thread.clientId ?? matchedClient?.id ?? null,
+                contactPhone: unmaskedPhone,
+                contactName:
+                  matchedClient?.fullName && (!thread.contactName || /^\+?\d[\d\s()-]+$/.test(thread.contactName))
+                    ? matchedClient.fullName
+                    : thread.contactName,
+                operatorName:
+                  !isGenericOperatorPlaceholder(thread.operatorName)
+                    ? thread.operatorName
+                    : instanceOp || req.authUser?.name || null,
                 uazapiInstanceId: creds.instanceId || thread.uazapiInstanceId,
                 lastMessagePreview: ch.lastMessagePreview || thread.lastMessagePreview,
                 updatedAt: new Date(),
@@ -6589,6 +7322,15 @@ async function startServer() {
           const msgs = await findUazapiMessages(creds, ch.chatId, 12).catch(() => []);
           for (const m of msgs) {
             if (!m.body) continue;
+            const resolvedOp = pickUazapiOperatorName({
+              fromMe: m.fromMe,
+              explicitOperator: m.operatorName,
+              senderCandidate: m.senderName,
+              instanceOperator: instanceOp,
+              threadOperator: thread.operatorName,
+              fallbackUserName: req.authUser?.name,
+              rawPhoneDigits: ch.phone,
+            });
             const dup = await db
               .select({ id: whatsappMessages.id })
               .from(whatsappMessages)
@@ -6604,7 +7346,10 @@ async function startServer() {
               ackStatus: m.fromMe ? 2 : null,
               deliveryProvider: 'uazapi',
               deliveryStatus: m.fromMe ? 'sent' : 'received',
-              senderName: m.fromMe ? 'Consultor UaZapi' : m.senderName || ch.name || ch.phone,
+              operatorName: resolvedOp,
+              senderName: m.fromMe
+                ? resolvedOp || 'Operador UaZapi'
+                : m.senderName || displayContactName,
               createdAt: new Date(m.timestampMs),
             });
             messagesSynced++;
@@ -6612,7 +7357,13 @@ async function startServer() {
         }
       }
 
-      let gotalkSynced: { channelsSynced: number; operatorsSynced: number; templatesSynced: number } | null = null;
+      let gotalkSynced: {
+        channelsSynced: number;
+        operatorsSynced: number;
+        templatesSynced: number;
+        attendancesSynced: number;
+        messagesSynced: number;
+      } | null = null;
       let gotalkError: string | null = null;
       if (isGotalkConfigured()) {
         try {
@@ -6726,7 +7477,14 @@ async function startServer() {
 
       await db
         .update(whatsappThreads)
-        .set({ lastMessagePreview: body.slice(0, 70), updatedAt: new Date(), unreadCount: 0 })
+        .set({
+          contactPhone: toPlus55UnmaskedPhone(thread.contactPhone) || thread.contactPhone,
+          operatorName: resolvedDirection === 'outbound' ? req.authUser!.name : thread.operatorName,
+          assignedOperatorId: resolvedDirection === 'outbound' ? req.authUser!.id : thread.assignedOperatorId,
+          lastMessagePreview: body.slice(0, 70),
+          updatedAt: new Date(),
+          unreadCount: 0,
+        })
         .where(eq(whatsappThreads.id, threadId));
 
       await mirrorCommunicationToProspection({
@@ -6878,13 +7636,14 @@ async function startServer() {
         })
         .returning();
 
+      const unmaskedArchPhone = toPlus55UnmaskedPhone(thread.contactPhone) || thread.contactPhone;
       await db.insert(communicationArchives).values({
         unitId: thread.unitId,
         threadId: thread.id,
         provider: thread.provider === 'uazapi' ? 'uazapi' : 'gotalk',
         archiveType: contentType === 'audio' ? 'audio_message' : 'conversation_snapshot',
         contactName: thread.contactName,
-        contactPhone: thread.contactPhone,
+        contactPhone: unmaskedArchPhone,
         fileName: safeFileName,
         mimeType: file.mimetype || 'application/octet-stream',
         sizeBytes: bucketStored.sizeBytes,
@@ -6896,7 +7655,14 @@ async function startServer() {
 
       await db
         .update(whatsappThreads)
-        .set({ lastMessagePreview: (caption || safeFileName).slice(0, 70), updatedAt: new Date(), unreadCount: 0 })
+        .set({
+          contactPhone: unmaskedArchPhone,
+          operatorName: req.authUser!.name,
+          assignedOperatorId: req.authUser!.id,
+          lastMessagePreview: (caption || safeFileName).slice(0, 70),
+          updatedAt: new Date(),
+          unreadCount: 0,
+        })
         .where(eq(whatsappThreads.id, threadId));
 
       await mirrorCommunicationToProspection({
@@ -6986,39 +7752,162 @@ async function startServer() {
     }
   });
 
-  // Helper: sync channels, operators and HSM templates from GoTalk API (keeps channelId server-side)
+  app.post('/api/whatsapp/threads/:id/ivi-summary', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const threadId = parsePositiveIntId(req.params.id);
+      if (!threadId) return res.status(400).json({ error: 'ID de conversa inválido.' });
+
+      await normalizeAndLinkWhatsappThreads(getAllowedUnitIds(req));
+      const [thread] = await db.select().from(whatsappThreads).where(eq(whatsappThreads.id, threadId)).limit(1);
+      if (!thread) return res.status(404).json({ error: 'Conversa WhatsApp não encontrada.' });
+      if (!isUnitPermitted(req, thread.unitId)) {
+        return res.status(403).json({ error: 'Sem permissão para resumir conversa desta unidade.' });
+      }
+
+      const [threadMessages, allUsers, gtOps, clientRows, bankContactRows] = await Promise.all([
+        db
+          .select()
+          .from(whatsappMessages)
+          .where(eq(whatsappMessages.threadId, threadId))
+          .orderBy(asc(whatsappMessages.createdAt)),
+        db.select({ id: users.id, name: users.name }).from(users),
+        db.select().from(gotalkOperators),
+        thread.clientId ? db.select().from(clients).where(eq(clients.id, thread.clientId)).limit(1) : Promise.resolve([]),
+        thread.bankContactId
+          ? db.select().from(bankContacts).where(eq(bankContacts.id, thread.bankContactId)).limit(1)
+          : Promise.resolve([]),
+      ]);
+
+      const clientRow = clientRows[0] || null;
+      const bankContactRow = bankContactRows[0] || null;
+      const userById = new Map(allUsers.map((u) => [u.id, u.name]));
+      const resolvedOperatorName =
+        (!isGenericOperatorPlaceholder(thread.operatorName) ? thread.operatorName : null) ||
+        (thread.assignedOperatorId ? userById.get(thread.assignedOperatorId) || null : null) ||
+        gtOps.find((o) => o.collaboratorId && o.collaboratorId === thread.assignedOperatorId)?.name ||
+        'Operador da Equipe';
+
+      let openBalanceCents = 0;
+      if (clientRow) {
+        const clientTitles = await db
+          .select({ status: financialTitles.status, currentBalanceCents: financialTitles.currentBalanceCents, amountCents: financialTitles.amountCents })
+          .from(financialTitles)
+          .where(and(eq(financialTitles.clientId, clientRow.id), eq(financialTitles.scope, 'RECEBER')));
+        openBalanceCents = clientTitles
+          .filter((t) => !['CANCELADO', 'EXCLUIDO', 'LIQUIDADO', 'PAGO'].includes(String(t.status || '').toUpperCase()))
+          .reduce((acc, t) => acc + Number(t.currentBalanceCents ?? t.amountCents ?? 0), 0);
+      }
+
+      const displayContactName = clientRow?.fullName || bankContactRow?.name || thread.contactName || thread.contactPhone;
+      const summary = await iviSummarizeCollectionWhatsapp({
+        clientName: displayContactName,
+        cpfCnpj: clientRow?.cpfCnpj || '',
+        operatorName: resolvedOperatorName,
+        providerLabel: thread.provider === 'uazapi' ? 'UAZAPI' : 'GOTALK',
+        openBalanceFormatted:
+          openBalanceCents > 0
+            ? (openBalanceCents / 100).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })
+            : 'Sem saldo financeiro pendente',
+        messages: threadMessages.map((m) => {
+          const msgOp =
+            (!isGenericOperatorPlaceholder(m.operatorName) ? m.operatorName : null) || resolvedOperatorName;
+          return {
+            direction: m.direction,
+            senderName:
+              m.direction === 'outbound'
+                ? !isGenericOperatorPlaceholder(m.senderName)
+                  ? m.senderName
+                  : msgOp
+                : !isGenericOperatorPlaceholder(m.senderName)
+                ? m.senderName
+                : displayContactName,
+            contentType: m.contentType,
+            body: m.body,
+            audioTranscript: m.iviAudioTranscript,
+            attachmentName: m.attachmentName,
+            createdAt: m.createdAt ? new Date(m.createdAt).toLocaleString('pt-BR') : '',
+            provider: thread.provider,
+          };
+        }),
+      });
+
+      const allLeads = await db.select().from(prospectionLeads);
+      const matchedLead =
+        allLeads.find((l) => l.primaryThreadId === thread.id) ||
+        allLeads.find((l) => phonesMatchBR(l.phone, thread.contactPhone));
+      if (matchedLead) {
+        await db
+          .update(prospectionLeads)
+          .set({
+            primaryThreadId: matchedLead.primaryThreadId ?? thread.id,
+            summaryText: summary.summary,
+            summaryAuthor: `Ivi IA (${req.authUser!.name})`,
+            summaryUpdatedAt: new Date(),
+          })
+          .where(eq(prospectionLeads.id, matchedLead.id));
+      }
+
+      res.json({
+        ...summary,
+        threadId: thread.id,
+        providerChannel: thread.provider,
+        operatorName: resolvedOperatorName,
+        contactName: displayContactName,
+        contactPhone: toPlus55UnmaskedPhone(thread.contactPhone) || thread.contactPhone,
+        messagesCount: threadMessages.length,
+        audioTranscriptsCount: threadMessages.filter((m) => Boolean(m.iviAudioTranscript)).length,
+      });
+    } catch (error) {
+      console.error('POST /api/whatsapp/threads/:id/ivi-summary error:', error);
+      res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao resumir conversa com a Ivi.') });
+    }
+  });
+
+  // Helper: sync channels, operators, HSM templates, attendances & messages from GoTalk API (keeps channelId server-side)
   async function syncGotalkResources() {
-    const discoveredChannels = await fetchGotalkAllChannels();
+    const tStart = Date.now();
+    const timingsMs: Record<string, number> = {};
+    const [discoveredChannels, existingChRows, existingOpRows, allUsers, allCollabs] = await Promise.all([
+      fetchGotalkAllChannels(),
+      db.select().from(gotalkChannels),
+      db.select().from(gotalkOperators),
+      db.select({ id: users.id, name: users.name, email: users.email, whatsappPhone: users.whatsappPhone }).from(users),
+      db.select({ id: collaborators.id, name: collaborators.name, email: collaborators.email, phone: collaborators.phone }).from(collaborators),
+    ]);
+    timingsMs.channelsAndMeta = Date.now() - tStart;
+    const existingChMap = new Map(existingChRows.map((c) => [c.channelId, c]));
+    const existingOpMap = new Map(existingOpRows.map((o) => [o.gotalkOperatorId, o]));
+
     let channelsSynced = 0;
     let primaryChannelDbId: number | null = null;
     let primaryTechnicalId: string | null = null;
 
     for (const ch of discoveredChannels) {
-      const existing = await db
-        .select()
-        .from(gotalkChannels)
-        .where(eq(gotalkChannels.channelId, ch.channelId))
-        .limit(1);
-
+      const existingCh = existingChMap.get(ch.channelId);
+      const normChPhone = toPlus55UnmaskedPhone(ch.phone) || ch.phone || null;
       let rowId: number;
-      if (existing[0]) {
-        await db
-          .update(gotalkChannels)
-          .set({
-            name: ch.name || existing[0].name,
-            phoneNumber: ch.phone || existing[0].phoneNumber,
-            isPrimary: ch.isPrimary,
-            isActive: true,
-            updatedAt: new Date(),
-          })
-          .where(eq(gotalkChannels.id, existing[0].id));
-        rowId = existing[0].id;
+      if (existingCh) {
+        const nextName = ch.name || existingCh.name;
+        const nextPhone = normChPhone || existingCh.phoneNumber;
+        if (existingCh.name !== nextName || existingCh.phoneNumber !== nextPhone || existingCh.isPrimary !== ch.isPrimary || !existingCh.isActive) {
+          await db
+            .update(gotalkChannels)
+            .set({
+              name: nextName,
+              phoneNumber: nextPhone,
+              isPrimary: ch.isPrimary,
+              isActive: true,
+              updatedAt: new Date(),
+            })
+            .where(eq(gotalkChannels.id, existingCh.id));
+        }
+        rowId = existingCh.id;
       } else {
         const [inserted] = await db
           .insert(gotalkChannels)
           .values({
             name: ch.name,
-            phoneNumber: ch.phone,
+            phoneNumber: normChPhone,
             channelId: ch.channelId,
             isPrimary: ch.isPrimary,
             isActive: true,
@@ -7026,49 +7915,77 @@ async function startServer() {
           .returning();
         rowId = inserted.id;
       }
-      if (ch.isPrimary) {
+      if (ch.isPrimary || !primaryTechnicalId) {
         primaryChannelDbId = rowId;
         primaryTechnicalId = ch.channelId;
       }
       channelsSynced++;
     }
 
-    const allUsers = await db.select({ id: users.id, email: users.email, whatsappPhone: users.whatsappPhone }).from(users);
     let operatorsSynced = 0;
     let templatesSynced = 0;
+    let attendancesSynced = 0;
+    let messagesSynced = 0;
 
     if (primaryTechnicalId) {
       const ops = await fetchGotalkOperators(primaryTechnicalId);
       for (const op of ops) {
-        const matchedUser = allUsers.find(
+        const normOpName = normalizePersonNameForMatch(op.name);
+        let matchedUser = allUsers.find(
           (u) =>
             (op.email && u.email.toLowerCase() === op.email.toLowerCase()) ||
-            (op.phone && u.whatsappPhone && phonesMatchBR(op.phone, u.whatsappPhone))
+            (op.phone && u.whatsappPhone && phonesMatchBR(op.phone, u.whatsappPhone)) ||
+            (normOpName && normalizePersonNameForMatch(u.name) === normOpName)
         );
-        const existingOp = await db
-          .select()
-          .from(gotalkOperators)
-          .where(eq(gotalkOperators.gotalkOperatorId, op.gotalkOperatorId))
-          .limit(1);
+        if (!matchedUser) {
+          const matchedCollab = allCollabs.find(
+            (c) =>
+              (op.email && c.email && c.email.toLowerCase() === op.email.toLowerCase()) ||
+              (op.phone && c.phone && phonesMatchBR(op.phone, c.phone)) ||
+              (normOpName && normalizePersonNameForMatch(c.name) === normOpName)
+          );
+          if (matchedCollab) {
+            const normCollabName = normalizePersonNameForMatch(matchedCollab.name);
+            matchedUser = allUsers.find(
+              (u) =>
+                (matchedCollab.email && u.email.toLowerCase() === matchedCollab.email.toLowerCase()) ||
+                (normCollabName && normalizePersonNameForMatch(u.name) === normCollabName)
+            );
+          }
+        }
+        const normalizedOpPhone = toPlus55UnmaskedPhone(op.phone) || op.phone;
+        const existingOp = existingOpMap.get(op.gotalkOperatorId);
 
-        if (existingOp[0]) {
-          await db
-            .update(gotalkOperators)
-            .set({
-              name: op.name || existingOp[0].name,
-              email: op.email || existingOp[0].email,
-              phone: op.phone || existingOp[0].phone,
-              active: op.active,
-              collaboratorId: existingOp[0].collaboratorId ?? matchedUser?.id ?? null,
-              updatedAt: new Date(),
-            })
-            .where(eq(gotalkOperators.id, existingOp[0].id));
+        if (existingOp) {
+          const nextName = op.name || existingOp.name;
+          const nextEmail = op.email || existingOp.email;
+          const nextPhone = normalizedOpPhone || existingOp.phone;
+          const nextCollabId = existingOp.collaboratorId ?? matchedUser?.id ?? null;
+          if (
+            existingOp.name !== nextName ||
+            existingOp.email !== nextEmail ||
+            existingOp.phone !== nextPhone ||
+            existingOp.active !== op.active ||
+            existingOp.collaboratorId !== nextCollabId
+          ) {
+            await db
+              .update(gotalkOperators)
+              .set({
+                name: nextName,
+                email: nextEmail,
+                phone: nextPhone,
+                active: op.active,
+                collaboratorId: nextCollabId,
+                updatedAt: new Date(),
+              })
+              .where(eq(gotalkOperators.id, existingOp.id));
+          }
         } else {
           await db.insert(gotalkOperators).values({
             gotalkOperatorId: op.gotalkOperatorId,
             name: op.name,
             email: op.email,
-            phone: op.phone,
+            phone: normalizedOpPhone,
             active: op.active,
             collaboratorId: matchedUser?.id ?? null,
           });
@@ -7076,26 +7993,170 @@ async function startServer() {
         operatorsSynced++;
       }
 
-      for (const ch of discoveredChannels) {
-        const chRow = await db
-          .select({ id: gotalkChannels.id })
-          .from(gotalkChannels)
-          .where(eq(gotalkChannels.channelId, ch.channelId))
-          .limit(1);
-        const chDbId = chRow[0]?.id ?? primaryChannelDbId;
-        const tplList = await fetchGotalkHsmTemplates(ch.channelId);
+      const [
+        allThreads,
+        allClients,
+        allBankContacts,
+        allBanks,
+        allLeads,
+        existingExtRows,
+        firstUnit,
+        chRows,
+        allGotalkOps,
+        allGotalkTpls,
+      ] = await Promise.all([
+        db.select().from(whatsappThreads),
+        db.select({ id: clients.id, fullName: clients.fullName, phone: clients.phone, whatsapp: clients.whatsapp, unitId: clients.unitId }).from(clients),
+        db.select().from(bankContacts),
+        db.select({ id: banks.id, name: banks.name }).from(banks),
+        db.select({ id: prospectionLeads.id, phone: prospectionLeads.phone }).from(prospectionLeads),
+        db
+          .select({ externalMessageId: whatsappMessages.externalMessageId })
+          .from(whatsappMessages)
+          .where(sql`${whatsappMessages.externalMessageId} IS NOT NULL`),
+        db.select().from(units).orderBy(units.id).limit(1),
+        db.select().from(gotalkChannels),
+        db.select().from(gotalkOperators),
+        db.select().from(gotalkHsmTemplates),
+      ]);
+      const bankNameMap = new Map(allBanks.map((b) => [b.id, b.name]));
+      const existingExtIds = new Set(existingExtRows.map((r) => r.externalMessageId).filter((v): v is string => Boolean(v)));
+      const chRowMap = new Map(chRows.map((c) => [c.channelId, c]));
+      const tplByNameMap = new Map(allGotalkTpls.map((t) => [t.templateName, t]));
+      const opByGotalkId = new Map(allGotalkOps.map((o) => [o.gotalkOperatorId, o]));
+      const opByNormName = new Map(
+        allGotalkOps
+          .filter((o) => Boolean(o.name))
+          .map((o) => [normalizePersonNameForMatch(o.name!), o])
+      );
+      const userByNormName = new Map(allUsers.map((u) => [normalizePersonNameForMatch(u.name), u]));
+      const userByIdMap = new Map(allUsers.map((u) => [u.id, u]));
+
+      const addPhoneIdx = <T,>(map: Map<string, T[]>, rawPhone: string | null | undefined, val: T) => {
+        const k = brPhoneKey(rawPhone);
+        const l10 = normalizePhone(rawPhone).slice(-10);
+        if (k) {
+          const arr = map.get(k);
+          if (arr) arr.push(val);
+          else map.set(k, [val]);
+        }
+        if (l10 && l10.length >= 8 && l10 !== k) {
+          const arr = map.get(l10);
+          if (arr) arr.push(val);
+          else map.set(l10, [val]);
+        }
+      };
+      const lookupPhoneIdx = <T,>(map: Map<string, T[]>, rawPhone: string | null | undefined): T[] => {
+        const k = brPhoneKey(rawPhone);
+        const l10 = normalizePhone(rawPhone).slice(-10);
+        const primary = k ? map.get(k) : undefined;
+        if (primary && primary.length > 0) return primary;
+        return l10 && l10.length >= 8 ? map.get(l10) || [] : [];
+      };
+
+      const clientIdx = new Map<string, typeof allClients>();
+      for (const cl of allClients) {
+        addPhoneIdx(clientIdx, cl.whatsapp, cl);
+        addPhoneIdx(clientIdx, cl.phone, cl);
+      }
+      const bcIdx = new Map<string, typeof allBankContacts>();
+      for (const bc of allBankContacts) {
+        addPhoneIdx(bcIdx, bc.mobile, bc);
+        addPhoneIdx(bcIdx, bc.phone, bc);
+      }
+      const leadIdx = new Map<string, typeof allLeads>();
+      for (const l of allLeads) {
+        addPhoneIdx(leadIdx, l.phone, l);
+      }
+      const gtThreadByAttId = new Map<string, typeof allThreads[number]>();
+      const gtThreadByPhone = new Map<string, typeof allThreads>();
+      for (const t of allThreads) {
+        if (t.provider !== 'gotalk') continue;
+        if (t.gotalkAttendanceId) gtThreadByAttId.set(t.gotalkAttendanceId, t);
+        addPhoneIdx(gtThreadByPhone, t.contactPhone, t);
+      }
+
+      const resolveOpInMemory = (p: { gotalkOperatorId?: string | null; operatorName?: string | null }) => {
+        let matchedOp = p.gotalkOperatorId ? opByGotalkId.get(p.gotalkOperatorId) : undefined;
+        if (!matchedOp && p.operatorName && !isGenericOperatorPlaceholder(p.operatorName)) {
+          matchedOp = opByNormName.get(normalizePersonNameForMatch(p.operatorName));
+        }
+        const cleanOpName =
+          (p.operatorName && !isGenericOperatorPlaceholder(p.operatorName) ? p.operatorName.trim() : null) ||
+          (matchedOp?.name && !isGenericOperatorPlaceholder(matchedOp.name) ? matchedOp.name.trim() : null);
+        let assignedOperatorId: number | null = matchedOp?.collaboratorId ?? null;
+        if (!assignedOperatorId && cleanOpName) {
+          assignedOperatorId = userByNormName.get(normalizePersonNameForMatch(cleanOpName))?.id ?? null;
+        }
+        const resolvedName =
+          cleanOpName || (assignedOperatorId ? userByIdMap.get(assignedOperatorId)?.name || null : null);
+        return { operatorName: resolvedName, assignedOperatorId };
+      };
+
+      const tBeforePayloads = Date.now();
+      timingsMs.preloadAndOps = tBeforePayloads - tStart;
+
+      // Fetch channels' templates, contacts and attendances in bounded chunks of 4
+      const channelPayloads: Array<{
+        ch: typeof discoveredChannels[number];
+        tplList: Awaited<ReturnType<typeof fetchGotalkHsmTemplates>>;
+        contactsList: Awaited<ReturnType<typeof fetchGotalkContactsPage>>;
+        rawAttendances: Awaited<ReturnType<typeof fetchGotalkAttendances>>;
+      }> = [];
+      for (let i = 0; i < discoveredChannels.length; i += 4) {
+        const chunk = discoveredChannels.slice(i, i + 4);
+        const chunkResults = await Promise.all(
+          chunk.map(async (ch) => {
+            const [tplList, contactsList, rawAttendances] = await Promise.all([
+              fetchGotalkHsmTemplates(ch.channelId).catch(() => []),
+              fetchGotalkContactsPage(ch.channelId, 1).catch(() => []),
+              fetchGotalkAttendances(ch.channelId).catch(() => []),
+            ]);
+            return { ch, tplList, contactsList, rawAttendances };
+          })
+        );
+        channelPayloads.push(...chunkResults);
+      }
+      timingsMs.fetchChannelPayloads = Date.now() - tBeforePayloads;
+      const tBeforeDbUpserts = Date.now();
+
+      let totalRemoteMsgFetches = 0;
+      const MAX_REMOTE_MSG_FETCHES = 1;
+      const syncedThreadIdsInRun = new Set<number>();
+
+      for (const { ch, tplList, contactsList, rawAttendances } of channelPayloads) {
+        const chRow = chRowMap.get(ch.channelId);
+        const chDbId = chRow?.id ?? primaryChannelDbId;
+        const chUnitId = chRow?.unitId ?? firstUnit[0]?.id ?? 1;
 
         for (const tpl of tplList) {
-          const existingTpl = await db
-            .select()
-            .from(gotalkHsmTemplates)
-            .where(eq(gotalkHsmTemplates.templateName, tpl.templateName))
-            .limit(1);
-
-          if (existingTpl[0]) {
-            await db
-              .update(gotalkHsmTemplates)
-              .set({
+          const existingTpl = tplByNameMap.get(tpl.templateName);
+          if (existingTpl) {
+            if (
+              existingTpl.bodyText !== tpl.bodyText ||
+              existingTpl.status !== tpl.status ||
+              existingTpl.gotalkTemplateId !== tpl.gotalkTemplateId
+            ) {
+              await db
+                .update(gotalkHsmTemplates)
+                .set({
+                  gotalkTemplateId: tpl.gotalkTemplateId,
+                  category: tpl.category,
+                  language: tpl.language,
+                  status: tpl.status,
+                  bodyText: tpl.bodyText,
+                  headerText: tpl.headerText,
+                  footerText: tpl.footerText,
+                  channelDbId: existingTpl.channelDbId ?? chDbId,
+                  syncedAt: new Date(),
+                })
+                .where(eq(gotalkHsmTemplates.id, existingTpl.id));
+            }
+          } else {
+            const [insertedTpl] = await db
+              .insert(gotalkHsmTemplates)
+              .values({
+                templateName: tpl.templateName,
                 gotalkTemplateId: tpl.gotalkTemplateId,
                 category: tpl.category,
                 language: tpl.language,
@@ -7103,29 +8164,335 @@ async function startServer() {
                 bodyText: tpl.bodyText,
                 headerText: tpl.headerText,
                 footerText: tpl.footerText,
-                channelDbId: existingTpl[0].channelDbId ?? chDbId,
-                syncedAt: new Date(),
+                channelDbId: chDbId,
               })
-              .where(eq(gotalkHsmTemplates.id, existingTpl[0].id));
-          } else {
-            await db.insert(gotalkHsmTemplates).values({
-              templateName: tpl.templateName,
-              gotalkTemplateId: tpl.gotalkTemplateId,
-              category: tpl.category,
-              language: tpl.language,
-              status: tpl.status,
-              bodyText: tpl.bodyText,
-              headerText: tpl.headerText,
-              footerText: tpl.footerText,
-              channelDbId: chDbId,
-            });
+              .returning();
+            if (insertedTpl) tplByNameMap.set(insertedTpl.templateName, insertedTpl);
           }
           templatesSynced++;
         }
+
+        const contactUpdates: Array<{ id: number; gotalkContactId: string | null; contactPhone: string }> = [];
+        for (const c of contactsList) {
+          const unmasked = toPlus55UnmaskedPhone(c.phone);
+          if (!unmasked) continue;
+          const existingTh = lookupPhoneIdx(gtThreadByPhone, unmasked).find((t) => phonesMatchBR(t.contactPhone, unmasked));
+          if (existingTh && (!existingTh.gotalkContactId || existingTh.contactPhone !== unmasked)) {
+            const nextContactId = existingTh.gotalkContactId ?? c.gotalkContactId;
+            existingTh.gotalkContactId = nextContactId;
+            existingTh.contactPhone = unmasked;
+            contactUpdates.push({ id: existingTh.id, gotalkContactId: nextContactId, contactPhone: unmasked });
+          }
+        }
+        for (let i = 0; i < contactUpdates.length; i += 20) {
+          await Promise.all(
+            contactUpdates.slice(i, i + 20).map((u) =>
+              db
+                .update(whatsappThreads)
+                .set({ gotalkContactId: u.gotalkContactId, contactPhone: u.contactPhone })
+                .where(eq(whatsappThreads.id, u.id))
+            )
+          );
+        }
+
+        const sortedAttendances = [...rawAttendances].sort((a, b) => b.updatedAtMs - a.updatedAtMs);
+        const prioritizedAttendances: Array<{
+          att: typeof sortedAttendances[number];
+          matchedClient: typeof allClients[number] | undefined;
+          matchedBc: typeof allBankContacts[number] | undefined;
+          isCrmMatch: boolean;
+        }> = [];
+        let nonCrmCount = 0;
+
+        for (const att of sortedAttendances) {
+          const unmaskedPhone = toPlus55UnmaskedPhone(att.contactPhone);
+          if (!unmaskedPhone) continue;
+          const clientCandidates = lookupPhoneIdx(clientIdx, unmaskedPhone);
+          const matchedClient =
+            clientCandidates.find(
+              (cl) => cl.unitId === chUnitId && (phonesMatchBR(cl.whatsapp, unmaskedPhone) || phonesMatchBR(cl.phone, unmaskedPhone))
+            ) || clientCandidates.find((cl) => phonesMatchBR(cl.whatsapp, unmaskedPhone) || phonesMatchBR(cl.phone, unmaskedPhone));
+          const matchedBc = !matchedClient
+            ? lookupPhoneIdx(bcIdx, unmaskedPhone).find(
+                (bc) => phonesMatchBR(bc.mobile, unmaskedPhone) || phonesMatchBR(bc.phone, unmaskedPhone)
+              )
+            : undefined;
+          const matchedLead =
+            !matchedClient &&
+            !matchedBc &&
+            lookupPhoneIdx(leadIdx, unmaskedPhone).some((l) => phonesMatchBR(l.phone, unmaskedPhone));
+          const matchedExistingTh =
+            (att.attendanceId && gtThreadByAttId.has(att.attendanceId)) ||
+            lookupPhoneIdx(gtThreadByPhone, unmaskedPhone).some((t) => phonesMatchBR(t.contactPhone, unmaskedPhone));
+          const isCrmMatch = Boolean(matchedClient || matchedBc || matchedLead || matchedExistingTh);
+          if (!isCrmMatch) {
+            if (nonCrmCount >= 12) continue;
+            nonCrmCount++;
+          }
+          prioritizedAttendances.push({ att, matchedClient, matchedBc, isCrmMatch });
+        }
+
+        const pendingRemoteMsgFetch: Array<{
+          att: typeof sortedAttendances[number];
+          unmaskedPhone: string;
+          thread: typeof allThreads[number];
+          opBinding: { operatorName: string | null; assignedOperatorId: number | null };
+          displayContactName: string;
+        }> = [];
+
+        const threadUpdatesBatch: Array<{
+          id: number;
+          payload: {
+            clientId: number | null;
+            bankId: number | null;
+            bankContactId: number | null;
+            contactPhone: string;
+            gotalkContactId: string | null;
+            gotalkAttendanceId: string | null;
+            channelDbId: number | null;
+            operatorName: string | null;
+            assignedOperatorId: number | null;
+            department: string | null;
+          };
+        }> = [];
+        const newThreadsToInsert: Array<{
+          item: typeof prioritizedAttendances[number];
+          unmaskedPhone: string;
+          opBinding: { operatorName: string | null; assignedOperatorId: number | null };
+          displayContactName: string;
+          values: typeof whatsappThreads.$inferInsert;
+        }> = [];
+        const pendingPhoneKeysInInsert = new Set<string>();
+        const resolvedItemsForMsgs: Array<{
+          item: typeof prioritizedAttendances[number];
+          unmaskedPhone: string;
+          opBinding: { operatorName: string | null; assignedOperatorId: number | null };
+          displayContactName: string;
+          thread: typeof allThreads[number];
+        }> = [];
+
+        for (const item of prioritizedAttendances) {
+          const { att, matchedClient, matchedBc } = item;
+          const unmaskedPhone = toPlus55UnmaskedPhone(att.contactPhone)!;
+          const opBinding = resolveOpInMemory({
+            gotalkOperatorId: att.operatorId,
+            operatorName: att.operatorName,
+          });
+          const displayContactName =
+            matchedClient?.fullName ||
+            (matchedBc ? `${matchedBc.name} (${bankNameMap.get(matchedBc.bankId) || 'Banco'})` : '') ||
+            att.contactName ||
+            unmaskedPhone;
+
+          const thread =
+            (att.attendanceId ? gtThreadByAttId.get(att.attendanceId) : undefined) ||
+            lookupPhoneIdx(gtThreadByPhone, unmaskedPhone).find((t) => phonesMatchBR(t.contactPhone, unmaskedPhone));
+
+          if (!thread) {
+            const pKey = brPhoneKey(unmaskedPhone) || unmaskedPhone;
+            if (pendingPhoneKeysInInsert.has(pKey)) continue;
+            pendingPhoneKeysInInsert.add(pKey);
+            newThreadsToInsert.push({
+              item,
+              unmaskedPhone,
+              opBinding,
+              displayContactName,
+              values: {
+                unitId: matchedClient?.unitId || chUnitId,
+                clientId: matchedClient?.id ?? null,
+                bankId: matchedBc?.bankId ?? null,
+                bankContactId: matchedBc?.id ?? null,
+                contactName: displayContactName,
+                contactPhone: unmaskedPhone,
+                provider: 'gotalk',
+                gotalkContactId: att.contactId,
+                gotalkAttendanceId: att.attendanceId,
+                channelDbId: chDbId,
+                operatorName: opBinding.operatorName,
+                assignedOperatorId: opBinding.assignedOperatorId,
+                department: att.department,
+                lastMessagePreview: att.lastMessagePreview || 'Atendimento GoTalk sincronizado',
+                updatedAt: att.updatedAtMs ? new Date(att.updatedAtMs) : new Date(),
+              },
+            });
+          } else {
+            const alreadySyncedThisRun = syncedThreadIdsInRun.has(thread.id);
+            syncedThreadIdsInRun.add(thread.id);
+            const nextClientId = thread.clientId ?? matchedClient?.id ?? null;
+            const nextBankId = thread.bankId ?? matchedBc?.bankId ?? null;
+            const nextBankContactId = thread.bankContactId ?? matchedBc?.id ?? null;
+            const nextContactId = att.contactId ?? thread.gotalkContactId;
+            const nextAttId = att.attendanceId ?? thread.gotalkAttendanceId;
+            const nextChannelDbId = chDbId ?? thread.channelDbId;
+            const nextOpName = !isGenericOperatorPlaceholder(thread.operatorName)
+              ? thread.operatorName
+              : opBinding.operatorName;
+            const nextOpId = thread.assignedOperatorId ?? opBinding.assignedOperatorId;
+            const nextDept = att.department ?? thread.department;
+
+            const needsUpdate =
+              !alreadySyncedThisRun &&
+              (thread.clientId !== nextClientId ||
+                thread.bankId !== nextBankId ||
+                thread.bankContactId !== nextBankContactId ||
+                thread.contactPhone !== unmaskedPhone ||
+                thread.gotalkContactId !== nextContactId ||
+                thread.gotalkAttendanceId !== nextAttId ||
+                thread.channelDbId !== nextChannelDbId ||
+                thread.operatorName !== nextOpName ||
+                thread.assignedOperatorId !== nextOpId ||
+                thread.department !== nextDept);
+
+            if (needsUpdate) {
+              const payload = {
+                clientId: nextClientId,
+                bankId: nextBankId,
+                bankContactId: nextBankContactId,
+                contactPhone: unmaskedPhone,
+                gotalkContactId: nextContactId,
+                gotalkAttendanceId: nextAttId,
+                channelDbId: nextChannelDbId,
+                operatorName: nextOpName,
+                assignedOperatorId: nextOpId,
+                department: nextDept,
+              };
+              Object.assign(thread, payload);
+              threadUpdatesBatch.push({ id: thread.id, payload });
+            }
+            attendancesSynced++;
+            resolvedItemsForMsgs.push({ item, unmaskedPhone, opBinding, displayContactName, thread });
+          }
+        }
+
+        if (newThreadsToInsert.length > 0) {
+          for (let i = 0; i < newThreadsToInsert.length; i += 50) {
+            const slice = newThreadsToInsert.slice(i, i + 50);
+            const inserted = await db
+              .insert(whatsappThreads)
+              .values(slice.map((s) => s.values))
+              .returning();
+            for (let j = 0; j < inserted.length; j++) {
+              const created = inserted[j];
+              const meta = slice[j];
+              if (!created || !meta) continue;
+              allThreads.push(created);
+              if (created.gotalkAttendanceId) gtThreadByAttId.set(created.gotalkAttendanceId, created);
+              addPhoneIdx(gtThreadByPhone, created.contactPhone, created);
+              syncedThreadIdsInRun.add(created.id);
+              attendancesSynced++;
+              resolvedItemsForMsgs.push({
+                item: meta.item,
+                unmaskedPhone: meta.unmaskedPhone,
+                opBinding: meta.opBinding,
+                displayContactName: meta.displayContactName,
+                thread: created,
+              });
+            }
+          }
+        }
+
+        for (let i = 0; i < threadUpdatesBatch.length; i += 20) {
+          await Promise.all(
+            threadUpdatesBatch.slice(i, i + 20).map((u) =>
+              db.update(whatsappThreads).set(u.payload).where(eq(whatsappThreads.id, u.id))
+            )
+          );
+        }
+
+        const msgRowsToInsert: Array<typeof whatsappMessages.$inferInsert> = [];
+        for (const { item, unmaskedPhone, opBinding, displayContactName, thread } of resolvedItemsForMsgs) {
+          const { att } = item;
+          if (att.messages.length > 0) {
+            for (const rm of att.messages) {
+              if (!rm.body && !rm.mediaUrl) continue;
+              if (rm.id && existingExtIds.has(rm.id)) continue;
+              const rmDirection = rm.fromMe ? 'outbound' : 'inbound';
+              const msgOpBinding =
+                rm.operatorName || rm.operatorId
+                  ? resolveOpInMemory({ gotalkOperatorId: rm.operatorId, operatorName: rm.operatorName })
+                  : opBinding;
+              const resolvedMsgOp = msgOpBinding.operatorName || thread.operatorName || null;
+              msgRowsToInsert.push({
+                threadId: thread.id,
+                externalMessageId: rm.id,
+                direction: rmDirection,
+                contentType: rm.contentType,
+                body: rm.body || rm.fileName || '[Mídia GoTalk]',
+                mediaUrl: rm.mediaUrl,
+                attachmentUrl: rm.mediaUrl,
+                attachmentName: rm.fileName,
+                attachmentMimeType: rm.mimeType,
+                ackStatus: rmDirection === 'outbound' ? 2 : null,
+                deliveryProvider: 'gotalk',
+                deliveryStatus: rmDirection === 'outbound' ? 'sent' : 'received',
+                operatorName: resolvedMsgOp,
+                department: att.department ?? thread.department,
+                senderName: rmDirection === 'outbound' ? resolvedMsgOp || 'Consultor GoTalk' : displayContactName,
+                createdAt: rm.timestampMs ? new Date(rm.timestampMs) : new Date(),
+              });
+              if (rm.id) existingExtIds.add(rm.id);
+              messagesSynced++;
+            }
+          } else if (att.attendanceId && (item.isCrmMatch || totalRemoteMsgFetches < 6) && totalRemoteMsgFetches < MAX_REMOTE_MSG_FETCHES) {
+            totalRemoteMsgFetches++;
+            pendingRemoteMsgFetch.push({ att, unmaskedPhone, thread, opBinding, displayContactName });
+          }
+        }
+        for (let i = 0; i < msgRowsToInsert.length; i += 50) {
+          await db.insert(whatsappMessages).values(msgRowsToInsert.slice(i, i + 50));
+        }
+
+        for (let i = 0; i < pendingRemoteMsgFetch.length; i += 6) {
+          const batch = pendingRemoteMsgFetch.slice(i, i + 6);
+          const fetchedBatch = await Promise.all(
+            batch.map(async (b) => ({
+              ...b,
+              remoteMsgs: await fetchGotalkAttendanceMessages(b.att.attendanceId, b.unmaskedPhone).catch(() => []),
+            }))
+          );
+          for (const entry of fetchedBatch) {
+            for (const rm of entry.remoteMsgs) {
+              if (!rm.body && !rm.mediaUrl) continue;
+              if (rm.id && existingExtIds.has(rm.id)) continue;
+              const rmDirection = rm.fromMe ? 'outbound' : 'inbound';
+              const msgOpBinding =
+                rm.operatorName || rm.operatorId
+                  ? resolveOpInMemory({ gotalkOperatorId: rm.operatorId, operatorName: rm.operatorName })
+                  : entry.opBinding;
+              const resolvedMsgOp = msgOpBinding.operatorName || entry.thread.operatorName || null;
+              await db.insert(whatsappMessages).values({
+                threadId: entry.thread.id,
+                externalMessageId: rm.id,
+                direction: rmDirection,
+                contentType: rm.contentType,
+                body: rm.body || rm.fileName || '[Mídia GoTalk]',
+                mediaUrl: rm.mediaUrl,
+                attachmentUrl: rm.mediaUrl,
+                attachmentName: rm.fileName,
+                attachmentMimeType: rm.mimeType,
+                ackStatus: rmDirection === 'outbound' ? 2 : null,
+                deliveryProvider: 'gotalk',
+                deliveryStatus: rmDirection === 'outbound' ? 'sent' : 'received',
+                operatorName: resolvedMsgOp,
+                department: entry.att.department ?? entry.thread.department,
+                senderName: rmDirection === 'outbound' ? resolvedMsgOp || 'Consultor GoTalk' : entry.displayContactName,
+                createdAt: rm.timestampMs ? new Date(rm.timestampMs) : new Date(),
+              });
+              if (rm.id) existingExtIds.add(rm.id);
+              messagesSynced++;
+            }
+          }
+        }
       }
+      timingsMs.dbUpserts = Date.now() - tBeforeDbUpserts;
     }
 
-    return { channelsSynced, operatorsSynced, templatesSynced };
+    const tBeforeNorm = Date.now();
+    await normalizeAndLinkWhatsappThreads(null);
+    timingsMs.normalizeThreads = Date.now() - tBeforeNorm;
+    timingsMs.total = Date.now() - tStart;
+    console.log('[Gotalk] syncGotalkResources timings (ms):', timingsMs);
+    return { channelsSynced, operatorsSynced, templatesSynced, attendancesSynced, messagesSynced, timingsMs };
   }
 
   // GoTalk Official Auth, Sync, Templates & Webhook Integration
@@ -7186,6 +8553,8 @@ async function startServer() {
         channelsSynced: 0,
         operatorsSynced: 0,
         templatesSynced: 0,
+        attendancesSynced: 0,
+        messagesSynced: 0,
       }));
       const status = getGotalkStatus();
       await db.insert(auditLogs).values({
@@ -7325,10 +8694,34 @@ async function startServer() {
         })
         .returning();
 
+      const unmaskedContactPhone = toPlus55UnmaskedPhone(thread.contactPhone) || thread.contactPhone;
       await db
         .update(whatsappThreads)
-        .set({ lastMessagePreview: renderedBody.slice(0, 70), updatedAt: new Date(), unreadCount: 0 })
+        .set({
+          contactPhone: unmaskedContactPhone,
+          channelDbId: targetChDbId ?? thread.channelDbId,
+          operatorName: req.authUser!.name,
+          assignedOperatorId: req.authUser!.id,
+          lastMessagePreview: renderedBody.slice(0, 70),
+          updatedAt: new Date(),
+          unreadCount: 0,
+        })
         .where(eq(whatsappThreads.id, thread.id));
+
+      await mirrorCommunicationToProspection({
+        unitId: thread.unitId,
+        phone: unmaskedContactPhone,
+        contactName: thread.contactName,
+        channel: 'whatsapp_gotalk',
+        provider: 'gotalk',
+        threadId: thread.id,
+        direction: 'outbound',
+        contentType: 'text',
+        body: `[Template HSM: ${tpl.templateName}]\n${renderedBody}`,
+        authorName: req.authUser!.name,
+        externalMessageId: gotalkDelivery.externalMessageId || `gt-hsm-${msg.id}`,
+        triggerIviAutoSummarize: false,
+      });
 
       broadcast('whatsapp:message', msg);
       res.json({ message: msg, gotalkDelivery });
@@ -7423,25 +8816,37 @@ async function startServer() {
         const opId = String(rawOp?._id || rawOp?.id || '').trim();
         if (opId) {
           const active = !(rawOp.deleted === true || eventRaw.includes('delet') || eventRaw.includes('remov')) && rawOp.active !== false;
+          const opName = String(rawOp.name || rawOp.nome || '').trim() || null;
+          const opEmail = String(rawOp.email || '').trim() || null;
+          const opPhoneRaw = String(rawOp.phone || rawOp.telefone || '').trim() || null;
+          const opPhoneNorm = opPhoneRaw ? toPlus55UnmaskedPhone(opPhoneRaw) || normalizePhone(opPhoneRaw) || opPhoneRaw : null;
+          const opBinding = await resolveGotalkOperatorBinding({
+            gotalkOperatorId: opId,
+            operatorName: opName,
+            operatorEmail: opEmail,
+            operatorPhone: opPhoneNorm,
+          });
           const existing = await db.select().from(gotalkOperators).where(eq(gotalkOperators.gotalkOperatorId, opId)).limit(1);
           if (existing[0]) {
             await db
               .update(gotalkOperators)
               .set({
-                name: (rawOp.name || rawOp.nome || existing[0].name) as string | null,
-                email: (rawOp.email || existing[0].email) as string | null,
-                phone: normalizePhone((rawOp.phone || rawOp.telefone || existing[0].phone) as string | null) || null,
+                name: opName || existing[0].name,
+                email: opEmail || existing[0].email,
+                phone: opPhoneNorm || existing[0].phone,
                 active,
+                collaboratorId: existing[0].collaboratorId ?? opBinding.assignedOperatorId,
                 updatedAt: new Date(),
               })
               .where(eq(gotalkOperators.id, existing[0].id));
           } else {
             await db.insert(gotalkOperators).values({
               gotalkOperatorId: opId,
-              name: (rawOp.name || rawOp.nome || null) as string | null,
-              email: (rawOp.email || null) as string | null,
-              phone: normalizePhone((rawOp.phone || rawOp.telefone || null) as string | null) || null,
+              name: opName,
+              email: opEmail,
+              phone: opPhoneNorm,
               active,
+              collaboratorId: opBinding.assignedOperatorId,
             });
           }
         }
@@ -7451,9 +8856,11 @@ async function startServer() {
       // Resolve channelDbId from technical payload.channelId (strictly server-side)
       const whChannelId = String(payload.channelId || payload.channel_id || '').trim();
       let resolvedChannelDbId: number | null = null;
+      let resolvedChannelUnitId: number | null = null;
       if (whChannelId) {
         const ch = await db.select().from(gotalkChannels).where(eq(gotalkChannels.channelId, whChannelId)).limit(1);
         resolvedChannelDbId = ch[0]?.id ?? null;
+        resolvedChannelUnitId = ch[0]?.unitId ?? null;
       }
 
       // 4. Attendance Events
@@ -7469,24 +8876,78 @@ async function startServer() {
         eventRaw === 'attendancetransferred';
       if (isAttendanceEvent) {
         const rawAt = ((payload.attendance || (payload.data as Record<string, unknown>)?.attendance || payload.data || payload) as Record<string, unknown>);
-        const atId = String(rawAt._id || rawAt.id || '').trim();
-        const atPhone = String(rawAt.clientNumber || rawAt.phone || rawAt.clientPhone || '').trim();
-        const deptName = String(rawAt.departmentName || rawAt.department || '').trim() || null;
-        const opName = String(rawAt.operatorName || rawAt.operator || '').trim() || null;
-        if (atPhone) {
-          const threads = await db.select().from(whatsappThreads);
-          const matched = threads.find((t) => phonesMatchBR(t.contactPhone, atPhone));
+        const rawAtContact = ((rawAt.contact || payload.contact || null) as Record<string, unknown> | null);
+        const atId = String(rawAt._id || rawAt.id || payload.attendanceId || '').trim() || null;
+        const atPhone = String(
+          rawAt.clientNumber || rawAt.phone || rawAt.clientPhone || rawAtContact?.number || rawAtContact?.phone || ''
+        ).trim();
+        const atContactName = String(
+          rawAt.contactName || rawAt.clientName || rawAtContact?.name || rawAtContact?.pushname || atPhone || 'Contato GoTalk'
+        ).trim();
+        const atContactId = String(rawAt.contactId || rawAtContact?._id || payload.contactId || '').trim() || null;
+        const deptName = String(rawAt.departmentName || rawAt.department || payload.departmentName || '').trim() || null;
+        const extractedOp = extractGotalkOperatorInfo(rawAt, payload);
+        const opBinding = await resolveGotalkOperatorBinding({
+          gotalkOperatorId: extractedOp.operatorId,
+          operatorName: extractedOp.operatorName,
+        });
+        if (normalizePhone(atPhone)) {
+          const unmaskedAtPhone = toPlus55UnmaskedPhone(atPhone) || normalizePhone(atPhone) || atPhone;
+          const [threads, allClients, allBankContacts, allBanks] = await Promise.all([
+            db.select().from(whatsappThreads),
+            db.select({ id: clients.id, fullName: clients.fullName, phone: clients.phone, whatsapp: clients.whatsapp, unitId: clients.unitId }).from(clients),
+            db.select().from(bankContacts),
+            db.select({ id: banks.id, name: banks.name }).from(banks),
+          ]);
+          const matchedClient =
+            allClients.find((c) => phonesMatchBR(c.whatsapp, unmaskedAtPhone) || phonesMatchBR(c.phone, unmaskedAtPhone));
+          const matchedBc = !matchedClient
+            ? allBankContacts.find((bc) => phonesMatchBR(bc.mobile, unmaskedAtPhone) || phonesMatchBR(bc.phone, unmaskedAtPhone))
+            : undefined;
+          const matched = threads.find(
+            (t) =>
+              t.provider === 'gotalk' &&
+              ((atId && t.gotalkAttendanceId === atId) || phonesMatchBR(t.contactPhone, unmaskedAtPhone))
+          );
           if (matched) {
             await db
               .update(whatsappThreads)
               .set({
-                gotalkAttendanceId: atId || matched.gotalkAttendanceId,
+                clientId: matched.clientId ?? matchedClient?.id ?? null,
+                bankId: matched.bankId ?? matchedBc?.bankId ?? null,
+                bankContactId: matched.bankContactId ?? matchedBc?.id ?? null,
+                contactPhone: unmaskedAtPhone,
+                gotalkContactId: atContactId ?? matched.gotalkContactId,
+                gotalkAttendanceId: atId ?? matched.gotalkAttendanceId,
                 department: deptName ?? matched.department,
-                operatorName: opName ?? matched.operatorName,
+                operatorName: opBinding.operatorName ?? matched.operatorName,
+                assignedOperatorId: opBinding.assignedOperatorId ?? matched.assignedOperatorId,
                 channelDbId: resolvedChannelDbId ?? matched.channelDbId,
                 updatedAt: new Date(),
               })
               .where(eq(whatsappThreads.id, matched.id));
+          } else {
+            const firstUnit = await db.select().from(units).orderBy(units.id).limit(1);
+            const bankName = matchedBc ? allBanks.find((b) => b.id === matchedBc.bankId)?.name : null;
+            await db.insert(whatsappThreads).values({
+              unitId: matchedClient?.unitId || resolvedChannelUnitId || firstUnit[0]?.id || 1,
+              clientId: matchedClient?.id ?? null,
+              bankId: matchedBc?.bankId ?? null,
+              bankContactId: matchedBc?.id ?? null,
+              contactName:
+                matchedClient?.fullName ||
+                (matchedBc ? `${matchedBc.name}${bankName ? ` (${bankName})` : ''}` : atContactName),
+              contactPhone: unmaskedAtPhone,
+              provider: 'gotalk',
+              gotalkContactId: atContactId,
+              gotalkAttendanceId: atId,
+              channelDbId: resolvedChannelDbId,
+              operatorName: opBinding.operatorName,
+              assignedOperatorId: opBinding.assignedOperatorId,
+              department: deptName,
+              lastMessagePreview: `Atendimento GoTalk (${eventRaw})`,
+              updatedAt: new Date(),
+            });
           }
         }
         return res.status(200).json({ ok: true, event: 'attendance' });
@@ -7500,10 +8961,14 @@ async function startServer() {
         const recUrl = String(callObj.recordingUrl || callObj.audioUrl || callObj.url || '').trim();
         const durSec = Number(callObj.duration || callObj.durationSeconds || 0);
         const contactNameCall = String(callObj.contactName || callObj.name || callPhone || 'Contato GoTalk').trim();
+        const extractedCallOp = extractGotalkOperatorInfo(callObj, payload);
         if (normalizePhone(callPhone)) {
+          const unmaskedCallPhone = toPlus55UnmaskedPhone(callPhone) || normalizePhone(callPhone) || callPhone;
           const allThreads = await db.select().from(whatsappThreads);
-          const matchedThread = allThreads.find((t) => phonesMatchBR(t.contactPhone, callPhone));
-          const resolvedUnit = matchedThread?.unitId || Number(payload.unitId) || 1;
+          const matchedThread =
+            allThreads.find((t) => t.provider === 'gotalk' && phonesMatchBR(t.contactPhone, unmaskedCallPhone)) ||
+            allThreads.find((t) => phonesMatchBR(t.contactPhone, unmaskedCallPhone));
+          const resolvedUnit = matchedThread?.unitId || Number(payload.unitId) || resolvedChannelUnitId || 1;
           let recSha = '';
           let recUri = '';
           let recMime = '';
@@ -7524,6 +8989,7 @@ async function startServer() {
               audioTrans = tRes.transcript;
             }
           }
+          const callOpName = extractedCallOp.operatorName || matchedThread?.operatorName || 'GoTalk';
           const [cLog] = await db
             .insert(whatsappCallLogs)
             .values({
@@ -7531,8 +8997,8 @@ async function startServer() {
               threadId: matchedThread?.id ?? null,
               callId: callExtId,
               direction: callObj.direction === 'outbound' || callObj.fromMe === true ? 'outbound' : 'inbound',
-              fromNumber: String(callObj.from || callPhone),
-              toNumber: String(callObj.to || callPhone),
+              fromNumber: String(callObj.from || unmaskedCallPhone),
+              toNumber: String(callObj.to || unmaskedCallPhone),
               callType: callObj.isVideo ? 'video' : 'voice',
               status: 'ended',
               durationSeconds: durSec,
@@ -7542,13 +9008,13 @@ async function startServer() {
               recordingMimeType: recMime,
               recordingFileName: recName,
               audioTranscript: audioTrans,
-              initiatedByName: String(callObj.operatorName || 'GoTalk'),
+              initiatedByName: callOpName,
               endedAt: new Date(),
             })
             .returning();
           const mirroredLead = await mirrorCommunicationToProspection({
             unitId: resolvedUnit,
-            phone: callPhone,
+            phone: unmaskedCallPhone,
             contactName: contactNameCall,
             channel: 'whatsapp_gotalk',
             provider: 'gotalk',
@@ -7557,6 +9023,7 @@ async function startServer() {
             contentType: recSha ? 'audio' : 'call',
             body: recSha ? `[Gravação de Ligação GoTalk]` : `[Ligação GoTalk] Duração: ${durSec}s`,
             audioTranscript: audioTrans || null,
+            authorName: callOpName,
             callId: callExtId,
             mediaSha256: recSha || null,
             mediaStorageUri: recUri || null,
@@ -7576,7 +9043,7 @@ async function startServer() {
                 provider: 'gotalk',
                 archiveType: 'call_recording',
                 contactName: contactNameCall,
-                contactPhone: callPhone,
+                contactPhone: unmaskedCallPhone,
                 fileName: recName,
                 mimeType: recMime,
                 sizeBytes: 0,
@@ -7601,6 +9068,7 @@ async function startServer() {
         ? dataObj
         : payload) as Record<string, unknown>);
       const rawContact = ((payload.contact || dataObj?.contact || null) as Record<string, unknown> | null);
+      const rawAttendance = ((payload.attendance || dataObj?.attendance || null) as Record<string, unknown> | null);
 
       const extMsgId = String(rawMsg._id || rawMsg.id || '').trim() || null;
       if (extMsgId) {
@@ -7618,6 +9086,7 @@ async function startServer() {
         rawContact?.number ||
           rawContact?.phone ||
           rawMsg.clientNumber ||
+          rawAttendance?.clientNumber ||
           payload.clientNumber ||
           payload.phone ||
           payload.from ||
@@ -7627,10 +9096,12 @@ async function startServer() {
           ''
       ).trim();
 
-      const textBody = String(rawMsg.body || rawMsg.text || rawMsg.caption || payload.message || payload.text || '').trim();
+      const bodyCandidate = rawMsg.body ?? rawMsg.text ?? rawMsg.caption ?? (typeof payload.message === 'string' ? payload.message : undefined) ?? payload.text ?? '';
+      const textBody = typeof bodyCandidate === 'string' ? bodyCandidate.trim() : '';
       const contactName = String(
         rawContact?.name ||
           rawContact?.pushname ||
+          rawAttendance?.contactName ||
           payload.contactName ||
           payload.name ||
           payload.pushName ||
@@ -7658,16 +9129,20 @@ async function startServer() {
       const gotalkAttendanceId =
         String(
           payload.attendanceId ||
-            (payload.attendance as Record<string, unknown>)?._id ||
-            (payload.attendance as Record<string, unknown>)?.id ||
+            rawAttendance?._id ||
+            rawAttendance?.id ||
             rawMsg.attendanceId ||
             ''
         ).trim() || null;
-      const operatorName = String(rawMsg.operatorName || rawMsg.operator || '').trim() || null;
+      const extractedOp = extractGotalkOperatorInfo(rawMsg, rawAttendance, payload);
+      const opBinding = await resolveGotalkOperatorBinding({
+        gotalkOperatorId: extractedOp.operatorId,
+        operatorName: extractedOp.operatorName,
+      });
       const department =
         String(
-          (payload.attendance as Record<string, unknown>)?.departmentName ||
-            (payload.attendance as Record<string, unknown>)?.department ||
+          rawAttendance?.departmentName ||
+            rawAttendance?.department ||
             payload.departmentName ||
             payload.department ||
             ''
@@ -7677,33 +9152,54 @@ async function startServer() {
         return res.status(400).json({ error: 'Payload GoTalk inválido: telefone e conteúdo são obrigatórios.' });
       }
 
-      const [allThreads, allClients] = await Promise.all([
+      const unmaskedGotalkPhone = toPlus55UnmaskedPhone(rawPhone) || normalizePhone(rawPhone) || rawPhone;
+      const [allThreads, allClients, allBankContacts, allBanks] = await Promise.all([
         db.select().from(whatsappThreads),
-        db.select({ id: clients.id, phone: clients.phone, whatsapp: clients.whatsapp, unitId: clients.unitId }).from(clients),
+        db.select({ id: clients.id, fullName: clients.fullName, phone: clients.phone, whatsapp: clients.whatsapp, unitId: clients.unitId }).from(clients),
+        db.select().from(bankContacts),
+        db.select({ id: banks.id, name: banks.name }).from(banks),
       ]);
 
-      const matchedClient = allClients.find(
-        (c) => phonesMatchBR(c.whatsapp, rawPhone) || phonesMatchBR(c.phone, rawPhone)
-      );
+      const payloadUnitId = Number(payload.unitId) || resolvedChannelUnitId || null;
+      const matchedClient =
+        (payloadUnitId
+          ? allClients.find((c) => c.unitId === payloadUnitId && (phonesMatchBR(c.whatsapp, unmaskedGotalkPhone) || phonesMatchBR(c.phone, unmaskedGotalkPhone)))
+          : undefined) ||
+        allClients.find((c) => phonesMatchBR(c.whatsapp, unmaskedGotalkPhone) || phonesMatchBR(c.phone, unmaskedGotalkPhone));
+      const matchedBc = !matchedClient
+        ? allBankContacts.find((bc) => phonesMatchBR(bc.mobile, unmaskedGotalkPhone) || phonesMatchBR(bc.phone, unmaskedGotalkPhone))
+        : undefined;
+      const matchedBankName = matchedBc ? allBanks.find((b) => b.id === matchedBc.bankId)?.name : null;
 
-      let thread = allThreads.find((t) => phonesMatchBR(t.contactPhone, rawPhone) && t.provider === 'gotalk');
+      let thread = allThreads.find(
+        (t) =>
+          t.provider === 'gotalk' &&
+          ((gotalkAttendanceId && t.gotalkAttendanceId === gotalkAttendanceId) ||
+            phonesMatchBR(t.contactPhone, unmaskedGotalkPhone))
+      );
       const preview = (textBody || attachmentName || `[${contentType.toUpperCase()}]`).slice(0, 70);
+      const bestContactName =
+        matchedClient?.fullName ||
+        (matchedBc ? `${matchedBc.name}${matchedBankName ? ` (${matchedBankName})` : ''}` : contactName);
 
       if (!thread) {
         const firstUnit = await db.select().from(units).orderBy(units.id).limit(1);
-        const resolvedUnitId = matchedClient?.unitId || Number(payload.unitId) || firstUnit[0]?.id || 1;
+        const resolvedUnitId = matchedClient?.unitId || payloadUnitId || firstUnit[0]?.id || 1;
         const [created] = await db
           .insert(whatsappThreads)
           .values({
             unitId: resolvedUnitId,
             clientId: matchedClient?.id ?? null,
-            contactName,
-            contactPhone: normalizePhone(rawPhone) || rawPhone,
+            bankId: matchedBc?.bankId ?? null,
+            bankContactId: matchedBc?.id ?? null,
+            contactName: bestContactName,
+            contactPhone: unmaskedGotalkPhone,
             provider: 'gotalk',
             gotalkContactId,
             gotalkAttendanceId,
             channelDbId: resolvedChannelDbId,
-            operatorName,
+            operatorName: opBinding.operatorName,
+            assignedOperatorId: opBinding.assignedOperatorId,
             department,
             lastMessagePreview: preview,
             unreadCount: direction === 'inbound' ? 1 : 0,
@@ -7712,21 +9208,34 @@ async function startServer() {
           .returning();
         thread = created;
       } else {
-        await db
+        const upgradedContactName =
+          !thread.contactName || /^\+?\d[\d\s()-]+$/.test(thread.contactName) || thread.contactName === 'Contato GoTalk'
+            ? bestContactName
+            : thread.contactName;
+        const [updatedTh] = await db
           .update(whatsappThreads)
           .set({
             clientId: thread.clientId ?? matchedClient?.id ?? null,
+            bankId: thread.bankId ?? matchedBc?.bankId ?? null,
+            bankContactId: thread.bankContactId ?? matchedBc?.id ?? null,
+            contactName: upgradedContactName,
+            contactPhone: unmaskedGotalkPhone,
             gotalkContactId: gotalkContactId ?? thread.gotalkContactId,
             gotalkAttendanceId: gotalkAttendanceId ?? thread.gotalkAttendanceId,
             channelDbId: resolvedChannelDbId ?? thread.channelDbId,
-            operatorName: operatorName ?? thread.operatorName,
+            operatorName: opBinding.operatorName ?? thread.operatorName,
+            assignedOperatorId: opBinding.assignedOperatorId ?? thread.assignedOperatorId,
             department: department ?? thread.department,
             lastMessagePreview: preview,
             unreadCount: direction === 'inbound' ? (thread.unreadCount || 0) + 1 : thread.unreadCount,
             updatedAt: new Date(),
           })
-          .where(eq(whatsappThreads.id, thread.id));
+          .where(eq(whatsappThreads.id, thread.id))
+          .returning();
+        if (updatedTh) thread = updatedTh;
       }
+
+      const finalMsgOpName = opBinding.operatorName ?? (!isGenericOperatorPlaceholder(thread.operatorName) ? thread.operatorName : null);
 
       // Download and encrypt media/audio inside bucketdainvicta before external link expires
       let downloadedMedia: Awaited<ReturnType<typeof downloadMediaToBucket>> = null;
@@ -7764,16 +9273,18 @@ async function startServer() {
           mediaStorageUri: downloadedMedia?.storageUri || null,
           iviAudioTranscript: iviTranscript,
           ackStatus,
-          operatorName,
-          department,
-          senderName: direction === 'inbound' ? contactName : operatorName || 'Consultor GoTalk',
+          deliveryProvider: 'gotalk',
+          deliveryStatus: direction === 'inbound' ? 'received' : 'sent',
+          operatorName: finalMsgOpName,
+          department: department ?? thread.department,
+          senderName: direction === 'inbound' ? thread.contactName || contactName : finalMsgOpName || 'Consultor GoTalk',
         })
         .returning();
 
       const mirroredLead = await mirrorCommunicationToProspection({
         unitId: thread.unitId,
-        phone: rawPhone,
-        contactName,
+        phone: unmaskedGotalkPhone,
+        contactName: thread.contactName || contactName,
         channel: 'whatsapp_gotalk',
         provider: 'gotalk',
         threadId: thread.id,
@@ -7781,7 +9292,7 @@ async function startServer() {
         contentType,
         body: textBody || attachmentName || '[Mídia GoTalk]',
         audioTranscript: iviTranscript,
-        authorName: direction === 'inbound' ? contactName : operatorName || 'Consultor GoTalk',
+        authorName: direction === 'inbound' ? thread.contactName || contactName : finalMsgOpName || 'Consultor GoTalk',
         externalMessageId: extMsgId || `gt-msg-${msg.id}`,
         mediaSha256: downloadedMedia?.sha256Hash || null,
         mediaStorageUri: downloadedMedia?.storageUri || null,
@@ -7797,8 +9308,8 @@ async function startServer() {
           threadId: thread.id,
           provider: 'gotalk',
           archiveType: contentType === 'audio' ? 'audio_message' : 'conversation_snapshot',
-          contactName,
-          contactPhone: normalizePhone(rawPhone) || rawPhone,
+          contactName: thread.contactName || contactName,
+          contactPhone: unmaskedGotalkPhone,
           fileName: attachmentName || `gotalk-${contentType}-${msg.id}`,
           mimeType: downloadedMedia.mimeType,
           sizeBytes: downloadedMedia.sizeBytes,
@@ -7887,6 +9398,26 @@ async function startServer() {
           .from(whatsappMessages)
           .where(eq(whatsappMessages.threadId, msgJson.threadId));
         if (Number(remaining[0]?.value || 0) === 0) {
+          await db.delete(communicationArchives).where(eq(communicationArchives.threadId, msgJson.threadId));
+          await db.delete(whatsappCallLogs).where(eq(whatsappCallLogs.threadId, msgJson.threadId));
+          const linkedLeads = await db
+            .select({ id: prospectionLeads.id, name: prospectionLeads.name, phone: prospectionLeads.phone })
+            .from(prospectionLeads)
+            .where(eq(prospectionLeads.primaryThreadId, msgJson.threadId));
+          for (const ll of linkedLeads) {
+            const isSynthetic =
+              ll.name.startsWith('SelfTest') || normalizePhone(ll.phone) === normalizePhone(testPhone);
+            if (isSynthetic) {
+              await db.delete(communicationArchives).where(eq(communicationArchives.leadId, ll.id));
+              await db.delete(whatsappCallLogs).where(eq(whatsappCallLogs.leadId, ll.id));
+              await db.delete(prospectionLeads).where(eq(prospectionLeads.id, ll.id));
+            } else {
+              await db
+                .update(prospectionLeads)
+                .set({ primaryThreadId: null })
+                .where(eq(prospectionLeads.id, ll.id));
+            }
+          }
           await db.delete(whatsappThreads).where(eq(whatsappThreads.id, msgJson.threadId));
         }
       }
@@ -8592,28 +10123,43 @@ async function startServer() {
         return res.status(200).json({ ok: true, event: 'messages_update' });
       }
 
+      const instOpMap = await buildUazapiInstanceOperatorMap();
+      const targetInstId = creds?.instanceId || instanceCandidate;
+      const instanceOpName = (targetInstId && instOpMap.get(targetInstId)) || creds?.label || null;
+
       // 2B. Incoming / Status Call Event (UaZapi calls)
       if (eventType === 'call' || eventType === 'calls' || eventType === 'call.upsert') {
         const callItems = Array.isArray(rawData) ? rawData : [rawData];
         for (const cItem of callItems as Array<Record<string, unknown>>) {
           const chatId = String(cItem.chatid || cItem.from || cItem.to || '').trim();
           const phoneDigits = (chatId ? chatId.split('@')[0] : String(cItem.phone || cItem.number || '')).replace(/\D/g, '');
-          if (!normalizePhone(phoneDigits)) continue;
+          const unmaskedCallPhone = toPlus55UnmaskedPhone(phoneDigits);
+          if (!unmaskedCallPhone) continue;
           const callIdStr = String(cItem.callId || cItem.id || `uaz-wh-${Date.now()}`).trim();
           const callStatus = String(cItem.status || 'ended').toLowerCase();
           const isVideo = cItem.isVideo === true;
+          const fromMeCall = cItem.fromMe === true;
           const recUrl = String(cItem.recordingUrl || cItem.fileURL || cItem.audioUrl || '').trim();
           const durSec = Number(cItem.duration || cItem.durationSeconds || 0);
-          const contactNameCall = String(cItem.senderName || cItem.pushName || phoneDigits).trim();
+          const contactNameCall = String(cItem.senderName || cItem.pushName || unmaskedCallPhone).trim();
           const resolvedUnit = creds?.unitId || 1;
           const allThreads = await db.select().from(whatsappThreads);
           const matchedThread = allThreads.find((t) => phonesMatchBR(t.contactPhone, phoneDigits) && t.provider === 'uazapi');
+          const resolvedCallOp = pickUazapiOperatorName({
+            fromMe: fromMeCall,
+            explicitOperator: typeof cItem.operatorName === 'string' ? cItem.operatorName : undefined,
+            senderCandidate: typeof cItem.senderName === 'string' ? cItem.senderName : undefined,
+            instanceOperator: instanceOpName,
+            threadOperator: matchedThread?.operatorName,
+            rawPhoneDigits: phoneDigits,
+          });
 
           let recSha = '';
           let recUri = '';
           let recMime = '';
           let recName = '';
           let audioTrans = '';
+          let callSumText = '';
           if (recUrl) {
             const downloaded = await downloadMediaToBucket(recUrl, {
               folderPath: `bucketdainvicta/U${resolvedUnit}/CALLS/UAZAPI`,
@@ -8627,6 +10173,15 @@ async function startServer() {
               recName = `uazapi-call-${callIdStr}.ogg`;
               const tRes = await iviTranscribeAudioNote(downloaded.dataUri, downloaded.mimeType);
               audioTrans = tRes.transcript;
+              const sumRes = await iviSummarizeCallTranscript({
+                contactName: matchedThread?.contactName || contactNameCall,
+                phone: unmaskedCallPhone,
+                callType: isVideo ? 'video' : 'voice',
+                durationSeconds: durSec,
+                operatorName: resolvedCallOp || 'Operador UaZapi',
+                transcriptText: audioTrans,
+              });
+              callSumText = sumRes.summary;
             }
           }
 
@@ -8636,9 +10191,9 @@ async function startServer() {
               unitId: resolvedUnit,
               threadId: matchedThread?.id ?? null,
               callId: callIdStr,
-              direction: cItem.fromMe === true ? 'outbound' : 'inbound',
-              fromNumber: String(cItem.from || phoneDigits),
-              toNumber: String(cItem.to || phoneDigits),
+              direction: fromMeCall ? 'outbound' : 'inbound',
+              fromNumber: String(cItem.from || creds?.label || unmaskedCallPhone),
+              toNumber: unmaskedCallPhone,
               callType: isVideo ? 'video' : 'voice',
               status: callStatus || 'ended',
               durationSeconds: durSec,
@@ -8648,24 +10203,52 @@ async function startServer() {
               recordingMimeType: recMime,
               recordingFileName: recName,
               audioTranscript: audioTrans,
-              initiatedByName: cItem.fromMe === true ? 'Operador UaZapi' : contactNameCall,
+              callSummary: callSumText,
+              initiatedByName: fromMeCall ? resolvedCallOp || 'Operador UaZapi' : matchedThread?.contactName || contactNameCall,
               endedAt: new Date(),
             })
             .returning();
 
+          if (matchedThread && callSumText) {
+            const [callMsg] = await db
+              .insert(whatsappMessages)
+              .values({
+                threadId: matchedThread.id,
+                externalMessageId: `uaz-call-wh-${cLog.id}`,
+                direction: fromMeCall ? 'outbound' : 'inbound',
+                contentType: recSha ? 'audio' : 'text',
+                body: `📞 Resumo Ivi da Ligação UaZapi (${durSec}s):\n${callSumText}`,
+                attachmentUrl: recSha
+                  ? `/api/bucket/objects/${recSha}?name=${encodeURIComponent(recName)}&mime=${encodeURIComponent(recMime || 'audio/ogg')}&preview=1`
+                  : null,
+                attachmentName: recName || null,
+                attachmentMimeType: recMime || null,
+                mediaSha256: recSha || null,
+                mediaStorageUri: recUri || null,
+                iviAudioTranscript: audioTrans || null,
+                operatorName: resolvedCallOp,
+                senderName: 'Ivi IA · Resumo de Ligação',
+              })
+              .returning();
+            broadcast('whatsapp:message', callMsg);
+          }
+
           const mirroredLead = await mirrorCommunicationToProspection({
             unitId: resolvedUnit,
-            phone: phoneDigits,
-            contactName: contactNameCall,
+            phone: unmaskedCallPhone,
+            contactName: matchedThread?.contactName || contactNameCall,
             channel: 'whatsapp_uazapi',
             provider: 'uazapi',
             threadId: matchedThread?.id ?? null,
-            direction: cItem.fromMe === true ? 'outbound' : 'inbound',
+            direction: fromMeCall ? 'outbound' : 'inbound',
             contentType: recSha ? 'audio' : 'call',
-            body: recSha
+            body: callSumText
+              ? `[Ligação UaZapi · Resumo Ivi]: ${callSumText}`
+              : recSha
               ? `[Gravação de Ligação UaZapi]`
               : `[Ligação UaZapi (${callStatus})] ${durSec ? `Duração: ${durSec}s` : 'Registrada na timeline'}`,
             audioTranscript: audioTrans || null,
+            authorName: fromMeCall ? resolvedCallOp || 'Operador UaZapi' : matchedThread?.contactName || contactNameCall,
             callId: callIdStr,
             mediaSha256: recSha || null,
             mediaStorageUri: recUri || null,
@@ -8688,7 +10271,15 @@ async function startServer() {
 
       const [allThreads, allClients, firstUnit] = await Promise.all([
         db.select().from(whatsappThreads),
-        db.select({ id: clients.id, phone: clients.phone, whatsapp: clients.whatsapp, unitId: clients.unitId }).from(clients),
+        db
+          .select({
+            id: clients.id,
+            fullName: clients.fullName,
+            phone: clients.phone,
+            whatsapp: clients.whatsapp,
+            unitId: clients.unitId,
+          })
+          .from(clients),
         db.select().from(units).orderBy(units.id).limit(1),
       ]);
 
@@ -8715,9 +10306,10 @@ async function startServer() {
         const rawPhone = String(
           chatId ? chatId.split('@')[0] : m.phone || m.sender || m.from || body.phone || ''
         ).replace(/\D/g, '');
+        const unmaskedPhone = toPlus55UnmaskedPhone(rawPhone);
         const textBody = String(m.text || m.body || m.caption || m.content || '').trim();
         const attachmentUrl = (m.fileURL || m.url || m.mediaUrl || null) as string | null;
-        if (!normalizePhone(rawPhone) || (!textBody && !attachmentUrl)) continue;
+        if (!unmaskedPhone || (!textBody && !attachmentUrl)) continue;
 
         const mt = String(m.messageType || m.type || '').toLowerCase();
         const contentType =
@@ -8730,15 +10322,37 @@ async function startServer() {
             : 'text';
         const fromMe = m.fromMe === true || (m.key as Record<string, unknown> | undefined)?.fromMe === true;
         const direction = fromMe ? 'outbound' : 'inbound';
-        const contactName = String(m.senderName || m.pushName || body.pushName || rawPhone).trim();
+
+        const matchedClient =
+          (creds?.unitId
+            ? allClients.find(
+                (c) => c.unitId === creds.unitId && (phonesMatchBR(c.whatsapp, rawPhone) || phonesMatchBR(c.phone, rawPhone))
+              )
+            : undefined) ||
+          allClients.find((c) => phonesMatchBR(c.whatsapp, rawPhone) || phonesMatchBR(c.phone, rawPhone));
+
+        const payloadSender = String(m.senderName || m.pushName || body.pushName || '').trim();
+        const payloadUserObj = m.user && typeof m.user === 'object' ? (m.user as Record<string, unknown>) : undefined;
+        const payloadAgentObj = m.agent && typeof m.agent === 'object' ? (m.agent as Record<string, unknown>) : undefined;
+        const explicitOperator = String(
+          m.operatorName ||
+            m.agentName ||
+            m.attendantName ||
+            m.userName ||
+            payloadUserObj?.name ||
+            payloadAgentObj?.name ||
+            m.author ||
+            ''
+        ).trim();
+
+        const contactName = fromMe
+          ? matchedClient?.fullName || unmaskedPhone
+          : matchedClient?.fullName || payloadSender || unmaskedPhone;
+
         const fileName = String(m.fileName || `uazapi-${contentType}-${Date.now()}`);
         const mimeTypeRaw = (m.mimeType || m.mimetype || null) as string | null;
         const preview = (textBody || fileName || `[${contentType.toUpperCase()}]`).slice(0, 70);
 
-        const matchedClient = allClients.find(
-          (c) => phonesMatchBR(c.whatsapp, rawPhone) || phonesMatchBR(c.phone, rawPhone)
-        );
-        const targetInstId = creds?.instanceId || instanceCandidate;
         let thread =
           (targetInstId &&
             allThreads.find(
@@ -8749,6 +10363,15 @@ async function startServer() {
             )) ||
           allThreads.find((t) => phonesMatchBR(t.contactPhone, rawPhone) && t.provider === 'uazapi');
 
+        const resolvedOperatorName = pickUazapiOperatorName({
+          fromMe,
+          explicitOperator,
+          senderCandidate: payloadSender,
+          instanceOperator: instanceOpName,
+          threadOperator: thread?.operatorName,
+          rawPhoneDigits: rawPhone,
+        });
+
         if (!thread) {
           const [created] = await db
             .insert(whatsappThreads)
@@ -8756,9 +10379,10 @@ async function startServer() {
               unitId: creds?.unitId || matchedClient?.unitId || firstUnit[0]?.id || 1,
               clientId: matchedClient?.id ?? null,
               contactName,
-              contactPhone: normalizePhone(rawPhone) || rawPhone,
+              contactPhone: unmaskedPhone,
               provider: 'uazapi',
-              uazapiInstanceId: creds?.instanceId || instanceCandidate,
+              uazapiInstanceId: targetInstId,
+              operatorName: resolvedOperatorName,
               lastMessagePreview: preview,
               unreadCount: direction === 'inbound' ? 1 : 0,
               updatedAt: new Date(),
@@ -8770,8 +10394,14 @@ async function startServer() {
           await db
             .update(whatsappThreads)
             .set({
-              uazapiInstanceId: creds?.instanceId || instanceCandidate || thread.uazapiInstanceId,
+              uazapiInstanceId: targetInstId || thread.uazapiInstanceId,
               clientId: thread.clientId ?? matchedClient?.id ?? null,
+              contactPhone: unmaskedPhone,
+              contactName:
+                matchedClient?.fullName && (!thread.contactName || /^\+?\d[\d\s()-]+$/.test(thread.contactName))
+                  ? matchedClient.fullName
+                  : thread.contactName,
+              operatorName: resolvedOperatorName || thread.operatorName,
               lastMessagePreview: preview,
               unreadCount: direction === 'inbound' ? (thread.unreadCount || 0) + 1 : thread.unreadCount,
               updatedAt: new Date(),
@@ -8797,6 +10427,11 @@ async function startServer() {
           iviTranscript = resT.transcript;
         }
 
+        const resolvedSenderName =
+          direction === 'inbound'
+            ? thread.contactName || contactName
+            : resolvedOperatorName || 'Operador UaZapi';
+
         const [msg] = await db
           .insert(whatsappMessages)
           .values({
@@ -8814,14 +10449,17 @@ async function startServer() {
             mediaStorageUri: downloadedMedia?.storageUri || null,
             iviAudioTranscript: iviTranscript,
             ackStatus: fromMe ? parseAckValue(m.ack ?? m.status) ?? 1 : null,
-            senderName: direction === 'inbound' ? contactName : 'Consultor UaZapi',
+            deliveryProvider: 'uazapi',
+            deliveryStatus: direction === 'inbound' ? 'received' : 'sent',
+            operatorName: resolvedOperatorName,
+            senderName: resolvedSenderName,
           })
           .returning();
 
         const mirroredLead = await mirrorCommunicationToProspection({
           unitId: thread.unitId,
-          phone: rawPhone,
-          contactName,
+          phone: unmaskedPhone,
+          contactName: thread.contactName || contactName,
           channel: 'whatsapp_uazapi',
           provider: 'uazapi',
           threadId: thread.id,
@@ -8829,7 +10467,7 @@ async function startServer() {
           contentType,
           body: textBody || fileName || '[Mídia UaZapi]',
           audioTranscript: iviTranscript,
-          authorName: direction === 'inbound' ? contactName : 'Consultor UaZapi',
+          authorName: resolvedSenderName,
           externalMessageId: extMsgId || `uaz-msg-${msg.id}`,
           mediaSha256: downloadedMedia?.sha256Hash || null,
           mediaStorageUri: downloadedMedia?.storageUri || null,
@@ -8845,15 +10483,15 @@ async function startServer() {
             threadId: thread.id,
             provider: 'uazapi',
             archiveType: contentType === 'audio' ? 'audio_message' : 'conversation_snapshot',
-            contactName,
-            contactPhone: normalizePhone(rawPhone) || rawPhone,
+            contactName: thread.contactName || contactName,
+            contactPhone: unmaskedPhone,
             fileName,
             mimeType: downloadedMedia.mimeType,
             sizeBytes: downloadedMedia.sizeBytes,
             sha256Hash: downloadedMedia.sha256Hash,
             storageUri: downloadedMedia.storageUri,
             transcriptText: iviTranscript || textBody || '',
-            createdByName: 'Webhook UaZapi',
+            createdByName: resolvedOperatorName || 'Webhook UaZapi',
           });
         }
 
@@ -8947,6 +10585,26 @@ async function startServer() {
           .from(whatsappMessages)
           .where(eq(whatsappMessages.threadId, msgJson.threadId));
         if (Number(remaining[0]?.value || 0) === 0) {
+          await db.delete(communicationArchives).where(eq(communicationArchives.threadId, msgJson.threadId));
+          await db.delete(whatsappCallLogs).where(eq(whatsappCallLogs.threadId, msgJson.threadId));
+          const linkedLeads = await db
+            .select({ id: prospectionLeads.id, name: prospectionLeads.name, phone: prospectionLeads.phone })
+            .from(prospectionLeads)
+            .where(eq(prospectionLeads.primaryThreadId, msgJson.threadId));
+          for (const ll of linkedLeads) {
+            const isSynthetic =
+              ll.name.startsWith('SelfTest') || normalizePhone(ll.phone) === normalizePhone(testPhone);
+            if (isSynthetic) {
+              await db.delete(communicationArchives).where(eq(communicationArchives.leadId, ll.id));
+              await db.delete(whatsappCallLogs).where(eq(whatsappCallLogs.leadId, ll.id));
+              await db.delete(prospectionLeads).where(eq(prospectionLeads.id, ll.id));
+            } else {
+              await db
+                .update(prospectionLeads)
+                .set({ primaryThreadId: null })
+                .where(eq(prospectionLeads.id, ll.id));
+            }
+          }
           await db.delete(whatsappThreads).where(eq(whatsappThreads.id, msgJson.threadId));
         }
       }
@@ -9040,25 +10698,28 @@ async function startServer() {
         clientId?: number | null;
         threadId?: number | null;
         phone?: string;
+        contactName?: string;
         isVideo?: boolean;
         instanceId?: string | null;
+        assistedIviMode?: boolean;
       };
 
       const clientRow = body.clientId
         ? (await db.select().from(clients).where(eq(clients.id, Number(body.clientId))).limit(1))[0]
         : undefined;
-      const threadRow = body.threadId
+      let threadRow = body.threadId
         ? (await db.select().from(whatsappThreads).where(eq(whatsappThreads.id, Number(body.threadId))).limit(1))[0]
         : undefined;
 
       const rawPhone = String(
         body.phone || threadRow?.contactPhone || clientRow?.whatsapp || clientRow?.phone || ''
       ).trim();
-      const normalizedNumber = toGotalkPhone(rawPhone);
-      if (!normalizedNumber || normalizedNumber.length < 10) {
+      const unmaskedPhone = toPlus55UnmaskedPhone(rawPhone);
+      const gotalkDialNumber = toGotalkPhone(rawPhone);
+      if (!unmaskedPhone || !gotalkDialNumber || gotalkDialNumber.length < 10) {
         return res.status(400).json({
           ok: false,
-          error: 'Informe um telefone válido com DDD para realizar a ligação via Uazapi.',
+          error: 'Informe um telefone válido com DDD para realizar a ligação via UaZapi.',
         });
       }
 
@@ -9070,36 +10731,75 @@ async function startServer() {
         moduleId: 'collection',
       });
 
+      // Ensure we always have a linked WhatsApp thread so Ivi summaries/transcripts are persisted in the conversation timeline
+      if (!threadRow) {
+        const allThreads = await db.select().from(whatsappThreads);
+        threadRow =
+          allThreads.find(
+            (t) =>
+              t.provider === 'uazapi' &&
+              (phonesMatchBR(t.contactPhone, unmaskedPhone) || (clientRow && t.clientId === clientRow.id))
+          ) ||
+          allThreads.find(
+            (t) => phonesMatchBR(t.contactPhone, unmaskedPhone) || (clientRow && t.clientId === clientRow.id)
+          );
+        if (!threadRow) {
+          const [createdThread] = await db
+            .insert(whatsappThreads)
+            .values({
+              unitId,
+              clientId: clientRow?.id ?? null,
+              contactName: clientRow?.fullName || body.contactName?.trim() || unmaskedPhone,
+              contactPhone: unmaskedPhone,
+              provider: 'uazapi',
+              uazapiInstanceId: creds?.instanceId || null,
+              operatorName: req.authUser!.name,
+              assignedOperatorId: req.authUser!.id,
+              lastMessagePreview: `📞 Chamada iniciada via UaZapi (${unmaskedPhone})`,
+              updatedAt: new Date(),
+            })
+            .returning();
+          threadRow = createdThread;
+        }
+      }
+
       const isVideo = Boolean(body.isVideo);
-      const callResult = await makeUazapiCall(creds, normalizedNumber, isVideo);
+      const callResult = await makeUazapiCall(creds, gotalkDialNumber, isVideo);
+      const assistedFallback = !callResult.dispatched && body.assistedIviMode !== false;
+      const effectiveStatus = callResult.dispatched ? 'initiated' : assistedFallback ? 'initiated' : 'failed';
+      const effectiveCallId = callResult.callId || (assistedFallback ? `uaz-ivi-${Date.now()}` : '');
 
       const [callLog] = await db
         .insert(whatsappCallLogs)
         .values({
           unitId,
           threadId: threadRow?.id ?? null,
-          callId: callResult.callId || '',
+          callId: effectiveCallId,
           direction: 'outbound',
           fromNumber: creds?.label || creds?.instanceId || '',
-          toNumber: normalizedNumber,
+          toNumber: unmaskedPhone,
           callType: isVideo ? 'video' : 'voice',
-          status: callResult.dispatched ? 'initiated' : 'failed',
+          status: effectiveStatus,
           provider: 'uazapi',
           errorDetail: callResult.dispatched ? '' : callResult.detail,
           initiatedByName: req.authUser!.name,
         })
         .returning();
 
-      if (callResult.dispatched && threadRow) {
+      if ((callResult.dispatched || assistedFallback) && threadRow) {
         const [callMsg] = await db
           .insert(whatsappMessages)
           .values({
             threadId: threadRow.id,
-            externalMessageId: callResult.callId || `uaz-call-${callLog.id}`,
+            externalMessageId: effectiveCallId || `uaz-call-${callLog.id}`,
             direction: 'outbound',
             contentType: 'text',
-            body: `📞 Ligação ${isVideo ? 'de vídeo' : 'de voz'} via Uazapi iniciada por ${req.authUser!.name} para ${normalizedNumber}.`,
+            body: callResult.dispatched
+              ? `📞 Ligação ${isVideo ? 'de vídeo' : 'de voz'} via UaZapi iniciada por ${req.authUser!.name} para ${unmaskedPhone} (Escuta Ivi ativada).`
+              : `📞 Sessão de Ligação + Escuta Ivi iniciada por ${req.authUser!.name} para ${unmaskedPhone}. Instância UaZapi não liberou discagem VoIP REST (${callResult.detail}) — utilize o WhatsApp/discador enquanto a Ivi escuta e resume ao final.`,
             ackStatus: 1,
+            deliveryProvider: 'uazapi',
+            deliveryStatus: 'sent',
             operatorName: req.authUser!.name,
             senderName: req.authUser!.name,
           })
@@ -9108,7 +10808,9 @@ async function startServer() {
         await db
           .update(whatsappThreads)
           .set({
-            lastMessagePreview: `📞 Ligação via Uazapi (${normalizedNumber})`,
+            contactPhone: unmaskedPhone,
+            operatorName: req.authUser!.name,
+            lastMessagePreview: `📞 Ligação via UaZapi (${unmaskedPhone})`,
             updatedAt: new Date(),
           })
           .where(eq(whatsappThreads.id, threadRow.id));
@@ -9119,23 +10821,28 @@ async function startServer() {
       await db.insert(auditLogs).values({
         userId: req.authUser!.id,
         userName: req.authUser!.name,
-        action: callResult.dispatched ? 'UAZAPI_CALL_INITIATED' : 'UAZAPI_CALL_FAILED',
+        action: callResult.dispatched
+          ? 'UAZAPI_CALL_INITIATED'
+          : assistedFallback
+          ? 'UAZAPI_CALL_ASSISTED_IVI_STARTED'
+          : 'UAZAPI_CALL_FAILED',
         entityType: clientRow ? 'client' : 'whatsapp_call',
         entityId: String(clientRow?.id || callLog.id),
         details: {
           clientId: clientRow?.id ?? null,
           threadId: threadRow?.id ?? null,
-          toNumber: normalizedNumber,
+          toNumber: unmaskedPhone,
           callType: isVideo ? 'video' : 'voice',
           instanceId: creds?.instanceId || null,
-          callId: callResult.callId,
+          callId: effectiveCallId,
           dispatched: callResult.dispatched,
+          assistedFallback,
           detail: callResult.detail,
         },
         unitId,
       });
 
-      if (!callResult.dispatched) {
+      if (!callResult.dispatched && !assistedFallback) {
         return res.status(400).json({
           ok: false,
           error: callResult.detail,
@@ -9146,12 +10853,21 @@ async function startServer() {
 
       return res.json({
         ok: true,
+        apiDispatched: callResult.dispatched,
+        assistedMode: assistedFallback,
+        waDeepLink: `https://wa.me/${gotalkDialNumber}`,
         call: callLog,
-        result: callResult,
+        threadId: threadRow?.id ?? null,
+        result: {
+          ...callResult,
+          detail: callResult.dispatched
+            ? callResult.detail
+            : `Escuta Ivi ativa para ${unmaskedPhone}. A instância UaZapi respondeu "${callResult.detail}" no VoIP REST; realize a chamada pelo WhatsApp/telefone com viva-voz ou headset enquanto a Ivi grava e resume ao final.`,
+        },
       });
     } catch (error) {
       console.error('Start Uazapi call error:', error);
-      res.status(500).json({ ok: false, error: 'Erro ao iniciar ligação via Uazapi.' });
+      res.status(500).json({ ok: false, error: 'Erro ao iniciar ligação via UaZapi.' });
     }
   });
 
@@ -9178,13 +10894,15 @@ async function startServer() {
         moduleId: 'collection',
       });
 
-      const terminateResult = callRow.callId
-        ? await terminateUazapiCall(creds, callRow.callId)
-        : { ok: true, detail: 'Ligação encerrada localmente.' };
+      const terminateResult =
+        callRow.callId && !callRow.callId.startsWith('uaz-ivi-') && !callRow.callId.startsWith('gt-call-')
+          ? await terminateUazapiCall(creds, callRow.callId)
+          : { ok: true, detail: 'Sessão de chamada encerrada localmente.' };
 
       const durationSeconds = Math.max(
         1,
-        Math.round((Date.now() - new Date(callRow.createdAt).getTime()) / 1000)
+        Number(req.body?.durationSeconds || 0) ||
+          Math.round((Date.now() - new Date(callRow.createdAt).getTime()) / 1000)
       );
 
       const [updated] = await db
@@ -9216,6 +10934,335 @@ async function startServer() {
     } catch (error) {
       console.error('Terminate Uazapi call error:', error);
       res.status(500).json({ ok: false, error: 'Erro ao encerrar ligação via Uazapi.' });
+    }
+  });
+
+  app.post(
+    '/api/whatsapp/uazapi/calls/:id/recording',
+    requireAuth,
+    upload.single('file'),
+    async (req: AuthRequest, res) => {
+      try {
+        const logId = parsePositiveIntId(req.params.id);
+        if (!logId) return res.status(400).json({ ok: false, error: 'ID de ligação inválido.' });
+
+        const rows = await db
+          .select()
+          .from(whatsappCallLogs)
+          .where(eq(whatsappCallLogs.id, logId))
+          .limit(1);
+        const callRow = rows[0];
+        if (!callRow) {
+          return res.status(404).json({ ok: false, error: 'Registro de ligação não encontrado.' });
+        }
+        if (!isUnitPermitted(req, callRow.unitId)) {
+          return res.status(403).json({ ok: false, error: 'Sem permissão para esta unidade.' });
+        }
+
+        const body = (req.body || {}) as {
+          audioDataUri?: string;
+          mimeType?: string;
+          fileName?: string;
+          durationSeconds?: number | string;
+          manualNotes?: string;
+          terminateCall?: boolean | string;
+        };
+
+        const shouldTerminate = body.terminateCall !== false && body.terminateCall !== 'false';
+        if (
+          shouldTerminate &&
+          callRow.status === 'initiated' &&
+          callRow.callId &&
+          !callRow.callId.startsWith('uaz-ivi-') &&
+          !callRow.callId.startsWith('gt-call-')
+        ) {
+          const creds = await resolveUazapiCredentials({
+            unitId: callRow.unitId,
+            groupId: req.authUser?.groupId ?? null,
+          });
+          await terminateUazapiCall(creds, callRow.callId).catch(() => null);
+        }
+
+        let audioBuffer: Buffer | null = null;
+        let resolvedMime = String(body.mimeType || 'audio/webm');
+        let resolvedName = String(body.fileName || '');
+        let audioDataUri = '';
+
+        if (req.file) {
+          audioBuffer = req.file.buffer;
+          resolvedMime = req.file.mimetype || resolvedMime;
+          resolvedName = req.file.originalname || resolvedName;
+          audioDataUri = `data:${resolvedMime};base64,${audioBuffer.toString('base64')}`;
+        } else if (body.audioDataUri) {
+          const parsed = parseDataUriBuffer(body.audioDataUri, resolvedMime);
+          if (!parsed) {
+            return res.status(400).json({ ok: false, error: 'Áudio da ligação inválido.' });
+          }
+          audioBuffer = parsed.buffer;
+          resolvedMime = parsed.mimeType;
+          audioDataUri = body.audioDataUri;
+        }
+
+        const durationSeconds = Math.max(
+          1,
+          Number(body.durationSeconds || 0) ||
+            callRow.durationSeconds ||
+            Math.round((Date.now() - new Date(callRow.createdAt).getTime()) / 1000)
+        );
+        const manualNotes = String(body.manualNotes || '').trim();
+
+        let recSha = callRow.recordingSha256 || '';
+        let recUri = callRow.recordingStorageUri || '';
+        let recMime = callRow.recordingMimeType || '';
+        let recFileName = callRow.recordingFileName || '';
+        let transcriptText = callRow.audioTranscript || '';
+
+        if (audioBuffer && audioBuffer.length > 0) {
+          const ext = resolvedMime.includes('mp3') || resolvedMime.includes('mpeg')
+            ? 'mp3'
+            : resolvedMime.includes('ogg')
+            ? 'ogg'
+            : resolvedMime.includes('wav')
+            ? 'wav'
+            : 'webm';
+          const safeName = sanitizeFileName(resolvedName || `uazapi-call-ivi-${callRow.id}-${Date.now()}.${ext}`);
+          const stored = await putBucketObject(audioBuffer, {
+            folderPath: `bucketdainvicta/U${callRow.unitId}/CALLS/UAZAPI`,
+            mimeType: resolvedMime,
+            originalName: safeName,
+          });
+          recSha = stored.sha256Hash;
+          recUri = stored.storageUri;
+          recMime = resolvedMime;
+          recFileName = safeName;
+
+          const trans = await iviTranscribeAudioNote(audioDataUri, resolvedMime, 'whatsapp_call', req.authUser!.name);
+          transcriptText = trans.transcript;
+
+          await db.insert(communicationArchives).values({
+            unitId: callRow.unitId,
+            leadId: callRow.leadId ?? null,
+            threadId: callRow.threadId ?? null,
+            callLogId: callRow.id,
+            provider: 'uazapi',
+            archiveType: 'call_recording',
+            contactName: callRow.toNumber,
+            contactPhone: toPlus55UnmaskedPhone(callRow.toNumber) || callRow.toNumber,
+            fileName: safeName,
+            mimeType: resolvedMime,
+            sizeBytes: stored.sizeBytes,
+            sha256Hash: stored.sha256Hash,
+            storageUri: stored.storageUri,
+            transcriptText,
+            createdByName: req.authUser!.name,
+          });
+        }
+
+        let linkedThread = callRow.threadId
+          ? (await db.select().from(whatsappThreads).where(eq(whatsappThreads.id, callRow.threadId)).limit(1))[0]
+          : undefined;
+        if (!linkedThread) {
+          const allThreads = await db.select().from(whatsappThreads);
+          linkedThread = allThreads.find((t) => phonesMatchBR(t.contactPhone, callRow.toNumber));
+        }
+
+        let threadContext = '';
+        if (linkedThread) {
+          const recentMsgs = await db
+            .select()
+            .from(whatsappMessages)
+            .where(eq(whatsappMessages.threadId, linkedThread.id))
+            .orderBy(desc(whatsappMessages.createdAt))
+            .limit(6);
+          threadContext = recentMsgs
+            .reverse()
+            .map((m) => `${m.senderName || m.operatorName || 'Contato'}: ${m.body}`)
+            .join('\n');
+        }
+
+        const sumRes = await iviSummarizeCallTranscript({
+          contactName: linkedThread?.contactName || callRow.toNumber,
+          phone: toPlus55UnmaskedPhone(callRow.toNumber) || callRow.toNumber,
+          callType: callRow.callType || 'voice',
+          durationSeconds,
+          operatorName: req.authUser!.name || callRow.initiatedByName,
+          transcriptText,
+          manualNotes,
+          threadContext,
+        });
+
+        const [updatedCall] = await db
+          .update(whatsappCallLogs)
+          .set({
+            status: 'ended',
+            durationSeconds,
+            threadId: linkedThread?.id ?? callRow.threadId,
+            recordingSha256: recSha,
+            recordingStorageUri: recUri,
+            recordingMimeType: recMime,
+            recordingFileName: recFileName,
+            audioTranscript: transcriptText,
+            callSummary: sumRes.summary,
+            endedAt: callRow.endedAt || new Date(),
+          })
+          .where(eq(whatsappCallLogs.id, callRow.id))
+          .returning();
+
+        let postedMessage: typeof whatsappMessages.$inferSelect | null = null;
+        if (linkedThread) {
+          const attachmentUrl = recSha
+            ? `/api/bucket/objects/${recSha}?name=${encodeURIComponent(recFileName || 'gravacao-ligacao.webm')}&mime=${encodeURIComponent(recMime || 'audio/webm')}&preview=1`
+            : null;
+          const [msg] = await db
+            .insert(whatsappMessages)
+            .values({
+              threadId: linkedThread.id,
+              externalMessageId: `uaz-call-summary-${callRow.id}-${Date.now()}`,
+              direction: 'outbound',
+              contentType: recSha ? 'audio' : 'text',
+              body: `📞 Ligação UaZapi encerrada (${Math.floor(durationSeconds / 60)}m${String(durationSeconds % 60).padStart(2, '0')}s)\n\n✨ Resumo Ivi Pós-Ligação:\n${sumRes.summary}`,
+              attachmentUrl,
+              attachmentName: recFileName || null,
+              attachmentMimeType: recMime || null,
+              mediaSha256: recSha || null,
+              mediaStorageUri: recUri || null,
+              iviAudioTranscript: transcriptText || null,
+              ackStatus: 2,
+              deliveryProvider: 'uazapi',
+              deliveryStatus: 'sent',
+              operatorName: req.authUser!.name,
+              senderName: 'Ivi IA · Resumo de Ligação',
+            })
+            .returning();
+          postedMessage = msg;
+
+          await db
+            .update(whatsappThreads)
+            .set({
+              lastMessagePreview: `📞 Resumo Ivi: ${sumRes.summary.slice(0, 70)}`,
+              operatorName: req.authUser!.name,
+              updatedAt: new Date(),
+            })
+            .where(eq(whatsappThreads.id, linkedThread.id));
+
+          broadcast('whatsapp:message', msg);
+        }
+
+        const mirroredLead = await mirrorCommunicationToProspection({
+          unitId: callRow.unitId,
+          phone: toPlus55UnmaskedPhone(callRow.toNumber) || callRow.toNumber,
+          contactName: linkedThread?.contactName || callRow.toNumber,
+          channel: 'whatsapp_uazapi',
+          provider: 'uazapi',
+          threadId: linkedThread?.id ?? null,
+          direction: 'outbound',
+          contentType: recSha ? 'audio' : 'call',
+          body: `[Resumo Ivi de Ligação UaZapi (${durationSeconds}s)]: ${sumRes.summary}`,
+          audioTranscript: transcriptText || null,
+          authorName: req.authUser!.name,
+          callId: callRow.callId || String(callRow.id),
+          mediaSha256: recSha || null,
+          mediaStorageUri: recUri || null,
+          mediaMimeType: recMime || null,
+          mediaFileName: recFileName || null,
+          externalMessageId: `call-sum-${callRow.id}`,
+          triggerIviAutoSummarize: false,
+        });
+        if (mirroredLead) {
+          await db
+            .update(prospectionLeads)
+            .set({
+              summaryText: sumRes.summary,
+              summaryAuthor: `Ivi IA (${req.authUser!.name})`,
+              summaryUpdatedAt: new Date(),
+            })
+            .where(eq(prospectionLeads.id, mirroredLead.id));
+        }
+
+        res.json({
+          ok: true,
+          call: updatedCall,
+          transcript: transcriptText,
+          callSummary: sumRes.summary,
+          message: postedMessage,
+        });
+      } catch (error) {
+        console.error('UaZapi call recording/summary error:', error);
+        res.status(500).json({ ok: false, error: 'Erro ao processar áudio e resumo Ivi da ligação.' });
+      }
+    }
+  );
+
+  app.post('/api/whatsapp/uazapi/calls/:id/summarize', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const logId = parsePositiveIntId(req.params.id);
+      if (!logId) return res.status(400).json({ ok: false, error: 'ID de ligação inválido.' });
+      const rows = await db
+        .select()
+        .from(whatsappCallLogs)
+        .where(eq(whatsappCallLogs.id, logId))
+        .limit(1);
+      const callRow = rows[0];
+      if (!callRow) return res.status(404).json({ ok: false, error: 'Ligação não encontrada.' });
+      if (!isUnitPermitted(req, callRow.unitId)) {
+        return res.status(403).json({ ok: false, error: 'Sem permissão para esta unidade.' });
+      }
+
+      const durationSeconds = Math.max(
+        1,
+        Number(req.body?.durationSeconds || 0) ||
+          callRow.durationSeconds ||
+          Math.round((Date.now() - new Date(callRow.createdAt).getTime()) / 1000)
+      );
+      const manualNotes = String(req.body?.manualNotes || '').trim();
+      const linkedThread = callRow.threadId
+        ? (await db.select().from(whatsappThreads).where(eq(whatsappThreads.id, callRow.threadId)).limit(1))[0]
+        : undefined;
+
+      const sumRes = await iviSummarizeCallTranscript({
+        contactName: linkedThread?.contactName || callRow.toNumber,
+        phone: toPlus55UnmaskedPhone(callRow.toNumber) || callRow.toNumber,
+        callType: callRow.callType || 'voice',
+        durationSeconds,
+        operatorName: req.authUser!.name || callRow.initiatedByName,
+        transcriptText: callRow.audioTranscript || '',
+        manualNotes,
+      });
+
+      const [updated] = await db
+        .update(whatsappCallLogs)
+        .set({
+          status: 'ended',
+          durationSeconds,
+          callSummary: sumRes.summary,
+          endedAt: callRow.endedAt || new Date(),
+        })
+        .where(eq(whatsappCallLogs.id, callRow.id))
+        .returning();
+
+      if (linkedThread) {
+        const [msg] = await db
+          .insert(whatsappMessages)
+          .values({
+            threadId: linkedThread.id,
+            externalMessageId: `uaz-call-notes-${callRow.id}-${Date.now()}`,
+            direction: 'outbound',
+            contentType: 'text',
+            body: `📞 Ligação UaZapi encerrada (${durationSeconds}s)\n\n✨ Resumo Ivi:\n${sumRes.summary}`,
+            ackStatus: 2,
+            deliveryProvider: 'uazapi',
+            deliveryStatus: 'sent',
+            operatorName: req.authUser!.name,
+            senderName: 'Ivi IA · Resumo de Ligação',
+          })
+          .returning();
+        broadcast('whatsapp:message', msg);
+      }
+
+      res.json({ ok: true, call: updated, callSummary: sumRes.summary });
+    } catch (error) {
+      console.error('UaZapi call summarize error:', error);
+      res.status(500).json({ ok: false, error: 'Erro ao gerar resumo Ivi da ligação.' });
     }
   });
 

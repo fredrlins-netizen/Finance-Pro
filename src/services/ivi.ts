@@ -672,6 +672,56 @@ export async function iviSummarizeConversation(params: {
   return { summary: out.text, provider: out.provider };
 }
 
+export async function iviSummarizeCallTranscript(params: {
+  contactName: string;
+  phone: string;
+  callType: string;
+  durationSeconds: number;
+  operatorName: string;
+  transcriptText: string;
+  manualNotes?: string;
+  threadContext?: string;
+}): Promise<{ summary: string; provider: IviProviderId | 'knowledge_fallback' }> {
+  const transcriptClean = String(params.transcriptText || '').trim();
+  const notesClean = String(params.manualNotes || '').trim();
+  const contextClean = String(params.threadContext || '').trim();
+
+  if (!transcriptClean && !notesClean) {
+    return {
+      summary: `Ligação ${params.callType === 'video' ? 'de vídeo' : 'de voz'} para ${params.contactName || params.phone} conduzida por ${params.operatorName || 'Operador'} (${params.durationSeconds}s) sem áudio transcrito nem anotações.`,
+      provider: 'knowledge_fallback',
+    };
+  }
+
+  const mm = String(Math.floor(Math.max(0, params.durationSeconds) / 60)).padStart(2, '0');
+  const ss = String(Math.max(0, params.durationSeconds) % 60).padStart(2, '0');
+
+  const out = await runIviOrchestrator(
+    [
+      'Você é Ivi, copiloto de atendimento e cobrança do FinancePro Assessoria.',
+      'Sua tarefa é ouvir/analisar a transcrição e notas de uma ligação telefônica/WhatsApp recém-encerrada e gerar um Resumo Executivo Pós-Ligação em Português do Brasil.',
+      'Estruture a resposta de forma objetiva com exatamente 4 tópicos curtos:',
+      '1) Assunto Principal:',
+      '2) Pontos-Chave & Declarações:',
+      '3) Valores, Datas ou Acordos:',
+      '4) Próximos Passos:',
+      'Não invente valores, promessas ou datas não presentes na transcrição.',
+    ].join(' '),
+    [
+      `Cliente/Contato: ${params.contactName || 'Não identificado'} (${params.phone})`,
+      `Operador: ${params.operatorName || 'Operador'}`,
+      `Tipo/Duração: ${params.callType === 'video' ? 'Vídeo' : 'Voz'} · ${mm}:${ss}`,
+      transcriptClean ? `Transcrição da Ligação:\n${transcriptClean}` : '',
+      notesClean ? `Anotações do Operador durante a ligação:\n${notesClean}` : '',
+      contextClean ? `Contexto recente da conversa:\n${contextClean}` : '',
+    ]
+      .filter(Boolean)
+      .join('\n\n')
+  );
+
+  return { summary: out.text, provider: out.provider };
+}
+
 export interface AuditAnalysisFindingInput {
   severity: 'ok' | 'atencao' | 'critico';
   category: string;
@@ -1742,16 +1792,28 @@ export async function iviSummarizeCollectionWhatsapp(params: {
     contentType: string;
     body: string;
     audioTranscript?: string | null;
+    attachmentName?: string | null;
     createdAt: string;
     provider?: string;
   }>;
 }) {
   const transcriptLines = params.messages
-    .slice(-35)
+    .slice(-45)
     .map((m) => {
-      const who = m.direction === 'outbound' ? m.senderName || params.operatorName || 'Operador' : params.clientName;
-      const text = m.audioTranscript ? `[Áudio transcrito] ${m.audioTranscript}` : m.body;
-      return `- [${m.createdAt}] ${who}: ${text}`;
+      const provTag = (m.provider || 'whatsapp').toUpperCase();
+      const who =
+        m.direction === 'outbound'
+          ? m.senderName || params.operatorName || 'Operador'
+          : m.senderName && m.senderName !== 'Cliente'
+          ? m.senderName
+          : params.clientName;
+      const bodyClean = String(m.body || '').trim();
+      const attNote =
+        m.attachmentName && !bodyClean.includes(m.attachmentName) ? ` [Anexo: ${m.attachmentName}]` : '';
+      const text = m.audioTranscript
+        ? `[Áudio transcrito] ${m.audioTranscript}${attNote}`
+        : `${bodyClean || (m.attachmentName ? `[Anexo: ${m.attachmentName}]` : `[${m.contentType || 'mensagem'}]`)}`;
+      return `- [${m.createdAt}] [${provTag}] ${who}: ${text}${m.audioTranscript ? '' : attNote}`;
     })
     .join('\n');
 
@@ -1778,7 +1840,7 @@ export async function iviSummarizeCollectionWhatsapp(params: {
         ].join('\n\n'),
         config: {
           systemInstruction:
-            'Você é Ivi, analista sênior de Cobrança do FinancePro Assessoria. Analise a conversa de WhatsApp e gere em Português do Brasil um resumo executivo curto, identificando o sentimento/postura do cliente, eventuais compromissos/datas de pagamento combinadas e a próxima ação sugerida para a Coordenação. Baseie-se apenas nas mensagens fornecidas.',
+            'Você é Ivi, analista sênior do FinancePro Assessoria. Analise a conversa de WhatsApp (GoTalk / UaZapi) e gere em Português do Brasil um resumo executivo curto, identificando o sentimento/postura do cliente, eventuais compromissos/datas de pagamento ou envio de documentos combinados e a próxima ação sugerida. Baseie-se apenas nas mensagens fornecidas.',
           responseMimeType: 'application/json',
           responseSchema: {
             type: Type.OBJECT,
@@ -1804,7 +1866,7 @@ export async function iviSummarizeCollectionWhatsapp(params: {
           sentiment: parsed.sentiment || 'Neutro / Em tratativa',
           commitments: Array.isArray(parsed.commitments) ? parsed.commitments : [],
           recommendedNextStep:
-            parsed.recommendedNextStep || 'Acompanhar promessa de pagamento e conferir baixa no Financeiro.',
+            parsed.recommendedNextStep || 'Acompanhar promessa de pagamento ou retorno combinado e conferir histórico.',
           provider: 'gemini',
           analyzedAt: new Date().toISOString(),
         };
@@ -1818,8 +1880,8 @@ export async function iviSummarizeCollectionWhatsapp(params: {
   const lastOutbound = [...params.messages].reverse().find((m) => m.direction === 'outbound');
   const commitments: string[] = [];
   const fullTextLower = transcriptLines.toLowerCase();
-  if (/amanh|dia \d|segunda|terca|terça|quarta|quinta|sexta|pix|boleto|pagar|comprovante/.test(fullTextLower)) {
-    commitments.push('Cliente mencionou intenção/meio de pagamento ou envio de comprovante nas mensagens.');
+  if (/amanh|dia \d|segunda|terca|terça|quarta|quinta|sexta|pix|boleto|pagar|comprovante|documento|cnh|contrato/.test(fullTextLower)) {
+    commitments.push('Cliente ou operador mencionou intenção/meio de pagamento, envio de comprovante ou documentação nas mensagens.');
   }
   if (/cancel|desist|nao vou pagar|não vou pagar|sem condi/.test(fullTextLower)) {
     commitments.push('Sinalização de resistência ou possível pedido de cancelamento detectada no texto.');
@@ -1828,18 +1890,18 @@ export async function iviSummarizeCollectionWhatsapp(params: {
   return {
     summary: `Conversa com ${params.messages.length} mensagem(ns) via ${params.providerLabel} atendida por ${params.operatorName || 'equipe'}. ${
       lastInbound
-        ? `Último retorno do cliente: "${(lastInbound.audioTranscript || lastInbound.body).slice(0, 120)}".`
+        ? `Último retorno do cliente: "${(lastInbound.audioTranscript || lastInbound.body || lastInbound.attachmentName || '').slice(0, 120)}".`
         : 'Cliente ainda não respondeu à última abordagem.'
     }`,
     sentiment: commitments.some((c) => c.includes('resistência'))
       ? 'Resistência / Atenção Coordenação'
       : lastInbound
-      ? 'Engajado em negociação'
+      ? 'Engajado em tratativa'
       : 'Aguardando resposta',
     commitments,
     recommendedNextStep: lastOutbound && !lastInbound
       ? 'Realizar follow-up telefônico ou novo lembrete amigável caso não responda hoje.'
-      : 'Confirmar data exata do depósito/PIX e anexar comprovante ao lançamento.',
+      : 'Confirmar data exata do retorno/depósito ou conferir anexos enviados pelo cliente.',
     provider: 'knowledge_fallback',
     analyzedAt: new Date().toISOString(),
   };

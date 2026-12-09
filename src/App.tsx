@@ -19,6 +19,7 @@ import {
   ChevronRight,
   ClipboardCheck,
   ClipboardList,
+  Download,
   FileBarChart2,
   FileStack,
   FileText,
@@ -42,6 +43,7 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   PhoneCall,
+  QrCode,
   Scale,
   Search,
   Settings,
@@ -56,7 +58,14 @@ import {
   X,
 } from 'lucide-react';
 import { auth } from './lib/firebase.ts';
-import { apiFetch, getAuthToken, setActiveUnitHeader, setAuthToken } from './lib/api.ts';
+import {
+  apiFetch,
+  downloadAuthenticatedUri,
+  formatBRL,
+  getAuthToken,
+  setActiveUnitHeader,
+  setAuthToken,
+} from './lib/api.ts';
 import { setCachedPortalBranding } from './lib/portalBrandingCache.ts';
 import { useTheme } from './lib/theme.tsx';
 import iviAvatarImg from './assets/images/ivi_avatar_1794682376813.jpg';
@@ -65,6 +74,7 @@ import {
   HelpCenterTopic,
   ModuleId,
   NavigationIntent,
+  PixArrivalNotification,
   PortalBrandingConfig,
   Unit,
   UserDocPermissionSummary,
@@ -245,6 +255,7 @@ export default function App() {
   // Real-time WebSocket Tick & Notification Banner
   const [wsTick, setWsTick] = useState(0);
   const [liveAlert, setLiveAlert] = useState('');
+  const [pixNotifications, setPixNotifications] = useState<PixArrivalNotification[]>([]);
 
   // Portal Branding & Quick Help Center Modal
   const [portalBranding, setPortalBranding] = useState<PortalBrandingConfig | null>(null);
@@ -389,11 +400,38 @@ export default function App() {
     }
   }, [loadProfile]);
 
+  const shouldShowPixArrivalBanner = Boolean(
+    tokenReady &&
+      currentUser &&
+      (currentUser.role === 'collection' ||
+        /cobran/i.test(group?.name || '') ||
+        (group?.modulePermissions?.collection_operacional === true &&
+          currentUser.role !== 'admin') ||
+        activeModule === 'collection_operacional')
+  );
+
+  const loadPixNotifications = useCallback(async () => {
+    if (!shouldShowPixArrivalBanner) {
+      setPixNotifications([]);
+      return;
+    }
+    try {
+      const res = await apiFetch<{ notifications: PixArrivalNotification[] }>(
+        '/api/collection/pix-notifications',
+        { passive: true }
+      );
+      setPixNotifications(res.notifications || []);
+    } catch {
+      // ignore background polling error
+    }
+  }, [shouldShowPixArrivalBanner]);
+
   useEffect(() => {
     if (tokenReady) {
       refreshNavCounts();
+      void loadPixNotifications();
     }
-  }, [tokenReady, wsTick, activeUnitId, activeModule, refreshNavCounts]);
+  }, [tokenReady, wsTick, activeUnitId, activeModule, refreshNavCounts, loadPixNotifications]);
 
   // Ctrl+K Global Search shortcut & Escape for Help Modal
   useEffect(() => {
@@ -459,6 +497,39 @@ export default function App() {
               setLiveAlert(`Escavador: Nova movimentação jurídica no processo ${msg.payload?.processNumber || ''}`);
             } else if (msg.event === 'collection:payment') {
               setLiveAlert(`Cobrança: Título liquidado por ${msg.payload?.operator || 'equipe'} (+${msg.payload?.points || 25} pts)`);
+            } else if (msg.event === 'collection:pix_received') {
+              const p = msg.payload as Partial<PixArrivalNotification> | undefined;
+              if (p?.id && p?.titleId) {
+                const incoming: PixArrivalNotification = {
+                  id: Number(p.id),
+                  titleId: Number(p.titleId),
+                  titleNumber: String(p.titleNumber || `#${p.titleId}`),
+                  clientId: Number(p.clientId || 0),
+                  clientName: String(p.clientName || 'Cliente'),
+                  unitId: Number(p.unitId || 1),
+                  amountCents: Number(p.amountCents || 0),
+                  txid: String(p.txid || ''),
+                  endToEndId: p.endToEndId || undefined,
+                  payerName: p.payerName || undefined,
+                  payerDocument: p.payerDocument || undefined,
+                  receiptDocId: p.receiptDocId ? Number(p.receiptDocId) : null,
+                  receiptFileName: p.receiptFileName || undefined,
+                  source: p.source || 'webhook',
+                  createdAt: p.createdAt || new Date().toISOString(),
+                };
+                setPixNotifications((prev) => {
+                  const filtered = prev.filter((item) => item.id !== incoming.id);
+                  return [incoming, ...filtered].slice(0, 10);
+                });
+              }
+              setLiveAlert(
+                `PIX Recebido · Título ${p?.titleNumber || ''} · ${p?.clientName || 'Cliente'} · ${formatBRL(p?.amountCents || 0)}`
+              );
+            } else if (msg.event === 'collection:pix_allocation_required') {
+              const p = msg.payload as { clientName?: string; paidCents?: number; expectedTotalCents?: number } | undefined;
+              setLiveAlert(
+                `PIX a Menor Recebido (${p?.clientName || 'Cliente'}) · ${formatBRL(p?.paidCents || 0)} de ${formatBRL(p?.expectedTotalCents || 0)} · Associação Manual Pendente`
+              );
             } else if (msg.event === 'internal:message') {
               const prefix = msg.payload?.isAutoIvi ? 'Ivi · Movimentação de Setor' : 'Nova mensagem interna';
               setLiveAlert(`${prefix}: ${msg.payload?.subject || 'Comunicado da equipe'}`);
@@ -2568,6 +2639,86 @@ export default function App() {
                   <span>Voltar para a tela anterior</span>
                   <span className="hidden sm:inline text-slate-400 dark:text-slate-400 font-normal">({previousModMeta})</span>
                 </button>
+              </div>
+            )}
+
+            {shouldShowPixArrivalBanner && pixNotifications.length > 0 && (
+              <div className="space-y-2">
+                {pixNotifications.slice(0, 3).map((notif) => (
+                  <div
+                    key={notif.id}
+                    role="status"
+                    className="rounded-xl border border-emerald-300 dark:border-emerald-800/80 bg-emerald-50/95 dark:bg-emerald-950/60 px-4 py-3 flex flex-wrap items-center justify-between gap-3 shadow-xs"
+                  >
+                    <div className="flex items-start gap-2.5 min-w-0">
+                      <div className="p-1.5 rounded-lg bg-emerald-600 text-white shrink-0 mt-0.5">
+                        <QrCode className="w-4 h-4" />
+                      </div>
+                      <div className="min-w-0 space-y-0.5">
+                        <div className="text-xs font-bold text-emerald-950 dark:text-emerald-100">
+                          Chegada de PIX Confirmada · Título Baixado com Comprovante (Cobrança Operacional)
+                        </div>
+                        <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-emerald-900 dark:text-emerald-200 tabular-nums">
+                          <span>
+                            Nº Título: <strong className="font-mono">{notif.titleNumber}</strong>
+                          </span>
+                          <span>·</span>
+                          <span>
+                            Cliente: <strong>{notif.clientName}</strong>
+                          </span>
+                          <span>·</span>
+                          <span>
+                            Valor: <strong className="font-mono">{formatBRL(notif.amountCents)}</strong>
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          navigateTo('collection_operacional', {
+                            titleId: notif.titleId,
+                            clientId: notif.clientId || undefined,
+                          })
+                        }
+                        className="rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap"
+                      >
+                        Abrir Título
+                      </button>
+
+                      {notif.receiptDocId && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void downloadAuthenticatedUri(
+                              `/api/documents/${notif.receiptDocId}/download`,
+                              notif.receiptFileName || `Comprovante_PIX_${notif.titleNumber}.pdf`
+                            )
+                          }
+                          className="inline-flex items-center gap-1 rounded-lg border border-emerald-300 dark:border-emerald-700 bg-white dark:bg-slate-900 px-3 py-1.5 text-xs font-semibold text-emerald-800 dark:text-emerald-200 hover:bg-emerald-100 dark:hover:bg-emerald-900/50 transition-colors whitespace-nowrap"
+                        >
+                          <Download className="w-3.5 h-3.5" />
+                          Comprovante
+                        </button>
+                      )}
+
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          setPixNotifications((prev) => prev.filter((item) => item.id !== notif.id));
+                          await apiFetch(`/api/collection/pix-notifications/${notif.id}/dismiss`, {
+                            method: 'POST',
+                          }).catch(() => {});
+                        }}
+                        className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap"
+                      >
+                        Dispensar
+                      </button>
+                    </div>
+                  </div>
+                ))}
               </div>
             )}
 

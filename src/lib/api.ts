@@ -147,6 +147,18 @@ export async function fetchAuthenticatedBlob(url: string): Promise<{ blob: Blob;
   return { blob, filename };
 }
 
+export async function downloadAuthenticatedUri(url: string, fallbackFileName = 'arquivo') {
+  const { blob, filename } = await fetchAuthenticatedBlob(url);
+  const objUrl = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = objUrl;
+  a.download = filename || fallbackFileName;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(objUrl);
+}
+
 export function formatBRL(cents: number | string | null | undefined): string {
   const num = Number(cents || 0) / 100;
   return num.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
@@ -173,3 +185,17 @@ export function formatBytes(bytes: number): string {
   const i = Math.floor(Math.log(bytes) / Math.log(k));
   return `${(bytes / Math.pow(k, i)).toFixed(1)} ${sizes[i]}`;
 }
+
+export function toPlus55UnmaskedPhone(raw: string | null | undefined): string {
+  if (!raw) return '';
+  let digits = String(raw).replace(/\D/g, '').replace(/^0+/, '');
+  if (!digits || digits.length < 8) return '';
+  while (digits.startsWith('5555') && digits.length >= 14) {
+    digits = digits.slice(2);
+  }
+  if (digits.startsWith('55') && digits.length >= 12) {
+    return `+${digits}`;
+  }
+  return `+55${digits}`;
+}
+

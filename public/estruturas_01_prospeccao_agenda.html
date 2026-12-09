@@ -1,0 +1,1437 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Documentação Estrutural — 01. Prospecção &amp; Agenda | FinancePro Assessoria</title>
+  <style>
+    :root {
+      --bg: #f8fafc;
+      --surface: #ffffff;
+      --surface-alt: #f1f5f9;
+      --border: #e2e8f0;
+      --border-strong: #cbd5e1;
+      --text: #0f172a;
+      --text-muted: #475569;
+      --text-soft: #64748b;
+      --primary: #0f766e;
+      --primary-light: #f0fdfa;
+      --primary-border: #99f6e4;
+      --accent: #1d4ed8;
+      --accent-light: #eff6ff;
+      --accent-border: #bfdbfe;
+      --warn: #b45309;
+      --warn-light: #fffbeb;
+      --warn-border: #fde68a;
+      --danger: #b91c1c;
+      --danger-light: #fef2f2;
+      --code-bg: #0f172a;
+      --code-text: #e2e8f0;
+      --shadow: 0 1px 3px rgba(15, 23, 42, 0.06), 0 1px 2px rgba(15, 23, 42, 0.04);
+      --radius: 10px;
+    }
+
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0;
+      font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.58;
+      font-size: 14px;
+    }
+
+    .layout {
+      display: grid;
+      grid-template-columns: 290px 1fr;
+      min-height: 100vh;
+    }
+
+    /* Sidebar */
+    aside.sidebar {
+      position: sticky;
+      top: 0;
+      height: 100vh;
+      overflow-y: auto;
+      background: var(--surface);
+      border-right: 1px solid var(--border);
+      padding: 20px 16px 28px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    .brand-box {
+      border: 1px solid var(--border);
+      background: linear-gradient(135deg, #0f172a 0%, #1e293b 100%);
+      color: #ffffff;
+      border-radius: var(--radius);
+      padding: 14px;
+    }
+    .brand-box .eyebrow {
+      font-size: 10px;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: #5eead4;
+      font-weight: 700;
+    }
+    .brand-box h2 {
+      margin: 4px 0 4px;
+      font-size: 16px;
+      line-height: 1.25;
+      font-weight: 700;
+    }
+    .brand-box p {
+      margin: 0;
+      font-size: 11px;
+      color: #cbd5e1;
+    }
+
+    .search-box input {
+      width: 100%;
+      padding: 8px 10px;
+      border: 1px solid var(--border-strong);
+      border-radius: 8px;
+      font-size: 12px;
+      outline: none;
+      background: var(--bg);
+      color: var(--text);
+    }
+    .search-box input:focus {
+      border-color: var(--accent);
+      background: var(--surface);
+    }
+
+    nav.toc {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .toc-group {
+      margin-top: 8px;
+      font-size: 10px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--text-soft);
+      padding: 0 8px;
+    }
+    nav.toc a {
+      text-decoration: none;
+      color: var(--text-muted);
+      font-size: 12.5px;
+      font-weight: 500;
+      padding: 6px 8px;
+      border-radius: 6px;
+      transition: background 0.15s, color 0.15s;
+    }
+    nav.toc a:hover, nav.toc a.active {
+      background: var(--primary-light);
+      color: var(--primary);
+      font-weight: 600;
+    }
+    nav.toc a.sub {
+      padding-left: 20px;
+      font-size: 12px;
+      color: var(--text-soft);
+    }
+
+    .sidebar-actions {
+      margin-top: auto;
+      padding-top: 12px;
+      border-top: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      padding: 8px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--border-strong);
+      background: var(--surface);
+      color: var(--text);
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      text-decoration: none;
+    }
+    .btn:hover { background: var(--surface-alt); }
+    .btn-primary {
+      background: var(--primary);
+      border-color: var(--primary);
+      color: #ffffff;
+    }
+    .btn-primary:hover { background: #0d625b; }
+
+    /* Main Content */
+    main.content {
+      padding: 28px 36px 64px;
+      max-width: 1260px;
+      width: 100%;
+    }
+
+    header.doc-hero {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 24px 28px;
+      box-shadow: var(--shadow);
+      margin-bottom: 24px;
+    }
+    .hero-top {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 16px;
+    }
+    .hero-path {
+      display: inline-block;
+      font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11.5px;
+      font-weight: 600;
+      color: var(--primary);
+      background: var(--primary-light);
+      border: 1px solid var(--primary-border);
+      padding: 3px 10px;
+      border-radius: 6px;
+    }
+    header.doc-hero h1 {
+      margin: 10px 0 6px;
+      font-size: 26px;
+      line-height: 1.2;
+      letter-spacing: -0.02em;
+    }
+    header.doc-hero .subtitle {
+      margin: 0;
+      color: var(--text-muted);
+      max-width: 820px;
+      font-size: 14px;
+    }
+
+    .kpi-strip {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+      gap: 12px;
+      margin-top: 20px;
+      padding-top: 18px;
+      border-top: 1px solid var(--border);
+    }
+    .kpi-card {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+    }
+    .kpi-card .label {
+      font-size: 11px;
+      color: var(--text-soft);
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+    .kpi-card .val {
+      margin-top: 3px;
+      font-size: 18px;
+      font-weight: 700;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      color: var(--text);
+    }
+    .kpi-card .note {
+      font-size: 11px;
+      color: var(--text-muted);
+    }
+
+    section.doc-section {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 24px 26px;
+      margin-bottom: 22px;
+      box-shadow: var(--shadow);
+    }
+    section.doc-section > h2 {
+      margin: 0 0 6px;
+      font-size: 19px;
+      font-weight: 700;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding-bottom: 12px;
+      border-bottom: 1px solid var(--border);
+    }
+    .sec-num {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-width: 28px;
+      height: 28px;
+      padding: 0 8px;
+      border-radius: 7px;
+      background: #0f172a;
+      color: #ffffff;
+      font-family: ui-monospace, monospace;
+      font-size: 12px;
+      font-weight: 700;
+    }
+
+    h3 {
+      margin: 20px 0 8px;
+      font-size: 15px;
+      font-weight: 700;
+      color: var(--text);
+    }
+    h4 {
+      margin: 14px 0 6px;
+      font-size: 13.5px;
+      font-weight: 700;
+      color: var(--text-muted);
+    }
+    p { margin: 8px 0; color: var(--text-muted); }
+    ul, ol { margin: 6px 0 12px; padding-left: 20px; color: var(--text-muted); }
+    li { margin-bottom: 4px; }
+
+    code {
+      font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12px;
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      padding: 1px 5px;
+      border-radius: 4px;
+      color: #0f172a;
+    }
+
+    pre.code-block {
+      background: var(--code-bg);
+      color: var(--code-text);
+      padding: 14px 16px;
+      border-radius: 9px;
+      overflow-x: auto;
+      font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12px;
+      line-height: 1.5;
+      margin: 10px 0 14px;
+    }
+
+    /* Callouts */
+    .callout {
+      border-radius: 9px;
+      padding: 12px 14px;
+      margin: 12px 0;
+      font-size: 13px;
+      border: 1px solid;
+    }
+    .callout-info { background: var(--accent-light); border-color: var(--accent-border); color: #1e3a8a; }
+    .callout-teal { background: var(--primary-light); border-color: var(--primary-border); color: #134e4a; }
+    .callout-warn { background: var(--warn-light); border-color: var(--warn-border); color: #78350f; }
+    .callout strong { display: block; margin-bottom: 3px; }
+
+    /* Grids */
+    .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 14px; margin: 12px 0; }
+    .grid-3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 12px; margin: 12px 0; }
+    .card {
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px;
+      background: var(--bg);
+    }
+    .card h4 { margin: 0 0 6px; color: var(--text); font-size: 13.5px; }
+
+    /* Tables */
+    .table-wrap {
+      overflow-x: auto;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      margin: 10px 0 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 12.5px;
+      text-align: left;
+    }
+    thead th {
+      background: var(--surface-alt);
+      color: var(--text);
+      font-weight: 700;
+      font-size: 11.5px;
+      text-transform: uppercase;
+      letter-spacing: 0.03em;
+      padding: 9px 11px;
+      border-bottom: 1px solid var(--border-strong);
+      white-space: nowrap;
+    }
+    tbody td {
+      padding: 8px 11px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: top;
+      color: var(--text-muted);
+    }
+    tbody tr:last-child td { border-bottom: none; }
+    tbody tr:hover td { background: #f8fafc; }
+
+    /* Badges */
+    .tag {
+      display: inline-block;
+      font-family: ui-monospace, monospace;
+      font-size: 11px;
+      font-weight: 700;
+      padding: 2px 7px;
+      border-radius: 5px;
+      border: 1px solid transparent;
+      white-space: nowrap;
+    }
+    .m-get { background: #eff6ff; color: #1d4ed8; border-color: #bfdbfe; }
+    .m-post { background: #ecfdf5; color: #047857; border-color: #a7f3d0; }
+    .m-put { background: #fffbeb; color: #b45309; border-color: #fde68a; }
+    .m-patch { background: #f5f3ff; color: #6d28d9; border-color: #ddd6fe; }
+    .m-del { background: #fef2f2; color: #b91c1c; border-color: #fecaca; }
+    .b-req { background: #fef2f2; color: #b91c1c; border-color: #fecaca; }
+    .b-opt { background: #f1f5f9; color: #475569; border-color: #cbd5e1; }
+    .b-pk { background: #fef3c7; color: #92400e; border-color: #fcd34d; }
+    .b-fk { background: #e0e7ff; color: #3730a3; border-color: #c7d2fe; }
+
+    /* Wireframe preview */
+    .wireframe {
+      display: grid;
+      grid-template-columns: 3fr 6fr 3fr;
+      gap: 10px;
+      border: 1px solid var(--border-strong);
+      border-radius: 10px;
+      padding: 12px;
+      background: #f1f5f9;
+      margin: 12px 0;
+    }
+    .wf-col {
+      background: #ffffff;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px;
+    }
+    .wf-col-title {
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      color: var(--primary);
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 5px;
+      margin-bottom: 8px;
+    }
+    .wf-col ul { margin: 0; padding-left: 16px; font-size: 11.5px; }
+
+    .svg-box {
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      background: #ffffff;
+      padding: 14px;
+      overflow-x: auto;
+      margin: 12px 0;
+    }
+
+    @media (max-width: 980px) {
+      .layout { grid-template-columns: 1fr; }
+      aside.sidebar { position: static; height: auto; border-right: none; border-bottom: 1px solid var(--border); }
+      main.content { padding: 18px 16px 48px; }
+      .wireframe { grid-template-columns: 1fr; }
+    }
+
+    @media print {
+      aside.sidebar, .no-print { display: none !important; }
+      .layout { grid-template-columns: 1fr; }
+      main.content { padding: 0; max-width: 100%; }
+      section.doc-section, header.doc-hero { box-shadow: none; break-inside: avoid-page; }
+    }
+  </style>
+</head>
+<body>
+  <div class="layout">
+    <aside class="sidebar no-print">
+      <div class="brand-box">
+        <div class="eyebrow">Documentação Técnica &amp; Funcional</div>
+        <h2>01. Prospecção &amp; Agenda</h2>
+        <p>FinancePro Assessoria · Especificação completa de UI, API, IA, Integrações e Banco de Dados</p>
+      </div>
+
+      <div class="search-box">
+        <input id="docSearch" type="search" placeholder="Filtrar seção, tabela ou rota /api/..." />
+      </div>
+
+      <nav class="toc" id="tocNav">
+        <div class="toc-group">Estrutura Geral</div>
+        <a href="#sec-1">1. Escopo, Menu &amp; RBAC</a>
+        <a href="#sec-2">2. Tela Prospecção (ProspectionModule)</a>
+        <a href="#sec-2-1" class="sub">2.1 Cabeçalho, Abas &amp; Filtros</a>
+        <a href="#sec-2-2" class="sub">2.2 Aba Atendimento (Grid 3+6+3)</a>
+        <a href="#sec-2-3" class="sub">2.3 Aba Agenda &amp; Bloqueios Rápidos</a>
+        <a href="#sec-2-4" class="sub">2.4 Aba Indicadores (KPIs &amp; Canais)</a>
+        <a href="#sec-2-5" class="sub">2.5 Aba Base Ivi (KB Prospecção)</a>
+        <a href="#sec-2-6" class="sub">2.6 Modais da Prospecção</a>
+
+        <div class="toc-group">Agenda Integrada</div>
+        <a href="#sec-3">3. Grade Completa (AppointmentsModule)</a>
+        <a href="#sec-3-1" class="sub">3.1 Sub-abas &amp; Grade Interativa</a>
+        <a href="#sec-3-2" class="sub">3.2 Fila Round-Robin &amp; WhatsApp</a>
+        <a href="#sec-3-3" class="sub">3.3 Modais &amp; Formulários da Agenda</a>
+
+        <div class="toc-group">IA, Voz &amp; Cofre</div>
+        <a href="#sec-4">4. Fluxo Ivi IA, Áudio &amp; BucketDaInvicta</a>
+
+        <div class="toc-group">Backend &amp; Dados</div>
+        <a href="#sec-5">5. Catálogo de Rotas API (/api/*)</a>
+        <a href="#sec-6">6. Esquema do Banco de Dados (SQL)</a>
+      </nav>
+
+      <div class="sidebar-actions">
+        <button type="button" class="btn btn-primary" onclick="window.print()">Imprimir / Salvar PDF</button>
+        <a class="btn" href="/estruturas_01_prospeccao_agenda.zip" download>Baixar Pacote .ZIP</a>
+      </div>
+    </aside>
+
+    <main class="content">
+      <header class="doc-hero">
+        <div class="hero-top">
+          <div>
+            <span class="hero-path">Comercial &gt; Prospecção &amp; Agenda (prospection) · Integrado a Entrada &amp; Atendimento &gt; Agendamentos (appointments)</span>
+            <h1>01. Estrutura Completa — Prospecção &amp; Agenda</h1>
+            <p class="subtitle">
+              Especificação detalhada extraída diretamente do código-fonte de produção: componentes React/TypeScript, abas, filtros,
+              modais, regras de negócio da Ivi IA (chat, áudio Gemini TTS, transcrição e escuta de chamadas), canais UaZapi / GoTalk / Maton,
+              fila Round-Robin de consultores, Grade Completa de Agendamentos, endpoints REST e tabelas relacionais/JSONB no Cloud SQL (PostgreSQL).
+            </p>
+          </div>
+        </div>
+        <div class="kpi-strip">
+          <div class="kpi-card">
+            <div class="label">Módulos Envolvidos</div>
+            <div class="val">2</div>
+            <div class="note"><code>prospection</code> + <code>appointments</code></div>
+          </div>
+          <div class="kpi-card">
+            <div class="label">Abas / Sub-visões</div>
+            <div class="val">4 + 5</div>
+            <div class="note">4 na Prospecção · 5 em Agendamentos</div>
+          </div>
+          <div class="kpi-card">
+            <div class="label">Endpoints Backend</div>
+            <div class="val">29</div>
+            <div class="note">14 Prospecção · 4 Base/TTS · 11 Agenda</div>
+          </div>
+          <div class="kpi-card">
+            <div class="label">Tabelas Cloud SQL</div>
+            <div class="val">12</div>
+            <div class="note">Leads, Agenda, Chamadas, Bucket &amp; Cache</div>
+          </div>
+          <div class="kpi-card">
+            <div class="label">Canais Suportados</div>
+            <div class="val">6</div>
+            <div class="note">UaZapi, GoTalk, Voz, IG, FB, E-mail</div>
+          </div>
+        </div>
+      </header>
+
+      <!-- SEÇÃO 1 -->
+      <section class="doc-section" id="sec-1">
+        <h2><span class="sec-num">01</span> Escopo, Navegação, Permissões (RBAC) &amp; Tempo Real</h2>
+        <p>
+          No menu lateral principal (<code>src/App.tsx</code>), a opção <strong>01. Prospecção &amp; Agenda</strong> está posicionada sob o agrupamento
+          <strong>Comercial</strong> (<code>COMERCIAL_SUBMENUS</code>) com identificador de módulo <code>prospection</code> e ícone <code>PhoneCall</code>.
+          O componente renderizado exibe o título <strong>Prospecção &amp; Agendamentos</strong> e opera de forma bidirecional com o módulo irmão
+          <strong>Agendamentos</strong> (<code>appointments</code>), localizado em <em>Entrada &amp; Atendimento</em>, além de encaminhar leads convertidos para
+          <strong>Admissão &amp; Dossiê</strong> (<code>admission</code>).
+        </p>
+
+        <div class="grid-3">
+          <div class="card">
+            <h4>Identificação no Sistema</h4>
+            <ul>
+              <li><strong>Menu:</strong> <code>Comercial &gt; Prospecção &amp; Agenda</code></li>
+              <li><strong>ModuleId:</strong> <code>'prospection'</code></li>
+              <li><strong>Componente:</strong> <code>src/components/modules/ProspectionModule.tsx</code></li>
+              <li><strong>Módulo Parceiro:</strong> <code>AppointmentsModule.tsx</code> (<code>'appointments'</code>)</li>
+              <li><strong>Rotas Backend:</strong> <code>server.ts</code> (<code>/api/prospection*</code>), <code>appointmentsRoutes.ts</code>, <code>trainingDocsRoutes.ts</code></li>
+            </ul>
+          </div>
+          <div class="card">
+            <h4>Segurança &amp; Controle de Acesso</h4>
+            <ul>
+              <li><strong>Autenticação:</strong> Bearer JWT (<code>requireAuth</code>) em todas as rotas.</li>
+              <li><strong>Permissão de Módulo:</strong> <code>requireModule('prospection')</code> e <code>requireModule('appointments')</code> com base em <code>allowed_modules</code> do usuário/grupo.</li>
+              <li><strong>Escopo por Unidade:</strong> Filtragem automática via <code>getAllowedUnitIds(req)</code> e validação <code>isUnitPermitted(req, unitId)</code>.</li>
+              <li><strong>Curadoria Base Ivi:</strong> Somente usuários com <code>role === 'admin'</code> podem criar, editar ou excluir artigos (<code>requireAdmin</code>).</li>
+            </ul>
+          </div>
+          <div class="card">
+            <h4>Alertas &amp; WebSocket</h4>
+            <ul>
+              <li><strong>Badge Comercial:</strong> Soma leads em <code>stage === 'escalado_humano'</code> (<code>navCounts.prospection</code>) + mensagens não lidas do setor <code>'prospeccao'</code>.</li>
+              <li><strong>Notificações Ivi:</strong> Dispara alertas internos com sino piscante para os setores <code>prospeccao</code> (escalação humana) e <code>agendamentos</code> (novo agendamento).</li>
+              <li><strong>Eventos WS:</strong> <code>whatsapp:message</code>, <code>appointments:update</code> e eventos de notificação interna disparam recarga automática (<code>wsTick</code>).</li>
+            </ul>
+          </div>
+        </div>
+
+        <div class="callout callout-teal">
+          <strong>Integração Contínua entre Prospecção e Agendamentos</strong>
+          A aba <em>Agenda</em> dentro de <code>ProspectionModule</code> oferece um quadro enxuto de confirmações e bloqueios rápidos por unidade;
+          já os botões <strong>Grade →</strong> (cabeçalho da conversa), <strong>Abrir Grade Completa (Agendamentos)</strong> (aba Agenda e modal de Agendamento Rápido)
+          navegam diretamente para <code>AppointmentsModule</code> levando <code>leadId</code>, <code>clientName</code>, <code>clientPhone</code> (+55 sem máscara),
+          <code>unitId</code> e o <code>Resumo da Conversa</code> já formatado no campo <strong>Observações</strong>.
+        </div>
+      </section>
+
+      <!-- SEÇÃO 2 -->
+      <section class="doc-section" id="sec-2">
+        <h2><span class="sec-num">02</span> Estrutura da Interface — Prospecção &amp; Agendamentos (<code>ProspectionModule.tsx</code>)</h2>
+
+        <h3 id="sec-2-1">2.1 Cabeçalho, Abas Principais &amp; Barra de Filtros</h3>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Área / Controle</th>
+                <th>Tipo</th>
+                <th>Rótulo / Opções</th>
+                <th>Comportamento &amp; Estado</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>Subtítulo de Canais</td>
+                <td>Header Info</td>
+                <td><code>GoTalk · UaZapi (Chat &amp; Voz) · Maton (Instagram, Facebook, E-mail) · Fila de Consultores</code></td>
+                <td>Indica os provedores omnichannel conectados ao funil comercial.</td>
+              </tr>
+              <tr>
+                <td>Navegador de Abas</td>
+                <td>4 Tabs</td>
+                <td><code>Atendimento (N)</code> · <code>Agenda (N)</code> · <code>Indicadores</code> · <code>Base Ivi</code></td>
+                <td>Alterna a visão principal mantendo os filtros ativos (<code>tab</code> state). Aceita redirecionamento externo via <code>navIntent.tab</code>.</td>
+              </tr>
+              <tr>
+                <td>Botão Auditoria Global</td>
+                <td>Ação Header</td>
+                <td><code>Auditoria</code> (<code>sectorAuditOpen</code>)</td>
+                <td>Abre <code>EntityAuditModal</code> cumulativo das entidades <code>prospection_leads,appointments,whatsapp_messages,whatsapp_call_logs</code> (<code>entityId="all"</code>).</td>
+              </tr>
+              <tr>
+                <td>Botão Novo Contato</td>
+                <td>Ação Primária</td>
+                <td><code>+ Novo Lead / Contato</code></td>
+                <td>Abre o modal de cadastro rápido de lead/atendimento (<code>newLeadModalOpen</code>).</td>
+              </tr>
+              <tr>
+                <td>Barra de Filtros (<code>CollapsibleFilterBar</code>)</td>
+                <td>Filtros Globais</td>
+                <td>
+                  <strong>Unidade:</strong> Todas ou unidade específica<br/>
+                  <strong>Período:</strong> Padrão <code>30d</code><br/>
+                  <strong>Busca:</strong> Nome ou telefone do lead<br/>
+                  <strong>Estágio:</strong> <code>em_atendimento_ivi</code>, <code>escalado_humano</code>, <code>agendado</code>, <code>recuperado</code>, <code>analise</code>
+                </td>
+                <td>Filtra simultaneamente <code>filteredLeads</code> (Atendimento/Indicadores) e <code>filteredAppointments</code> (Agenda/Indicadores).</td>
+              </tr>
+              <tr>
+                <td>Banner de Feedback</td>
+                <td>Alerta Dinâmico</td>
+                <td><code>statusBanner</code> (fechável no <code>X</code>)</td>
+                <td>Exibe confirmações de envio, transcrição, resumo salvo, agendamento criado, bloqueio registrado ou arquivamento no Bucket.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h3 id="sec-2-2">2.2 Aba 1: Atendimento — Layout Tripartido (Grid 12 Colunas: <code>3 + 6 + 3</code>)</h3>
+        <div class="wireframe">
+          <div class="wf-col">
+            <div class="wf-col-title">Coluna 1 (md:col-span-3) — Fila Omnichannel</div>
+            <ul>
+              <li>Cabeçalho: <code>Fila Omnichannel (N)</code> + tag <code>Ivi</code></li>
+              <li>Lista rolável (<code>max-h-[600px]</code>) ordenada por <code>lastMessageAt DESC</code></li>
+              <li>Cada item exibe:
+                <ul>
+                  <li>Nome ou <code>Contato WhatsApp (Sem nome)</code></li>
+                  <li>Ícone de telefone se <code>hasPhoneCall = true</code></li>
+                  <li>Telefone formatado (<code>lead.phone</code>)</li>
+                  <li>Badge de estágio (âmbar para <code>escalado humano</code>, esmeralda nos demais)</li>
+                  <li>Tag do canal (<code>whatsapp_uazapi</code>, <code>whatsapp_gotalk</code>, etc.)</li>
+                </ul>
+              </li>
+              <li>Estado vazio oferece atalho <code>+ Novo Contato</code></li>
+            </ul>
+          </div>
+          <div class="wf-col">
+            <div class="wf-col-title">Coluna 2 (md:col-span-6) — Conversa, Voz &amp; Arquivos</div>
+            <ul>
+              <li><strong>Header do Contato:</strong> Nome, badge provedor IA (<code>gemini</code> / etc.), telefone <code>+55</code> sem máscara, canal, unidade.</li>
+              <li><strong>Botões de Ação:</strong> <code>Ligar (UaZapi)</code>, <code>Ligação (GoTalk)</code> (ou <code>Encerrar UaZapi/GoTalk</code> durante chamada), <code>Contato</code>, <code>Agendar</code>, <code>Auditoria</code>, <code>Grade →</code>.</li>
+              <li><strong>Alertas Ivi Nome Ausente:</strong> Card âmbar (operador humano) ou azul (atendimento inicial Ivi) com botão para abrir Modal Básico <code>+55</code>.</li>
+              <li><strong>Timeline (<code>aiTranscript</code>):</strong> Balões por remetente (<code>cliente</code>, <code>ivi</code>, <code>operador</code>, <code>call</code>), player <code>SecureBucketAudio</code>, player <code>CachedIviAudioPlayer</code>, botão sob demanda <em>Ouvir / Gerar Resposta em Áudio Gemini</em> e quadro <em>Transcrição Ivi</em>.</li>
+              <li><strong>Barra de Áudio:</strong> <code>Gravar Áudio</code> (<code>MediaRecorder</code>) e <code>Enviar Áudio p/ Ivi</code> (upload <code>audio/*</code>).</li>
+              <li><strong>Ligações Registradas (<code>whatsappCallLogs</code>):</strong> Últimas 5 chamadas com botões <code>Gravar</code> (microfone ao vivo) e <code>Anexar Áudio</code>, player cifrado, transcrição e resumo em 4 tópicos.</li>
+              <li><strong>BucketDaInvicta (<code>communicationArchives</code>):</strong> Botão <code>Arquivar Conversa Agora</code> + lista de até 8 snapshots/áudios/gravações recentes com <code>Visualizar</code> (JSON) e <code>Baixar</code>.</li>
+              <li><strong>Resposta &amp; Admissão:</strong> Input textual + botões <code>Ivi</code> (submit) e <code>Operador</code> + checkbox <code>Gerar também resposta verbal em áudio Gemini</code> + link <code>Abrir Ficha de Admissão →</code>.</li>
+            </ul>
+          </div>
+          <div class="wf-col">
+            <div class="wf-col-title">Coluna 3 (md:col-span-3) — Resumo da Conversa</div>
+            <ul>
+              <li>Header com avatar da Ivi + botão <code>Gerar Ivi</code> (sincroniza mensagens do WhatsApp e gera síntese automática).</li>
+              <li><strong>Aviso Especial Ligação Telefônica:</strong> Quando <code>isPurelyPhoneConversation(lead)</code> é verdadeiro (canal <code>telefone</code> ou <code>hasPhoneCall</code> sem chat texto/áudio), exibe card solicitando preenchimento manual do resumo.</li>
+              <li>Card de metadados: <strong>Usuário</strong> (<code>summaryAuthor</code>) e <strong>Data / Hora</strong> (<code>summaryUpdatedAt</code>).</li>
+              <li>Textarea editável (8 linhas): <em>Síntese do Atendimento (encaminhada para Observações)</em>.</li>
+              <li>Botão <strong>Salvar Resumo</strong> (<code>PUT /api/prospection/leads/:id/summary</code>).</li>
+              <li>Rodapé informativo vinculando o resumo ao campo <strong>Observações</strong> em <strong>Agendamentos</strong>.</li>
+            </ul>
+          </div>
+        </div>
+
+        <h4>Regras de Detecção Automática de Contato WhatsApp sem Nome</h4>
+        <p>
+          A função <code>isClientNameNotEvident(name, phone)</code> identifica automaticamente leads vindos do WhatsApp (<code>whatsapp_gotalk</code> ou
+          <code>whatsapp_uazapi</code>) sem nome válido (vazio, placeholders como <code>"Sem nome"</code>, <code>"Contato WhatsApp"</code>,
+          <code>"Cliente"</code>, <code>"Não identificado"</code>, ou texto composto apenas pelos dígitos do próprio telefone).
+          Quando o lead está em estágio <code>em_atendimento_ivi</code> ou <code>novo</code>, o módulo dispara automaticamente o modal
+          <strong>Contato Básico (Ivi IA)</strong> na primeira abertura do lead (controlado por <code>basicContactAutoTriggeredFor</code>) e mantém o
+          telefone normalizado com DDI <code>+55</code> sem máscara (<code>toPlus55UnmaskedPhone</code>).
+        </p>
+
+        <h3 id="sec-2-3">2.3 Aba 2: Agenda (Quadro Simplificado por Unidade &amp; Bloqueios Rápidos)</h3>
+        <div class="grid-2">
+          <div class="card">
+            <h4>Tabela Quadro de Agendas · Fila por Unidade</h4>
+            <ul>
+              <li><strong>Colunas:</strong> Cliente (+ telefone), Unidade, Consultor, Modalidade (<code>presencial</code>, <code>telefone</code>, <code>video</code>, <code>online</code>), Data / Hora, Status e Ações.</li>
+              <li><strong>Ações Rápidas de Status:</strong> Botões inline <code>Cumprido</code> (verde) e <code>Faltoso</code> (vermelho) chamando <code>PATCH /api/prospection/appointments/:id/status</code>.</li>
+              <li><strong>Atalho Integrado:</strong> Botão <code>Abrir Grade Completa (Agendamentos)</code> no topo da tabela.</li>
+            </ul>
+          </div>
+          <div class="card">
+            <h4>Bloqueios de Agenda por Consultor</h4>
+            <ul>
+              <li><strong>Formulário Rápido (5 colunas):</strong> Consultor (select de usuários), Início (<code>datetime-local</code>), Fim (<code>datetime-local</code>), Motivo (texto obrigatório) e botão <code>Bloquear Horário</code>.</li>
+              <li><strong>Regra Round-Robin:</strong> Consultores com bloqueio ativo no instante agendado são automaticamente pulados na fila de distribuição automática.</li>
+              <li><strong>Lista:</strong> Exibe consultor, motivo e intervalo <code>Início → Fim</code> dos bloqueios registrados.</li>
+            </ul>
+          </div>
+        </div>
+
+        <h3 id="sec-2-4">2.4 Aba 3: Indicadores Comerciais</h3>
+        <p>Calculados reativamente em memória (<code>useMemo</code>) a partir de <code>filteredLeads</code> e <code>filteredAppointments</code>:</p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Bloco</th>
+                <th>Métricas / Itens Exibidos</th>
+                <th>Regra de Apuração</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>Grade de 7 KPIs</td>
+                <td>
+                  1. <strong>Leads Captados</strong><br/>
+                  2. <strong>Recuperados</strong><br/>
+                  3. <strong>Agend. Cumpridos</strong><br/>
+                  4. <strong>Agend. Faltosos</strong><br/>
+                  5. <strong>Negócios Fechados</strong><br/>
+                  6. <strong>Sob Análise</strong><br/>
+                  7. <strong>Não Fechadas</strong>
+                </td>
+                <td>
+                  Contagem total de <code>filteredLeads</code> e filtragem por <code>lead.stage</code> (<code>recuperado</code>, <code>fechado</code>, <code>analise</code>, <code>nao_fechado</code>) e <code>appointment.status</code> (<code>cumprido</code>, <code>faltoso</code>).
+                </td>
+              </tr>
+              <tr>
+                <td>Ranking de Consultores</td>
+                <td>Posição (<code>01</code>, <code>02</code>...), Nome, Total de agendamentos e total de <code>cumpridos</code></td>
+                <td>Considera usuários com <code>role === 'consultant' || role === 'admin'</code>, ordenados de forma decrescente pelo total de agendamentos.</td>
+              </tr>
+              <tr>
+                <td>Distribuição por Canal de Captação</td>
+                <td>Barras de progresso (%) para: <code>whatsapp_gotalk</code>, <code>whatsapp_uazapi</code>, <code>instagram</code>, <code>facebook</code>, <code>email_maton</code>, <code>telefone</code></td>
+                <td>Calcula <code>Math.round((canal / filteredLeads.length) * 100)</code> sobre os leads filtrados.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h3 id="sec-2-5">2.5 Aba 4: Base Ivi (<code>scope = 'prospection'</code>)</h3>
+        <ul>
+          <li><strong>Finalidade:</strong> Gerencia perguntas, objeções e respostas oficiais que alimentam o atendimento automático (texto + voz Gemini) da Ivi na prospecção.</li>
+          <li><strong>Aprendizado Automático + Curadoria:</strong> Sempre que a Ivi responde a uma nova pergunta sem artigo correspondente, grava automaticamente um novo artigo com <code>updatedByName = 'Aprendizado Automático Ivi'</code>; artigos existentes têm <code>hitCount</code> incrementado.</li>
+          <li><strong>Visualização (Todos os Usuários):</strong> Campo de filtro em tempo real, exibição de categoria, canal de origem, contador de usos (<code>hitCount</code>), status <code>[INATIVO]</code> e botão <strong>Ouvir Áudio Gemini</strong> (<code>POST /api/ivi/tts</code> com <code>CachedIviAudioPlayer</code>).</li>
+          <li><strong>CRUD Admin (<code>isAdmin === true</code>):</strong> Botão <code>Incluir Orientação (Admin)</code>, formulário com <em>Pergunta / Objeção do Cliente *</em>, <em>Categoria</em> (padrão <code>prospeccao</code>), <em>Resposta Oficial da Ivi *</em> e checkbox <em>Artigo ativo nas respostas da Ivi</em>, além dos botões <code>Editar</code> e <code>Excluir</code> por artigo. Usuários não administradores veem aviso de somente leitura.</li>
+        </ul>
+
+        <h3 id="sec-2-6">2.6 Catálogo Completo de Modais da Prospecção</h3>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Modal</th>
+                <th>Gatilho</th>
+                <th>Campos &amp; Validações</th>
+                <th>Endpoint / Ação</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>Registrar Novo Contato &amp; Atendimento</strong> (<code>newLeadModalOpen</code>)</td>
+                <td>Botão <code>+ Novo Lead / Contato</code> ou link no estado vazio da fila</td>
+                <td>
+                  • <code>name</code> (obrigatório exceto WhatsApp)<br/>
+                  • <code>phone</code> (obrigatório, normalização <code>+55</code>)<br/>
+                  • <code>channel</code> (<code>whatsapp_uazapi</code>, <code>whatsapp_gotalk</code>, <code>telefone</code>, <code>instagram</code>, <code>facebook</code>, <code>email_maton</code>)<br/>
+                  • <code>mode</code> (<code>ivi</code> = Ivi IA | <code>human</code> = Operador Humano)<br/>
+                  • <code>initialMessage</code> (contexto inicial opcional)
+                </td>
+                <td><code>POST /api/prospection/leads</code><br/>Se <code>mode='ivi'</code> e canal não-telefone e houver mensagem inicial, aciona <code>iviRespondProspection</code> + <code>iviSummarizeConversation</code>.</td>
+              </tr>
+              <tr>
+                <td><strong>Contato Básico (Ivi IA)</strong> (<code>basicContactModalOpen</code>)</td>
+                <td>Automático ao selecionar lead WhatsApp sem nome em atendimento inicial, ou botões <code>Contato</code> / <code>Cadastrar Nome (+55)</code></td>
+                <td>
+                  • <code>contactNameDraft</code> (Nome do Cliente *)<br/>
+                  • <code>contactPhoneDraft</code> (Telefone com prefixo <code>+55</code> obrigatório *)
+                </td>
+                <td><code>PATCH /api/prospection/leads/:id/contact</code><br/>Grava nome e telefone padronizado com <code>+55</code> sem máscara.</td>
+              </tr>
+              <tr>
+                <td><strong>Agendar Atendimento</strong> (<code>scheduleModalOpen</code>)</td>
+                <td>Botão <code>Agendar</code> no cabeçalho da conversa ativa</td>
+                <td>
+                  • <code>schedModality</code> (<code>presencial</code>, <code>telefone</code>, <code>video</code>)<br/>
+                  • <code>schedDate</code> (<code>datetime-local</code>)<br/>
+                  • <code>schedNotesDraft</code> (pré-preenchido via <code>buildSummaryObservationText</code> com usuário, data/hora e síntese)<br/>
+                  • Atalho <code>Abrir na Grade Completa (Agendamentos) →</code>
+                </td>
+                <td><code>POST /api/prospection/appointments</code><br/>Distribui por Round-Robin entre consultores livres, move lead para <code>stage='agendado'</code> e dispara notificação Ivi ao setor <code>agendamentos</code>.</td>
+              </tr>
+              <tr>
+                <td><strong>Visualizador de Dossiê Arquivado</strong> (<code>archiveViewer</code>)</td>
+                <td>Link <code>Visualizar</code> em registros <code>.json</code> da seção BucketDaInvicta</td>
+                <td>Exibe nome do arquivo, hash <code>SHA-256</code> e conteúdo JSON formatado em bloco monospace rolável.</td>
+                <td><code>GET /api/bucket/objects/:sha256Hash?preview=1</code> (descriptografado em servidor).</td>
+              </tr>
+              <tr>
+                <td><strong>Auditoria do Lead &amp; Auditoria Setorial</strong></td>
+                <td>Botão <code>Auditoria</code> no header da conversa ou no topo da página</td>
+                <td>Consulta timeline de <code>audit_logs</code> individual (<code>prospection_leads</code>) ou cumulativa do setor (<code>prospection_leads,appointments,whatsapp_messages,whatsapp_call_logs</code>).</td>
+                <td>Componente compartilhado <code>EntityAuditModal</code>.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- SEÇÃO 3 -->
+      <section class="doc-section" id="sec-3">
+        <h2><span class="sec-num">03</span> Módulo Integrado — Agendamentos &amp; Fila de Consultores (<code>AppointmentsModule.tsx</code>)</h2>
+        <p>
+          O módulo de Prospecção envia agendamentos rápidos diretamente para a tabela <code>appointments</code> ou delega a marcação visual detalhada para a
+          <strong>Grade Completa de Agendamentos</strong> (<code>src/components/modules/AppointmentsModule.tsx</code> + subcomponentes em <code>src/components/modules/appointments/</code>).
+        </p>
+
+        <h3 id="sec-3-1">3.1 As 5 Sub-abas e Recursos da Grade Interativa</h3>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Sub-aba (<code>AppointmentsTabId</code>)</th>
+                <th>Componente</th>
+                <th>Funcionalidades Principais</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>agenda</code> — Grade da Agenda</td>
+                <td><code>AppointmentsModule.tsx</code></td>
+                <td>
+                  • <strong>Modos de Visualização:</strong> <code>daily</code> (Diário), <code>weekly</code> (Semanal), <code>period</code> (Por Período customizado).<br/>
+                  • <strong>Colunas Dinâmicas:</strong> 1 coluna por colaborador elegível (<code>participatesInScheduleQueue = true</code>); duplo clique no cabeçalho ou célula expande/retrai a largura da coluna (<code>380px–430px</code>).<br/>
+                  • <strong>Cartões &amp; Drag-and-Drop:</strong> Cartões coloridos por status via SVG <code>CardTintOverlay</code>, tooltip detalhado no hover, e arrastar/soltar entre horários ou consultores com bloqueio contra slots hachurados (<code>BlockedHatchOverlay</code>).<br/>
+                  • <strong>Barra Lateral Fila de Espera:</strong> Lista clientes aguardando encaixe com botão <code>Programar</code> (promove para agendamento removendo da fila ao salvar).<br/>
+                  • <strong>Botões Auxiliares:</strong> <code>Gerenciar Consultores</code> (oculta/exibe colunas), <code>Filtros</code> (gaveta lateral com busca de histórico do cliente), <code>Auditoria</code> e <code>+ Novo Agendamento</code>.
+                </td>
+              </tr>
+              <tr>
+                <td><code>bloqueios</code> — Bloquear Agenda</td>
+                <td><code>BlocksTabView</code></td>
+                <td>Cadastro e remoção de bloqueios por consultor com suporte a: Data Início/Fim, checkbox <em>Bloquear dia inteiro</em> ou <em>Hora Início/Fim</em>, seleção múltipla de dias da semana (<code>Dom..Sáb</code>) e Motivo. Não permite edição direta, apenas criação e exclusão auditada.</td>
+              </tr>
+              <tr>
+                <td><code>fila</code> — Fila de Espera</td>
+                <td><code>WaitlistTabView</code></td>
+                <td>CRUD completo de clientes em espera: busca assíncrona de cliente (<code>/api/appointments/clients-search</code>), Serviço Pretendido, Consultor Preferencial, Data/Horário Inicial desejados, Observações e promoção direta para agendamento via botão <code>Programar</code>.</td>
+              </tr>
+              <tr>
+                <td><code>servicos</code> — Serviços</td>
+                <td><code>ServicesTabView</code></td>
+                <td>Criação e edição (sem exclusão física, preservando integridade histórica) de serviços da agenda: Nome, Duração em minutos (<code>5–480</code>, recalcula automaticamente <code>endTime</code>), Preço em centavos/R$ e Cor padrão (<code>&lt;input type="color"&gt;</code>).</td>
+              </tr>
+              <tr>
+                <td><code>config</code> — Configurações</td>
+                <td><code>ScheduleConfigTabView</code></td>
+                <td>Define <strong>Horário de Início da Grade</strong> (padrão <code>08:00</code>), <strong>Horário de Término</strong> (<code>19:00</code>), <strong>Intervalo entre Slots</strong> (<code>15</code>, <code>30</code>, <code>45</code> ou <code>60</code> min) e a paleta hexagonal dos 6 status oficiais, além do botão <code>Restaurar Padrão Inicial</code>.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h3 id="sec-3-2">3.2 Regras da Fila Round-Robin &amp; Confirmação Automática WhatsApp</h3>
+        <div class="grid-2">
+          <div class="card">
+            <h4>Algoritmo de Rodízio (<code>schedule_rotation_state</code>)</h4>
+            <ul>
+              <li>Armazenado em <code>system_settings</code> (chave <code>schedule_rotation_state</code>) como mapa <code>{ queues: { [unitId]: collaboratorId[] } }</code>.</li>
+              <li><strong>Seleção Automática (<code>useQueueRotation</code> ou sem consultor):</strong> Percorre a fila da unidade em ordem e aloca o <strong>primeiro consultor ativo</strong> sem bloqueio no horário e sem conflito na grade; move esse consultor para o fim da fila.</li>
+              <li><strong>Seleção Manual (ex.: 3º da fila):</strong> Valida bloqueio e conflito de horário (retorna HTTP <code>409</code> com motivo se ocupado/bloqueado), aloca o consultor escolhido e o reposiciona para o fim da fila para manter justiça no rodízio.</li>
+              <li><strong>Prospecção Direta (<code>POST /api/prospection/appointments</code>):</strong> Seleciona usuários com <code>role = 'consultant'</code> da unidade sem bloqueio ativo no instante alvo, ordenados pelo menor número de agendamentos acumulados.</li>
+            </ul>
+          </div>
+          <div class="card">
+            <h4>Status Oficiais &amp; Mensagem WhatsApp ao Confirmar</h4>
+            <ul>
+              <li><strong>Status configuráveis (<code>STATUS_OPTIONS</code>):</strong> <code>aguardando</code> (<code>#fbbf24</code>), <code>agendado</code> (<code>#3b82f6</code>), <code>confirmado</code> (<code>#10b981</code>), <code>cancelado_cliente</code> (<code>#ef4444</code>), <code>cancelado_consultor</code> (<code>#9ca3af</code>), <code>nao_compareceu</code> (<code>#7f1d1d</code>).</li>
+              <li><strong>Disparo WhatsApp:</strong> Quando o agendamento é criado ou atualizado para <code>status === 'confirmado'</code> e possui telefone válido, <code>notifyClientAppointmentConfirmed</code> normaliza o telefone com <code>+55</code> sem máscara, envia mensagem de confirmação via <strong>UaZapi</strong> (prioritário) ou <strong>GoTalk</strong> (fallback) e grava a mensagem outbound na thread <code>whatsapp_threads</code> + <code>whatsapp_messages</code>, emitindo evento WS <code>whatsapp:message</code>.</li>
+            </ul>
+          </div>
+        </div>
+
+        <h3 id="sec-3-3">3.3 Modais do Módulo de Agendamentos (<code>ScheduleModals.tsx</code>)</h3>
+        <ul>
+          <li><strong><code>AppointmentFormModal</code>:</strong> Busca cliente em <code>clients</code>, seleciona Serviço (auto-calcula Hora Fim pela duração), Unidade, Consultor na Fila (ou Automático), Data, Hora Inicial/Final, Modalidade (<code>Presencial</code> / <code>OnLine</code>), Status (com aviso de disparo WhatsApp em <code>Confirmado</code>) e Observações.</li>
+          <li><strong><code>ManageConsultantsModal</code>:</strong> Alterna switches de visibilidade local das colunas de consultores na grade e possui filtro por nome/cargo + botão <code>Exibir Todos</code>.</li>
+          <li><strong><code>FiltersDrawerModal</code>:</strong> Gaveta lateral direita para filtrar a grade por consultor e pesquisar o histórico completo de agendamentos passados/futuros de qualquer cliente (<code>GET /api/appointments/client-history/:clientId</code>), saltando para a data ao clicar.</li>
+          <li><strong><code>ConfirmDeleteModal</code> &amp; <code>EntityAuditModal</code>:</strong> Confirmação de remoção na fila de espera/bloqueios e auditoria detalhada por entidade.</li>
+        </ul>
+      </section>
+
+      <!-- SEÇÃO 4 -->
+      <section class="doc-section" id="sec-4">
+        <h2><span class="sec-num">04</span> Arquitetura de IA (Ivi), Voz (UaZapi/GoTalk) &amp; BucketDaInvicta</h2>
+        <div class="svg-box">
+          <svg viewBox="0 0 1060 270" width="100%" height="auto" xmlns="http://www.w3.org/2000/svg" font-family="Inter, Arial, sans-serif">
+            <defs>
+              <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="#475569"/>
+              </marker>
+            </defs>
+            <!-- Box 1 -->
+            <rect x="12" y="24" width="190" height="92" rx="10" fill="#f0fdfa" stroke="#0f766e" stroke-width="1.5"/>
+            <text x="107" y="47" text-anchor="middle" font-size="12" font-weight="700" fill="#0f766e">1. Captação Omnichannel</text>
+            <text x="107" y="66" text-anchor="middle" font-size="10.5" fill="#334155">UaZapi · GoTalk · Telefone</text>
+            <text x="107" y="82" text-anchor="middle" font-size="10.5" fill="#334155">Instagram · Facebook · E-mail</text>
+            <text x="107" y="100" text-anchor="middle" font-size="10" font-weight="600" fill="#0f172a">mirrorCommunicationToProspection</text>
+
+            <line x1="202" y1="70" x2="246" y2="70" stroke="#475569" stroke-width="1.5" marker-end="url(#arrow)"/>
+
+            <!-- Box 2 -->
+            <rect x="248" y="24" width="220" height="92" rx="10" fill="#eff6ff" stroke="#1d4ed8" stroke-width="1.5"/>
+            <text x="358" y="47" text-anchor="middle" font-size="12" font-weight="700" fill="#1d4ed8">2. Triagem &amp; Áudio Ivi IA</text>
+            <text x="358" y="66" text-anchor="middle" font-size="10.5" fill="#334155">Chat: gemini-4-hydrogen + KB</text>
+            <text x="358" y="82" text-anchor="middle" font-size="10.5" fill="#334155">Áudio STT: gemini-3.5-transcribe</text>
+            <text x="358" y="100" text-anchor="middle" font-size="10.5" fill="#334155">Voz TTS: gemini-3.8-flash-lite-tts</text>
+
+            <line x1="468" y1="70" x2="512" y2="70" stroke="#475569" stroke-width="1.5" marker-end="url(#arrow)"/>
+
+            <!-- Box 3 -->
+            <rect x="514" y="24" width="240" height="92" rx="10" fill="#fffbeb" stroke="#b45309" stroke-width="1.5"/>
+            <text x="634" y="47" text-anchor="middle" font-size="12" font-weight="700" fill="#b45309">3. Chamadas de Voz &amp; Escuta</text>
+            <text x="634" y="66" text-anchor="middle" font-size="10.5" fill="#334155">UaZapi Call API / Registro GoTalk</text>
+            <text x="634" y="82" text-anchor="middle" font-size="10.5" fill="#334155">Captura MediaRecorder / Anexo</text>
+            <text x="634" y="100" text-anchor="middle" font-size="10.5" fill="#334155">Resumo Pós-Ligação (4 tópicos)</text>
+
+            <line x1="754" y1="70" x2="798" y2="70" stroke="#475569" stroke-width="1.5" marker-end="url(#arrow)"/>
+
+            <!-- Box 4 -->
+            <rect x="800" y="24" width="245" height="92" rx="10" fill="#ecfdf5" stroke="#047857" stroke-width="1.5"/>
+            <text x="922" y="47" text-anchor="middle" font-size="12" font-weight="700" fill="#047857">4. Síntese &amp; Agendamento</text>
+            <text x="922" y="66" text-anchor="middle" font-size="10.5" fill="#334155">iviSummarizeConversation (4 linhas)</text>
+            <text x="922" y="82" text-anchor="middle" font-size="10.5" fill="#334155">Observações &rarr; Appointments</text>
+            <text x="922" y="100" text-anchor="middle" font-size="10.5" fill="#334155">Rodízio Consultores + WhatsApp</text>
+
+            <!-- Bottom Storage Bar -->
+            <rect x="12" y="152" width="505" height="94" rx="10" fill="#f8fafc" stroke="#64748b" stroke-width="1.5"/>
+            <text x="264" y="175" text-anchor="middle" font-size="12" font-weight="700" fill="#0f172a">BucketDaInvicta &amp; communication_archives (SHA-256)</text>
+            <text x="264" y="195" text-anchor="middle" font-size="10.5" fill="#334155">• Gravações de chamada: bucketdainvicta/U{unit}/CALLS/L{lead}</text>
+            <text x="264" y="212" text-anchor="middle" font-size="10.5" fill="#334155">• Mensagens de áudio: bucketdainvicta/U{unit}/PROSPECTION/L{lead}/AUDIO</text>
+            <text x="264" y="229" text-anchor="middle" font-size="10.5" fill="#334155">• Snapshots JSON da conversa completa (conversation_snapshot)</text>
+
+            <rect x="540" y="152" width="505" height="94" rx="10" fill="#f8fafc" stroke="#64748b" stroke-width="1.5"/>
+            <text x="792" y="175" text-anchor="middle" font-size="12" font-weight="700" fill="#0f172a">Economia de Tokens &amp; Aprendizado (ivi_audio_cache + KB)</text>
+            <text x="792" y="195" text-anchor="middle" font-size="10.5" fill="#334155">• TTS Hash SHA-256(model::voice::text): reutiliza WAV sem gastar tokens</text>
+            <text x="792" y="212" text-anchor="middle" font-size="10.5" fill="#334155">• Transcrição Hash SHA-256(transcribe::mime::payload): cache instantâneo</text>
+            <text x="792" y="229" text-anchor="middle" font-size="10.5" fill="#334155">• Novos pares Pergunta/Resposta gravados automaticamente em ivi_knowledge_articles</text>
+
+            <line x1="358" y1="116" x2="358" y2="152" stroke="#64748b" stroke-dasharray="4 3" stroke-width="1.5"/>
+            <line x1="634" y1="116" x2="634" y2="152" stroke="#64748b" stroke-dasharray="4 3" stroke-width="1.5"/>
+          </svg>
+        </div>
+
+        <div class="grid-2">
+          <div class="card">
+            <h4>Fluxo de Ligação de Voz (UaZapi &amp; GoTalk)</h4>
+            <ol>
+              <li>Operador aciona <strong>Ligar (UaZapi)</strong> ou <strong>Ligação (GoTalk)</strong> (<code>POST /api/prospection/leads/:id/call</code>).</li>
+              <li>UaZapi dispara chamada via API da instância da unidade (ou fallback GoTalk), cria registro em <code>whatsapp_call_logs</code> com <code>toNumber</code> em formato <code>+55</code> sem máscara, marca <code>hasPhoneCall = true</code> e adiciona evento na timeline + snapshot.</li>
+              <li>Se o browser permitir captura de áudio (<code>navigator.mediaDevices.getUserMedia</code>), inicia gravação <code>MediaRecorder</code> em paralelo; também é possível gravar/anexar manualmente por linha do histórico.</li>
+              <li>Ao encerrar (<code>/call/terminate</code>) ou enviar o áudio (<code>/calls/:callLogId/recording</code>), o arquivo é cifrado no <code>BucketDaInvicta</code>, transcrito pela Ivi (<code>iviTranscribeAudioNote</code>), resumido em 4 tópicos (<em>1. Assunto Principal, 2. Pontos-Chave, 3. Valores/Datas/Acordos, 4. Próximos Passos</em>) e postado inclusive na thread <code>whatsapp_messages</code> vinculada.</li>
+            </ol>
+          </div>
+          <div class="card">
+            <h4>Orquestração &amp; Sincronização WhatsApp</h4>
+            <ul>
+              <li><strong>Orquestrador Ivi:</strong> Prioriza Base de Conhecimento de Prospecção (<code>scope = 'prospection'</code>), fallback para cadeia configurada (Claude/OpenAI/Gemini) via <code>runIviOrchestrator</code> e fallback local por palavras-chave.</li>
+              <li><strong>Escalação Automática:</strong> Detectada pelo modelo (<code>needsHuman = true</code>) ou por palavras críticas (<code>processo</code>, <code>apreensão</code>, <code>mandado</code>, <code>advogado</code>, <code>valor</code>, etc.), mudando estágio para <code>escalado_humano</code> e emitindo alerta ao setor <code>prospeccao</code>.</li>
+              <li><strong>Sincronização no Resumo (<code>POST /api/prospection/leads/:id/summarize</code>):</strong> Antes de resumir, busca todas as threads em <code>whatsapp_threads</code> por <code>primaryThreadId</code> ou equivalência de telefone BR (<code>phonesMatchBR</code>), mescla mensagens inéditas de <code>whatsapp_messages</code> (resolvendo nome real do operador) em ordem cronológica e então gera a síntese.</li>
+            </ul>
+          </div>
+        </div>
+      </section>
+
+      <!-- SEÇÃO 5 -->
+      <section class="doc-section" id="sec-5">
+        <h2><span class="sec-num">05</span> Catálogo Completo de Endpoints REST (Backend API)</h2>
+
+        <h3>5.1 Rotas de Prospecção &amp; Ligações (<code>server.ts</code>)</h3>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Método</th>
+                <th>Rota</th>
+                <th>Auth / Permissão</th>
+                <th>Payload &amp; Comportamento</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><span class="tag m-get">GET</span></td>
+                <td><code>/api/prospection</code></td>
+                <td><code>requireAuth</code> + <code>requireModule('prospection')</code></td>
+                <td>Retorna <code>leads</code>, <code>knowledgeBase</code> (ativos de prospecção), <code>appointments</code>, <code>consultants</code>, <code>scheduleBlocks</code>, <code>callLogs</code> (últimos 150) e <code>archives</code> (últimos 250) filtrados pelas unidades permitidas do usuário.</td>
+              </tr>
+              <tr>
+                <td><span class="tag m-post">POST</span></td>
+                <td><code>/api/prospection/leads</code></td>
+                <td><code>requireAuth</code> + check unidade</td>
+                <td>Body: <code>{ name?, phone, email?, channel, unitId?, initialMessage?, mode?: 'ivi'|'human' }</code>. Normaliza telefone com <code>+55</code>, opcionalmente aciona Ivi + resumo, notifica setor se escalado.</td>
+              </tr>
+              <tr>
+                <td><span class="tag m-post">POST</span></td>
+                <td><code>/api/prospection/leads/:id/ivi-reply</code></td>
+                <td><code>requireAuth</code> + check unidade</td>
+                <td>Body: <code>{ message, mode?: 'ivi'|'human', replyWithAudio? }</code>. Modo <code>human</code> grava resposta do operador e muda para <code>escalado_humano</code>; modo <code>ivi</code> responde com KB/Gemini (+ áudio TTS opcional), atualiza resumo e grava snapshot.</td>
+              </tr>
+              <tr>
+                <td><span class="tag m-post">POST</span></td>
+                <td><code>/api/prospection/leads/:id/transcribe-audio</code></td>
+                <td><code>requireAuth</code> + check unidade</td>
+                <td>Body: <code>{ audioDataUri?, mimeType?, audioDescription?, sender?: 'cliente'|'operador' }</code>. Salva áudio no Bucket + <code>communication_archives</code>, transcreve via Gemini, gera resposta verbal automática da Ivi se enviado pelo cliente, atualiza resumo e snapshot.</td>
+              </tr>
+              <tr>
+                <td><span class="tag m-post">POST</span></td>
+                <td><code>/api/prospection/leads/:id/summarize</code></td>
+                <td><code>requireAuth</code> + check unidade</td>
+                <td>Sincroniza mensagens faltantes das threads WhatsApp (<code>whatsapp_threads</code>/<code>whatsapp_messages</code>) por <code>primaryThreadId</code> ou telefone BR e gera resumo de até 4 linhas via <code>iviSummarizeConversation</code>.</td>
+              </tr>
+              <tr>
+                <td><span class="tag m-put">PUT</span></td>
+                <td><code>/api/prospection/leads/:id/summary</code></td>
+                <td><code>requireAuth</code> + check unidade</td>
+                <td>Body: <code>{ summaryText }</code>. Salva edição manual do resumo registrando <code>summaryAuthor = authUser.name</code> e <code>summaryUpdatedAt</code>.</td>
+              </tr>
+              <tr>
+                <td><span class="tag m-patch">PATCH</span></td>
+                <td><code>/api/prospection/leads/:id/contact</code></td>
+                <td><code>requireAuth</code> + check unidade</td>
+                <td>Body: <code>{ name, phone }</code>. Atualiza o nome do contato e padroniza o telefone com <code>formatPhoneWithPlus55</code>.</td>
+              </tr>
+              <tr>
+                <td><span class="tag m-post">POST</span></td>
+                <td><code>/api/prospection/leads/:id/call</code></td>
+                <td><code>requireAuth</code> + check unidade</td>
+                <td>Body: <code>{ isVideo?, provider?: 'uazapi'|'gotalk' }</code>. Dispara chamada via UaZapi ou registra GoTalk, cria <code>whatsapp_call_logs</code>, marca <code>hasPhoneCall = true</code>, registra na timeline e arquiva snapshot.</td>
+              </tr>
+              <tr>
+                <td><span class="tag m-post">POST</span></td>
+                <td><code>/api/prospection/leads/:id/call/terminate</code></td>
+                <td><code>requireAuth</code> + check unidade</td>
+                <td>Body: <code>{ callId, durationSeconds? }</code>. Encerra chamada UaZapi/GoTalk, atualiza status para <code>ended</code> + <code>endedAt</code> e salva snapshot.</td>
+              </tr>
+              <tr>
+                <td><span class="tag m-post">POST</span></td>
+                <td><code>/api/prospection/leads/:id/calls/:callLogId/recording</code></td>
+                <td><code>requireAuth</code> + check unidade</td>
+                <td>Body: <code>{ audioDataUri, mimeType?, fileName?, durationSeconds? }</code>. Salva gravação em <code>bucketdainvicta/U{unit}/CALLS/L{lead}</code>, transcreve, gera resumo executivo pós-ligação, insere registro em <code>communication_archives</code> e publica resumo na thread WhatsApp se vinculada.</td>
+              </tr>
+              <tr>
+                <td><span class="tag m-post">POST</span></td>
+                <td><code>/api/prospection/leads/:id/archive</code></td>
+                <td><code>requireAuth</code> + check unidade</td>
+                <td>Gera snapshot JSON completo (dados do lead, histórico, resumo e mensagens WhatsApp), grava no Bucket e em <code>communication_archives</code>.</td>
+              </tr>
+              <tr>
+                <td><span class="tag m-post">POST</span></td>
+                <td><code>/api/prospection/appointments</code></td>
+                <td><code>requireAuth</code> + check unidade</td>
+                <td>Body: <code>{ leadId?, clientName, clientPhone, unitId?, modality, scheduledFor, notes? }</code>. Anexa resumo do lead às <code>notes</code>, escolhe consultor livre por menor carga, cria em <code>appointments</code>, atualiza lead para <code>agendado</code> e notifica setor <code>agendamentos</code>.</td>
+              </tr>
+              <tr>
+                <td><span class="tag m-patch">PATCH</span></td>
+                <td><code>/api/prospection/appointments/:id/status</code></td>
+                <td><code>requireAuth</code> + check unidade</td>
+                <td>Body: <code>{ status }</code> (ex.: <code>cumprido</code>, <code>faltoso</code>). Atualiza status do agendamento na aba Agenda da Prospecção.</td>
+              </tr>
+              <tr>
+                <td><span class="tag m-post">POST</span></td>
+                <td><code>/api/prospection/schedule-blocks</code></td>
+                <td><code>requireAuth</code> + <code>requireModule('prospection')</code></td>
+                <td>Body: <code>{ consultantId, unitId?, startAt, endAt, reason }</code>. Valida período (<code>end &gt; start</code>) e insere bloqueio em <code>schedule_blocks</code>.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h3>5.2 Rotas de Base de Conhecimento &amp; Áudio Ivi (<code>src/routes/trainingDocsRoutes.ts</code>)</h3>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Método</th>
+                <th>Rota</th>
+                <th>Auth / Permissão</th>
+                <th>Payload &amp; Comportamento</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><span class="tag m-get">GET</span></td>
+                <td><code>/api/ivi/knowledge</code></td>
+                <td><code>requireAuth</code></td>
+                <td>Query: <code>?scope=prospection&amp;includeInactive=1</code> (inativos só para admin). Lista artigos ordenados por <code>hitCount DESC, id DESC</code>.</td>
+              </tr>
+              <tr>
+                <td><span class="tag m-post">POST</span></td>
+                <td><code>/api/ivi/knowledge</code></td>
+                <td><code>requireAuth</code> + <code>requireAdmin</code></td>
+                <td>Body: <code>{ scope, moduleKey, questionPattern, answerTemplate, category, sourceChannel, active }</code>. Cria artigo e registra log <code>CRIAR_KB_IVI</code>.</td>
+              </tr>
+              <tr>
+                <td><span class="tag m-put">PUT</span></td>
+                <td><code>/api/ivi/knowledge/:id</code></td>
+                <td><code>requireAuth</code> + <code>requireAdmin</code></td>
+                <td>Atualiza artigo da Base Ivi e registra auditoria <code>EDITAR_KB_IVI</code>.</td>
+              </tr>
+              <tr>
+                <td><span class="tag m-del">DELETE</span></td>
+                <td><code>/api/ivi/knowledge/:id</code></td>
+                <td><code>requireAuth</code> + <code>requireAdmin</code></td>
+                <td>Remove artigo da Base Ivi e registra auditoria <code>EXCLUIR_KB_IVI</code>.</td>
+              </tr>
+              <tr>
+                <td><span class="tag m-post">POST</span></td>
+                <td><code>/api/ivi/tts</code></td>
+                <td><code>requireAuth</code></td>
+                <td>Body: <code>{ text, voiceName?, sourceType: 'prospection', moduleKey: 'prospection' }</code>. Retorna <code>cacheHash</code>, <code>audioUrl</code> (<code>/api/ivi/audio/:hash</code>), <code>cached</code> e economia estimada.</td>
+              </tr>
+              <tr>
+                <td><span class="tag m-get">GET</span></td>
+                <td><code>/api/ivi/audio/:hash</code></td>
+                <td><code>requireAuth</code></td>
+                <td>Serve o áudio binário (<code>audio/wav</code>) armazenado em <code>ivi_audio_cache</code> com cabeçalho <code>Cache-Control: private, max-age=86400</code>.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h3>5.3 Rotas da Grade Completa de Agendamentos (<code>src/routes/appointmentsRoutes.ts</code>)</h3>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Método</th>
+                <th>Rota</th>
+                <th>Auth / Permissão</th>
+                <th>Payload &amp; Comportamento</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><span class="tag m-get">GET</span></td>
+                <td><code>/api/appointments/bootstrap</code></td>
+                <td><code>requireAuth</code> + <code>requireModule('appointments')</code></td>
+                <td>Retorna unidades visíveis, grupos, colaboradores elegíveis, serviços, agendamentos enriquecidos, bloqueios, fila de espera, <code>config</code> e <code>rotationQueues</code>.</td>
+              </tr>
+              <tr>
+                <td><span class="tag m-get">GET</span></td>
+                <td><code>/api/appointments/clients-search</code></td>
+                <td><code>requireAuth</code> + <code>requireModule('appointments')</code></td>
+                <td>Query: <code>?q=</code> (mín. 1 caractere). Busca até 25 clientes por nome, CPF/CNPJ, telefone, WhatsApp ou e-mail.</td>
+              </tr>
+              <tr>
+                <td><span class="tag m-get">GET</span></td>
+                <td><code>/api/appointments/client-history/:clientId</code></td>
+                <td><code>requireAuth</code> + <code>requireModule('appointments')</code></td>
+                <td>Retorna todos os agendamentos históricos e futuros de um cliente com serviço e colaborador.</td>
+              </tr>
+              <tr>
+                <td><span class="tag m-post">POST</span></td>
+                <td><code>/api/appointments</code></td>
+                <td><code>requireAuth</code> + <code>requireModule('appointments')</code></td>
+                <td>Cria agendamento com validação de bloqueio (<code>409</code>) e conflito de horário (<code>409</code>), rotação Round-Robin na fila da unidade, remoção opcional da fila de espera (<code>waitlistId</code>), notificação Ivi e WhatsApp automático se <code>status='confirmado'</code>.</td>
+              </tr>
+              <tr>
+                <td><span class="tag m-put">PUT</span></td>
+                <td><code>/api/appointments/:id</code></td>
+                <td><code>requireAuth</code> + <code>requireModule('appointments')</code></td>
+                <td>Atualiza data/hora, consultor (revalida bloqueio/conflito), serviço, modalidade, status ou observações. Dispara WhatsApp ao transicionar para <code>confirmado</code> e emite WS <code>appointments:update</code>.</td>
+              </tr>
+              <tr>
+                <td><span class="tag m-put">PUT</span></td>
+                <td><code>/api/appointments/config</code></td>
+                <td><code>requireAuth</code> + <code>requireModule('appointments')</code></td>
+                <td>Salva <code>startTime</code>, <code>endTime</code>, <code>slotIntervalMinutes</code> (15/30/45/60) e <code>statusColors</code> em <code>system_settings</code> (<code>schedule_config</code>).</td>
+              </tr>
+              <tr>
+                <td><span class="tag m-post">POST</span> / <span class="tag m-del">DELETE</span></td>
+                <td><code>/api/appointments/blocks</code> e <code>/blocks/:id</code></td>
+                <td><code>requireAuth</code> + <code>requireModule('appointments')</code></td>
+                <td>Cria bloqueios recorrentes por dia da semana/horário e remove bloqueios existentes (com auditoria e WS).</td>
+              </tr>
+              <tr>
+                <td><span class="tag m-post">POST</span> / <span class="tag m-put">PUT</span> / <span class="tag m-del">DELETE</span></td>
+                <td><code>/api/appointments/waitlist</code> e <code>/waitlist/:id</code></td>
+                <td><code>requireAuth</code> + <code>requireModule('appointments')</code></td>
+                <td>CRUD completo da fila de espera de clientes (<code>schedule_waitlist</code>).</td>
+              </tr>
+              <tr>
+                <td><span class="tag m-post">POST</span> / <span class="tag m-put">PUT</span></td>
+                <td><code>/api/appointments/services</code> e <code>/services/:id</code></td>
+                <td><code>requireAuth</code> + <code>requireModule('appointments')</code></td>
+                <td>Cria e edita serviços da agenda (<code>schedule_services</code>); sem rota de exclusão física para preservar histórico.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- SEÇÃO 6 -->
+      <section class="doc-section" id="sec-6">
+        <h2><span class="sec-num">06</span> Estrutura Completa do Banco de Dados (Cloud SQL / PostgreSQL — <code>src/db/schema.ts</code>)</h2>
+
+        <h3>6.1 Tabela Principal de Leads: <code>prospection_leads</code></h3>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Coluna (SQL)</th>
+                <th>Tipo Drizzle / PG</th>
+                <th>Restrições / Default</th>
+                <th>Descrição Funcional</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr><td><code>id</code></td><td><code>serial</code></td><td><span class="tag b-pk">PK</span></td><td>Identificador único do lead.</td></tr>
+              <tr><td><code>name</code></td><td><code>text</code></td><td><span class="tag b-req">NOT NULL</span></td><td>Nome do cliente (pode iniciar vazio em WhatsApp sem nome visível).</td></tr>
+              <tr><td><code>phone</code></td><td><code>text</code></td><td><span class="tag b-req">NOT NULL</span></td><td>Telefone padronizado com DDI <code>+55</code> sem máscara.</td></tr>
+              <tr><td><code>email</code></td><td><code>text</code></td><td><code>NOT NULL DEFAULT ''</code></td><td>E-mail do lead (quando originado por Maton e-mail ou preenchido).</td></tr>
+              <tr><td><code>channel</code></td><td><code>text</code></td><td><span class="tag b-req">NOT NULL</span></td><td><code>instagram</code> | <code>facebook</code> | <code>whatsapp_gotalk</code> | <code>whatsapp_uazapi</code> | <code>telefone</code> | <code>email_maton</code>.</td></tr>
+              <tr><td><code>unit_id</code></td><td><code>integer</code></td><td><span class="tag b-fk">FK → units.id</span> NOT NULL</td><td>Unidade proprietária do atendimento.</td></tr>
+              <tr><td><code>stage</code></td><td><code>text</code></td><td><code>NOT NULL DEFAULT 'novo'</code></td><td><code>novo</code> | <code>em_atendimento_ivi</code> | <code>escalado_humano</code> | <code>agendado</code> | <code>fechado</code> | <code>analise</code> | <code>nao_fechado</code> | <code>recuperado</code>.</td></tr>
+              <tr><td><code>ivi_provider_used</code></td><td><code>text</code></td><td><code>DEFAULT 'gemini'</code></td><td>Provedor de IA utilizado na última resposta.</td></tr>
+              <tr><td><code>ai_transcript</code></td><td><code>jsonb</code></td><td><code>NOT NULL DEFAULT '[]'</code></td><td>Array estruturado de mensagens, áudios, transcrições, mídias no Bucket e ligações (ver schema abaixo).</td></tr>
+              <tr><td><code>summary_text</code></td><td><code>text</code></td><td><code>NOT NULL DEFAULT ''</code></td><td>Resumo da conversa exibido na coluna direita e exportado para <code>appointments.notes</code>.</td></tr>
+              <tr><td><code>summary_author</code></td><td><code>text</code></td><td><code>NOT NULL DEFAULT ''</code></td><td>Nome do operador ou <code>Ivi IA</code> autor do resumo.</td></tr>
+              <tr><td><code>summary_updated_at</code></td><td><code>timestamp</code></td><td><span class="tag b-opt">NULL</span></td><td>Data/hora da última geração ou edição do resumo.</td></tr>
+              <tr><td><code>has_phone_call</code></td><td><code>boolean</code></td><td><code>NOT NULL DEFAULT false</code></td><td>Indica se houve ligação de voz registrada para o lead.</td></tr>
+              <tr><td><code>primary_thread_id</code></td><td><code>integer</code></td><td><span class="tag b-opt">NULL</span></td><td>Referência lógica à thread principal em <code>whatsapp_threads.id</code>.</td></tr>
+              <tr><td><code>last_archive_sha256</code></td><td><code>text</code></td><td><code>NOT NULL DEFAULT ''</code></td><td>Hash SHA-256 do último snapshot completo arquivado no BucketDaInvicta.</td></tr>
+              <tr><td><code>last_archive_at</code></td><td><code>timestamp</code></td><td><span class="tag b-opt">NULL</span></td><td>Data/hora do último arquivamento.</td></tr>
+              <tr><td><code>assigned_user_id</code></td><td><code>integer</code></td><td><span class="tag b-fk">FK → users.id</span></td><td>Consultor atribuído após agendamento/escalação.</td></tr>
+              <tr><td><code>last_message_at</code></td><td><code>timestamp</code></td><td><code>DEFAULT now() NOT NULL</code></td><td>Timestamp da última movimentação (ordena a Fila Omnichannel).</td></tr>
+              <tr><td><code>created_at</code></td><td><code>timestamp</code></td><td><code>DEFAULT now() NOT NULL</code></td><td>Data de criação do registro.</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h4>Estrutura JSONB de cada item em <code>prospection_leads.ai_transcript</code></h4>
+        <pre class="code-block">{
+  "sender": "cliente" | "ivi" | "operador",
+  "text": "string",
+  "provider": "gemini" | "uazapi" | "gotalk" | "knowledge_fallback",
+  "timestamp": "ISO-8601",
+  "type": "text" | "audio" | "call",
+  "audioTranscript": "string (transcrição do áudio pela Ivi)",
+  "authorName": "string (nome do operador ou Ivi IA)",
+  "callId": "string",
+  "mediaSha256": "string (objeto no BucketDaInvicta)",
+  "mediaStorageUri": "string",
+  "mediaMimeType": "string",
+  "mediaFileName": "string",
+  "sourceProvider": "uazapi" | "gotalk" | "telefone",
+  "externalMessageId": "string (deduplicação na sincronização WhatsApp)",
+  "audioCacheHash": "string (cache Gemini TTS)",
+  "audioMimeType": "string",
+  "audioCached": "boolean"
+}</pre>
+
+        <h3>6.2 Tabelas de Agendamento, Fila, Bloqueios &amp; Serviços</h3>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Tabela</th>
+                <th>Colunas Principais</th>
+                <th>Relacionamentos &amp; Regras</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>appointments</code></td>
+                <td>
+                  <code>id</code> (PK), <code>lead_id</code>, <code>client_id</code>, <code>client_name</code>, <code>client_phone</code>, <code>unit_id</code>, <code>group_id</code>,
+                  <code>attendant_id</code>, <code>consultant_id</code> (NOT NULL), <code>collaborator_id</code>, <code>service_id</code>, <code>service_name</code>,
+                  <code>modality</code> (<code>''|presencial|online|telefone|video</code>), <code>scheduled_for</code>, <code>end_at</code>, <code>status</code>,
+                  <code>notified_internal</code>, <code>notified_whatsapp</code>, <code>notes</code>, <code>created_by_name</code>, <code>updated_by_name</code>, <code>updated_at</code>, <code>created_at</code>
+                </td>
+                <td>
+                  FKs para <code>prospection_leads</code>, <code>clients</code>, <code>units</code>, <code>user_groups</code>, <code>users</code> (attendant/consultant), <code>collaborators</code> e <code>schedule_services</code>.
+                  O campo <code>notes</code> recebe automaticamente o resumo da conversa de prospecção.
+                </td>
+              </tr>
+              <tr>
+                <td><code>schedule_blocks</code></td>
+                <td>
+                  <code>id</code> (PK), <code>consultant_id</code>, <code>collaborator_id</code>, <code>unit_id</code>, <code>all_day</code> (default <code>true</code>),
+                  <code>start_time</code> (<code>'08:00'</code>), <code>end_time</code> (<code>'18:00'</code>), <code>weekdays</code> (<code>jsonb number[]</code> <code>[0..6]</code>),
+                  <code>start_at</code>, <code>end_at</code>, <code>reason</code>, <code>created_by</code>, <code>created_at</code>
+                </td>
+                <td>FKs para <code>users</code>, <code>collaborators</code> e <code>units</code>. Bloqueia criação, movimentação drag-and-drop e alocação no Round-Robin.</td>
+              </tr>
+              <tr>
+                <td><code>schedule_services</code></td>
+                <td>
+                  <code>id</code> (PK), <code>name</code>, <code>duration_minutes</code> (default <code>30</code>), <code>price_cents</code> (default <code>0</code>),
+                  <code>color</code> (default <code>'#e0e7ff'</code>), <code>active</code>, <code>created_at</code>, <code>updated_at</code>
+                </td>
+                <td>Define a duração padrão para cálculo de <code>end_at</code> e colisão de horários na grade.</td>
+              </tr>
+              <tr>
+                <td><code>schedule_waitlist</code></td>
+                <td>
+                  <code>id</code> (PK), <code>client_id</code>, <code>service_id</code>, <code>preferred_collaborator_id</code>, <code>unit_id</code>,
+                  <code>desired_date</code> (<code>YYYY-MM-DD</code>), <code>desired_time</code> (<code>'08:00'</code>), <code>notes</code>, <code>created_by</code>, <code>created_at</code>, <code>updated_at</code>
+                </td>
+                <td>FKs para <code>clients</code>, <code>schedule_services</code>, <code>collaborators</code> e <code>units</code>. Ao promover para agendamento via <code>waitlistId</code>, é removida automaticamente.</td>
+              </tr>
+              <tr>
+                <td><code>collaborators</code> &amp; <code>system_settings</code></td>
+                <td>
+                  • <code>collaborators.participates_in_schedule_queue</code> (<code>boolean</code>)<br/>
+                  • <code>system_settings.key = 'schedule_config'</code> (horário início/fim, intervalo, cores)<br/>
+                  • <code>system_settings.key = 'schedule_rotation_state'</code> (<code>{ queues }</code> por unidade)
+                </td>
+                <td>Define quem aparece nas colunas da grade/fila de rodízio e armazena o ponteiro persistente da fila por unidade.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h3>6.3 Tabelas de Voz, Arquivos no Bucket, Threads WhatsApp &amp; Base Ivi</h3>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Tabela</th>
+                <th>Colunas Principais</th>
+                <th>Papel na Arquitetura</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>whatsapp_call_logs</code></td>
+                <td>
+                  <code>id</code> (PK), <code>unit_id</code>, <code>lead_id</code>, <code>thread_id</code>, <code>call_id</code>, <code>direction</code> (<code>outbound|inbound</code>),
+                  <code>from_number</code>, <code>to_number</code>, <code>call_type</code> (<code>voice|video</code>), <code>status</code> (<code>initiated|ringing|ended|failed</code>),
+                  <code>duration_seconds</code>, <code>provider</code> (<code>uazapi|gotalk</code>), <code>error_detail</code>, <code>recording_sha256</code>, <code>recording_storage_uri</code>,
+                  <code>recording_mime_type</code>, <code>recording_file_name</code>, <code>audio_transcript</code>, <code>call_summary</code>, <code>initiated_by_name</code>, <code>ended_at</code>, <code>created_at</code>
+                </td>
+                <td>Rastreia cada chamada de voz iniciada/recebida, vincula a gravação cifrada no BucketDaInvicta, transcrição e resumo estruturado pela Ivi.</td>
+              </tr>
+              <tr>
+                <td><code>communication_archives</code></td>
+                <td>
+                  <code>id</code> (PK), <code>unit_id</code>, <code>lead_id</code>, <code>thread_id</code>, <code>call_log_id</code>, <code>provider</code>,
+                  <code>archive_type</code> (<code>conversation_snapshot|audio_message|call_recording</code>), <code>contact_name</code>, <code>contact_phone</code>,
+                  <code>file_name</code>, <code>mime_type</code>, <code>size_bytes</code>, <code>sha256_hash</code>, <code>storage_uri</code>, <code>transcript_text</code>, <code>created_by_name</code>, <code>created_at</code>
+                </td>
+                <td>Índice relacional de todos os artefatos imutáveis (áudios, gravações e snapshots JSON) armazenados no BucketDaInvicta.</td>
+              </tr>
+              <tr>
+                <td><code>whatsapp_threads</code> &amp; <code>whatsapp_messages</code></td>
+                <td>
+                  Threads: <code>id</code>, <code>client_id</code>, <code>unit_id</code>, <code>contact_name</code>, <code>contact_phone</code>, <code>provider</code>, <code>operator_name</code>, <code>assigned_operator_id</code>, <code>last_message_preview</code>.<br/>
+                  Mensagens: <code>id</code>, <code>thread_id</code>, <code>external_message_id</code>, <code>direction</code>, <code>content_type</code>, <code>body</code>, <code>media_sha256</code>, <code>ivi_audio_transcript</code>, <code>operator_name</code>, <code>sender_name</code>.
+                </td>
+                <td>Sincronizadas com <code>prospection_leads</code> na geração de resumo e alimentadas automaticamente quando uma ligação resumida ou confirmação de agendamento é postada.</td>
+              </tr>
+              <tr>
+                <td><code>ivi_knowledge_articles</code></td>
+                <td>
+                  <code>id</code> (PK), <code>question_pattern</code>, <code>answer_template</code>, <code>category</code>, <code>source_channel</code>,
+                  <code>scope</code> (<code>'prospection'</code>), <code>module_key</code>, <code>audio_cache_hash</code>, <code>updated_by_name</code>, <code>active</code>, <code>hit_count</code>, <code>updated_at</code>, <code>created_at</code>
+                </td>
+                <td>Base de conhecimento exclusiva de Prospecção (curada por Admins + aprendizado automático durante atendimentos).</td>
+              </tr>
+              <tr>
+                <td><code>ivi_audio_cache</code></td>
+                <td>
+                  <code>id</code> (PK), <code>cache_hash</code> (UNIQUE SHA-256), <code>source_type</code> (<code>'prospection'|'transcription'|...</code>), <code>module_key</code>,
+                  <code>voice_name</code> (<code>'Aoede'</code>), <code>model</code>, <code>text_content</code>, <code>mime_type</code>, <code>size_bytes</code>, <code>audio_base64</code>,
+                  <code>hit_count</code>, <code>tokens_saved_estimate</code>, <code>created_by_name</code>, <code>last_used_at</code>, <code>created_at</code>
+                </td>
+                <td>Cache persistente de sínteses de voz Gemini TTS e transcrições para reaproveitamento instantâneo com consumo zero de tokens repetidos.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script>
+    (function () {
+      var input = document.getElementById('docSearch');
+      var sections = Array.prototype.slice.call(document.querySelectorAll('main section.doc-section'));
+      if (input) {
+        input.addEventListener('input', function () {
+          var q = input.value.trim().toLowerCase();
+          sections.forEach(function (sec) {
+            if (!q) {
+              sec.style.display = '';
+              return;
+            }
+            var match = sec.textContent.toLowerCase().indexOf(q) !== -1;
+            sec.style.display = match ? '' : 'none';
+          });
+        });
+      }
+      var links = Array.prototype.slice.call(document.querySelectorAll('#tocNav a'));
+      links.forEach(function (lnk) {
+        lnk.addEventListener('click', function () {
+          links.forEach(function (x) { x.classList.remove('active'); });
+          lnk.classList.add('active');
+        });
+      });
+    })();
+  </script>
+</body>
+</html>

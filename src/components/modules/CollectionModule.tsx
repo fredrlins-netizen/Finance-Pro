@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowDown,
@@ -12,6 +12,7 @@ import {
   MessageSquare,
   Minimize2,
   PanelRightOpen,
+  Paperclip,
   PhoneCall,
   QrCode,
   RefreshCw,
@@ -21,7 +22,7 @@ import {
   UserCog,
   X,
 } from 'lucide-react';
-import { apiFetch, formatBRL, formatDateBR } from '../../lib/api.ts';
+import { apiFetch, downloadAuthenticatedUri, formatBRL, formatDateBR } from '../../lib/api.ts';
 import {
   Admission,
   AuthUser,
@@ -40,6 +41,7 @@ import {
   NavigationIntent,
   Negotiation,
   RecalcScenario,
+  SantanderPixBatchItem,
   SeriesItem,
   TitleSettlement,
   Unit,
@@ -54,6 +56,7 @@ import {
   ClientDetailModal,
   computeAgingDays,
   ConfirmDeleteModal,
+  EditTitleModal,
   formatDueDateLocalBR,
   getAgingBucket,
   toIsoDateInput,
@@ -61,12 +64,14 @@ import {
   translateTitleStatus,
 } from './CollectionCoordinatorModalViews.tsx';
 import { CollectionCoordinatorView } from './CollectionCoordinatorView.tsx';
+import { CollectionDossierFichaModal } from './CollectionDossierFichaModal.tsx';
 import { CollectionOperationalDashboard } from './CollectionOperationalDashboard.tsx';
 import {
   CollectionContactModal,
   CollectionSidePanel,
   computeTitleFinancialBreakdown,
 } from './CollectionOperationalModals.tsx';
+import { ManualPixAllocationModal } from './CollectionPixModals.tsx';
 import { EntityAuditModal } from './cadastros/CadastrosShared.tsx';
 import { SantanderPaymentModal } from './finance/SantanderPaymentModal.tsx';
 
@@ -181,26 +186,61 @@ export const CollectionModule: React.FC<CollectionModuleProps> = ({
   const [deletingCancelNote, setDeletingCancelNote] = useState<CollectionNote | null>(null);
   const [deleteCancelBusy, setDeleteCancelBusy] = useState(false);
 
-  // Painel Lateral (Duplo clique na linha) & Modais Integrados
+  // Painel Lateral, Ficha de Cobrança (Duplo clique na linha) & Modais Integrados
   const [sidePanelTitleId, setSidePanelTitleId] = useState<number | null>(null);
+  const [fichaModalTitleId, setFichaModalTitleId] = useState<number | null>(null);
+  const [editingTitle, setEditingTitle] = useState<FinancialTitle | null>(null);
   const [contactModalTitleId, setContactModalTitleId] = useState<number | null>(null);
   const [historyTitle, setHistoryTitle] = useState<FinancialTitle | null>(null);
   const [sectorAuditOpen, setSectorAuditOpen] = useState(false);
   const [deletingTitle, setDeletingTitle] = useState<FinancialTitle | null>(null);
   const [deleteTitleBusy, setDeleteTitleBusy] = useState(false);
   const [paymentModalTitleId, setPaymentModalTitleId] = useState<number | null>(null);
+  const [directPixBusyTitleId, setDirectPixBusyTitleId] = useState<number | null>(null);
+  const [pixPollingBusy, setPixPollingBusy] = useState(false);
 
   const [clientModalState, setClientModalState] = useState<{
     clientId: number;
     tab: 'dados' | 'whatsapp' | 'atendimentos';
+    focusBucket?: boolean;
     collaboratorId?: number | null;
     admissionId?: number | null;
   } | null>(null);
   const [admissionModalObj, setAdmissionModalObj] = useState<Admission | null>(null);
+  const [pendingPixAllocations, setPendingPixAllocations] = useState<SantanderPixBatchItem[]>([]);
+  const [manualAllocationBatch, setManualAllocationBatch] = useState<SantanderPixBatchItem | null>(null);
+  const autoOpenedAllocationIdsRef = useRef<Set<number>>(new Set());
+  const titlesForAllocationLookupRef = useRef<FinancialTitle[]>([]);
+  titlesForAllocationLookupRef.current = payload?.allReceberTitles || payload?.titles || [];
 
   // Intenções vindas de busca global / outros módulos
   const [pendingClientIntent, setPendingClientIntent] = useState<number | undefined>(undefined);
   const [pendingTitleIntent, setPendingTitleIntent] = useState<number | undefined>(undefined);
+
+  const loadPendingPixAllocations = useCallback(async () => {
+    try {
+      const res = await apiFetch<{ items?: SantanderPixBatchItem[] }>(
+        '/api/santander/pix-batches/pending-allocation',
+        { passive: true }
+      );
+      const list = res.items || [];
+      setPendingPixAllocations(list);
+      if (list.length > 0 && fichaModalTitleId) {
+        const currentTitle = titlesForAllocationLookupRef.current.find(
+          (t) => t.id === fichaModalTitleId
+        );
+        const match = currentTitle
+          ? list.find((b) => b.clientId === currentTitle.clientId)
+          : undefined;
+        if (match && !autoOpenedAllocationIdsRef.current.has(match.id)) {
+          autoOpenedAllocationIdsRef.current.add(match.id);
+          setManualAllocationBatch((prev) => prev || match);
+        }
+      }
+    } catch {
+      // non-blocking
+    }
+  }, [fichaModalTitleId]);
 
   const loadOperationalData = useCallback(async (toastMsg?: string) => {
     setErrToast('');
@@ -208,6 +248,7 @@ export const CollectionModule: React.FC<CollectionModuleProps> = ({
       const res = await apiFetch<OperationalPayload>('/api/collection');
       setPayload(res);
       if (toastMsg) setToast(toastMsg);
+      void loadPendingPixAllocations();
     } catch (err) {
       setErrToast(
         err instanceof Error ? err.message : 'Erro ao carregar módulo operacional de cobrança.'
@@ -215,7 +256,54 @@ export const CollectionModule: React.FC<CollectionModuleProps> = ({
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [loadPendingPixAllocations]);
+
+  const handleDirectGeneratePix = async (title: FinancialTitle) => {
+    setDirectPixBusyTitleId(title.id);
+    setErrToast('');
+    try {
+      const res = await apiFetch<{
+        txid: string;
+        pixKey?: string;
+        webhookStatus?: string;
+      }>(`/api/santander/titles/${title.id}/emit-pix`, {
+        method: 'POST',
+        body: JSON.stringify({ chargeType: 'cobv' }),
+      });
+      await loadOperationalData(
+        `Chave PIX gerada para ${title.documentNumber || title.titleCode} (${res.pixKey || 'Santander'}) · Webhook e fallback ativos.`
+      );
+      setPaymentModalTitleId(title.id);
+    } catch (err) {
+      setErrToast(err instanceof Error ? err.message : 'Erro ao gerar PIX direto do título.');
+    } finally {
+      setDirectPixBusyTitleId(null);
+    }
+  };
+
+  const handlePollPendingPix = async () => {
+    setPixPollingBusy(true);
+    setErrToast('');
+    try {
+      const res = await apiFetch<{
+        checked?: number;
+        checkedCount?: number;
+        settled?: number;
+        settledCount?: number;
+      }>('/api/santander/pix/poll-pending', { method: 'POST' });
+      const checkedTotal = res.checkedCount ?? res.checked ?? 0;
+      const settledTotal = res.settledCount ?? res.settled ?? 0;
+      await loadOperationalData(
+        settledTotal > 0
+          ? `${settledTotal} pagamento(s) PIX identificado(s), baixado(s) com comprovante e registrado(s) pela Ivi!`
+          : `Varredura fallback concluída (${checkedTotal} PIX pendente(s) verificado(s)).`
+      );
+    } catch (err) {
+      setErrToast(err instanceof Error ? err.message : 'Erro ao verificar PIX pendentes.');
+    } finally {
+      setPixPollingBusy(false);
+    }
+  };
 
   useEffect(() => {
     if (activeSubmenu === 'operacional') {
@@ -584,6 +672,15 @@ export const CollectionModule: React.FC<CollectionModuleProps> = ({
   );
   const activeSideClient = activeSideTitle ? clientMap.get(activeSideTitle.clientId) : undefined;
 
+  const fichaModalTitle = useMemo(
+    () =>
+      fichaModalTitleId
+        ? allReceberTitles.find((t) => t.id === fichaModalTitleId) || null
+        : null,
+    [fichaModalTitleId, allReceberTitles]
+  );
+  const fichaModalClient = fichaModalTitle ? clientMap.get(fichaModalTitle.clientId) : undefined;
+
   const contactModalTitle = useMemo(
     () =>
       contactModalTitleId
@@ -766,6 +863,16 @@ export const CollectionModule: React.FC<CollectionModuleProps> = ({
 
           <button
             type="button"
+            disabled={pixPollingBusy}
+            onClick={() => void handlePollPendingPix()}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-300 bg-emerald-50 px-3 py-2 text-xs font-semibold text-emerald-800 hover:bg-emerald-100 disabled:opacity-50 whitespace-nowrap shrink-0 dark:border-emerald-800/70 dark:bg-emerald-950/50 dark:text-emerald-300 dark:hover:bg-emerald-900/60"
+          >
+            <QrCode className="w-3.5 h-3.5" />
+            {pixPollingBusy ? 'Verificando PIX...' : 'Verificar PIX (Fallback)'}
+          </button>
+
+          <button
+            type="button"
             onClick={() => void loadOperationalData('Carteira atualizada.')}
             className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
           >
@@ -838,6 +945,37 @@ export const CollectionModule: React.FC<CollectionModuleProps> = ({
           >
             <X className="w-3.5 h-3.5" />
           </button>
+        </div>
+      )}
+
+      {pendingPixAllocations.length > 0 && (
+        <div className="space-y-2">
+          {pendingPixAllocations.map((pending) => (
+            <div
+              key={pending.id}
+              className="rounded-xl border border-amber-300 bg-amber-50/90 px-4 py-3 text-xs text-amber-950 flex flex-wrap items-center justify-between gap-3 dark:border-amber-700 dark:bg-amber-950/50 dark:text-amber-100"
+            >
+              <div className="flex items-start gap-2.5 min-w-0">
+                <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5 dark:text-amber-300" />
+                <div className="min-w-0">
+                  <div className="font-bold">
+                    PIX Recebido a Menor · Associação Manual Pendente ({pending.clientName})
+                  </div>
+                  <div className="font-mono tabular-nums text-[11px] text-amber-900 dark:text-amber-200">
+                    Recebido {formatBRL(pending.paidCents)} de {formatBRL(pending.expectedTotalCents)} · TXID{' '}
+                    {pending.txid}
+                  </div>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setManualAllocationBatch(pending)}
+                className="rounded-lg bg-amber-600 hover:bg-amber-700 text-white px-3 py-1.5 text-xs font-semibold shrink-0"
+              >
+                Associar Valor Manualmente
+              </button>
+            </div>
+          ))}
         </div>
       )}
 
@@ -1219,7 +1357,7 @@ export const CollectionModule: React.FC<CollectionModuleProps> = ({
                   {sortedTitles.length} título(s) encontrado(s) · Página {safePage} de {totalPages}
                 </span>
                 <span className="text-[11px] text-slate-500 dark:text-slate-400">
-                  Duplo clique em qualquer linha para abrir o painel lateral completo
+                  Duplo clique em qualquer linha para abrir a Ficha de Cobrança
                 </span>
               </div>
 
@@ -1347,11 +1485,12 @@ export const CollectionModule: React.FC<CollectionModuleProps> = ({
                         return (
                           <tr
                             key={t.id}
-                            onDoubleClick={() =>
-                              setSidePanelTitleId((prev) => (prev === t.id ? null : t.id))
-                            }
+                            onDoubleClick={() => setFichaModalTitleId(t.id)}
+                            title="Duplo clique para abrir a Ficha de Cobrança"
                             className={`transition-colors cursor-pointer ${
-                              isSideOpen ? 'bg-slate-900/[0.04] dark:bg-slate-800/70' : 'hover:bg-slate-50/90 dark:hover:bg-slate-800'
+                              isSideOpen || fichaModalTitleId === t.id
+                                ? 'bg-slate-900/[0.04] dark:bg-slate-800/70'
+                                : 'hover:bg-slate-50/90 dark:hover:bg-slate-800'
                             }`}
                           >
                             <td className="py-2.5 pl-3 pr-2">
@@ -1491,8 +1630,26 @@ export const CollectionModule: React.FC<CollectionModuleProps> = ({
                             </td>
 
                             <td className="py-2.5 px-2.5 whitespace-nowrap">
-                              <div className="text-slate-800 font-medium dark:text-slate-100">
-                                {translateTitleStatus(t.status)}
+                              <div className="flex items-center gap-1.5">
+                                <span className="text-slate-800 font-medium dark:text-slate-100">
+                                  {translateTitleStatus(t.status)}
+                                </span>
+                                {t.receiptDocId && (
+                                  <button
+                                    type="button"
+                                    title="Baixar comprovante anexado"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      void downloadAuthenticatedUri(
+                                        `/api/documents/${t.receiptDocId}/download`,
+                                        `Comprovante_${t.documentNumber || t.titleCode}.pdf`
+                                      );
+                                    }}
+                                    className="p-0.5 rounded text-emerald-700 hover:bg-emerald-100 dark:text-emerald-300 dark:hover:bg-emerald-950/60"
+                                  >
+                                    <Paperclip className="w-3 h-3" />
+                                  </button>
+                                )}
                               </div>
                               <div className="text-[10px] text-slate-500 dark:text-slate-400">
                                 {translateCollectionSituation(t.collectionStatus)}
@@ -1510,6 +1667,7 @@ export const CollectionModule: React.FC<CollectionModuleProps> = ({
                             <td
                               className="py-2.5 pl-2 pr-3 text-right whitespace-nowrap"
                               onClick={(e) => e.stopPropagation()}
+                              onDoubleClick={(e) => e.stopPropagation()}
                             >
                               <div className="inline-flex items-center justify-end gap-1">
                                 <button
@@ -1525,6 +1683,23 @@ export const CollectionModule: React.FC<CollectionModuleProps> = ({
                                     </span>
                                   )}
                                 </button>
+
+                                {st !== 'PAGO' && st !== 'CANCELADO' && (
+                                  <button
+                                    type="button"
+                                    disabled={directPixBusyTitleId === t.id}
+                                    title="Gerar Chave PIX diretamente deste título com Webhook e Fallback"
+                                    onClick={() => void handleDirectGeneratePix(t)}
+                                    className="inline-flex items-center gap-1 rounded-md border border-emerald-300 bg-emerald-50 px-2 py-1 text-[11px] font-semibold text-emerald-800 hover:bg-emerald-100 disabled:opacity-50 dark:border-emerald-800/70 dark:bg-emerald-950/50 dark:text-emerald-300 dark:hover:bg-emerald-900/60"
+                                  >
+                                    <QrCode className="w-3 h-3" />
+                                    {directPixBusyTitleId === t.id
+                                      ? 'PIX...'
+                                      : t.pixTxid
+                                      ? 'Ver PIX'
+                                      : 'Gerar PIX'}
+                                  </button>
+                                )}
 
                                 <button
                                   type="button"
@@ -1707,6 +1882,9 @@ export const CollectionModule: React.FC<CollectionModuleProps> = ({
                   onOpenContactModal={(t) => setContactModalTitleId(t.id)}
                   onOpenClientModal={(cId, tab) => setClientModalState({ clientId: cId, tab })}
                   onOpenAdmissionModal={(adm) => setAdmissionModalObj(adm)}
+                  onOpenPaymentModal={(t) => setPaymentModalTitleId(t.id)}
+                  onGeneratePix={(t) => handleDirectGeneratePix(t)}
+                  generatingPixTitleId={directPixBusyTitleId}
                   onClose={() => setSidePanelTitleId(null)}
                   onReload={loadOperationalData}
                 />
@@ -1830,6 +2008,7 @@ export const CollectionModule: React.FC<CollectionModuleProps> = ({
       <ClientDetailModal
         client={activeClientForModal}
         initialTab={clientModalState?.tab || 'dados'}
+        focusBucket={Boolean(clientModalState?.focusBucket)}
         initialCollaboratorId={clientModalState?.collaboratorId ?? null}
         initialAdmissionId={clientModalState?.admissionId ?? null}
         admissions={payload?.admissions || []}
@@ -1853,7 +2032,66 @@ export const CollectionModule: React.FC<CollectionModuleProps> = ({
           }
           setAdmissionModalObj(adm);
         }}
+        onOpenTitle={(titleItem) => setEditingTitle(titleItem)}
         onMessageSent={() => loadOperationalData()}
+      />
+
+      <CollectionDossierFichaModal
+        open={Boolean(fichaModalTitle && fichaModalClient)}
+        title={fichaModalTitle}
+        client={fichaModalClient}
+        allClientTitles={
+          fichaModalClient
+            ? allReceberTitles.filter((t) => t.clientId === fichaModalClient.id)
+            : []
+        }
+        admissions={payload?.admissions || []}
+        collaborators={collaborators}
+        documents={payload?.documents || []}
+        notes={notes}
+        cases={cases}
+        settledByTitleMap={settledByTitleMap}
+        whatsappThreads={payload?.whatsappThreads || []}
+        whatsappMessages={payload?.whatsappMessages || []}
+        gotalkChannels={payload?.gotalkChannels || []}
+        gotalkHsmTemplates={payload?.gotalkHsmTemplates || []}
+        defaultCollaboratorId={linkedCollaborator?.id ?? null}
+        canVerFicha={canVerFicha}
+        generatingPixTitleId={directPixBusyTitleId}
+        onSelectTitle={(t) => setFichaModalTitleId(t.id)}
+        onOpenTitle={(t) => setEditingTitle(t)}
+        onOpenAdmission={(adm) => setAdmissionModalObj(adm)}
+        onOpenPaymentModal={(t) => setPaymentModalTitleId(t.id)}
+        onGeneratePix={(t) => handleDirectGeneratePix(t)}
+        onOpenHistory={(t) => setHistoryTitle(t)}
+        onOpenFullClientModal={(cId, tab, focusBucket) =>
+          setClientModalState({ clientId: cId, tab, focusBucket })
+        }
+        onRequiresManualAllocation={(pendingBatch) => setManualAllocationBatch(pendingBatch)}
+        onClose={() => setFichaModalTitleId(null)}
+        onSaved={(msg) => loadOperationalData(msg)}
+      />
+
+      <ManualPixAllocationModal
+        batch={manualAllocationBatch}
+        onClose={() => setManualAllocationBatch(null)}
+        onAllocated={async (toastMsg) => {
+          setManualAllocationBatch(null);
+          await loadOperationalData(toastMsg);
+          await loadPendingPixAllocations();
+        }}
+      />
+
+      <EditTitleModal
+        title={editingTitle}
+        client={editingTitle ? clientMap.get(editingTitle.clientId) : undefined}
+        collaborators={collaborators}
+        documents={payload?.documents || []}
+        titleSettlements={settlements}
+        onClose={() => setEditingTitle(null)}
+        onSaved={async (msg) => {
+          await loadOperationalData(msg);
+        }}
       />
 
       <AdmissionDetailModal

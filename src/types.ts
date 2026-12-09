@@ -528,6 +528,7 @@ export interface WhatsappCallLogItem {
   recordingMimeType?: string;
   recordingFileName?: string;
   audioTranscript?: string;
+  callSummary?: string;
   initiatedByName: string;
   endedAt?: string | null;
   createdAt: string;
@@ -1392,6 +1393,8 @@ export interface BankAccount {
     covenantCode: string;
     workspaceId: string;
     pixKey: string;
+    pixKeyType?: string;
+    pixWebhookUrl?: string;
     hasClientId: boolean;
     hasClientSecret: boolean;
     hasCertificate: boolean;
@@ -2401,7 +2404,72 @@ export interface TrainingSessionRecord {
   createdAt: string;
 }
 
+export interface PixArrivalNotification {
+  id: number;
+  titleId: number;
+  titleNumber: string;
+  clientId: number;
+  clientName: string;
+  unitId: number;
+  amountCents: number;
+  txid: string;
+  endToEndId?: string;
+  payerName?: string;
+  payerDocument?: string;
+  receiptDocId: number | null;
+  receiptFileName?: string;
+  source: 'webhook' | 'fallback' | 'homologation' | string;
+  createdAt: string;
+}
 
+export interface SantanderPixBatchTitleInfo {
+  titleId: number;
+  documentNumber: string;
+  titleCode: string;
+  description: string;
+  dueDate: string;
+  expectedCents: number;
+  liveOpenBalanceCents?: number;
+  status?: string;
+  allocatedCents?: number;
+}
 
-
+export interface SantanderPixBatchItem {
+  id: number;
+  txid: string;
+  unitId: number;
+  clientId: number;
+  clientName?: string;
+  bankAccountId: number | null;
+  titleIdsJson: number[];
+  titleSnapshotsJson: SantanderPixBatchTitleInfo[];
+  titles?: SantanderPixBatchTitleInfo[];
+  expectedTotalCents: number;
+  paidCents: number;
+  status: 'ATIVA' | 'AWAITING_ALLOCATION' | 'CONCLUIDA' | string;
+  chargeType: 'cob' | 'cobv' | string;
+  pixKey: string;
+  pixCopiaECola: string;
+  pixLocation: string;
+  qrCodeDataUrl?: string;
+  executionMode?: string;
+  environment?: string;
+  expiresAt: string | null;
+  endToEndId: string;
+  payerName: string;
+  payerDocument: string;
+  paidAt: string | null;
+  paymentSource: string;
+  receiptDocId: number | null;
+  allocationsJson: Array<{ titleId: number; amountCents: number }>;
+  webhookStatus?: {
+    webhookActive: boolean;
+    webhookUrl: string;
+    fallbackActive: boolean;
+    executionMode: string;
+    message: string;
+  };
+  createdByName: string;
+  createdAt: string;
+}
 

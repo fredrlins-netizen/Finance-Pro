@@ -463,7 +463,17 @@ export async function findUazapiMessages(
   creds: UazapiCredentials,
   chatid: string,
   limit = 30
-): Promise<Array<{ id: string; fromMe: boolean; type: string; body: string; timestampMs: number; senderName?: string }>> {
+): Promise<
+  Array<{
+    id: string;
+    fromMe: boolean;
+    type: string;
+    body: string;
+    timestampMs: number;
+    senderName?: string;
+    operatorName?: string;
+  }>
+> {
   const resp = await uazapiFetch(creds, '/message/find', {
     method: 'POST',
     body: JSON.stringify({ chatid, limit, offset: 0 }),
@@ -485,13 +495,35 @@ export async function findUazapiMessages(
         : 'text';
       const ts = Number(m.messageTimestamp || m.timestamp || 0);
       const timestampMs = ts > 0 && ts < 1e12 ? ts * 1000 : ts || Date.now();
+      const userObj = m.user && typeof m.user === 'object' ? (m.user as Record<string, unknown>) : undefined;
+      const agentObj = m.agent && typeof m.agent === 'object' ? (m.agent as Record<string, unknown>) : undefined;
+      const fromMe = m.fromMe === true || (m.key as Record<string, unknown> | undefined)?.fromMe === true;
+      const explicitOperator = pickStringId(
+        m.operatorName,
+        m.agentName,
+        m.attendantName,
+        m.userName,
+        userObj?.name,
+        agentObj?.name,
+        m.author,
+        fromMe ? m.senderName : undefined,
+        fromMe ? m.pushName : undefined
+      );
+      const senderCandidate = pickStringId(
+        m.senderName,
+        m.pushName,
+        m.notifyName,
+        m.fromName,
+        m.contactName
+      );
       return {
         id,
-        fromMe: m.fromMe === true,
+        fromMe,
         type,
         body: String(m.text || m.body || m.caption || m.content || (type !== 'text' ? `[${type.toUpperCase()}]` : '')).trim(),
         timestampMs,
-        senderName: typeof m.senderName === 'string' ? m.senderName : undefined,
+        senderName: senderCandidate || undefined,
+        operatorName: explicitOperator || undefined,
       };
     })
     .filter((x): x is NonNullable<typeof x> => Boolean(x));
@@ -506,7 +538,7 @@ export async function registerUazapiWebhook(
     body: JSON.stringify({
       enabled: true,
       url: webhookUrl,
-      events: ['messages', 'messages_update', 'connection'],
+      events: ['messages', 'messages_update', 'connection', 'call'],
       excludeMessages: ['wasSentByApi'],
       addUrlEvents: false,
       addUrlTypesMessages: false,
@@ -597,6 +629,7 @@ export interface UazapiCallResult {
   status: 'initiated' | 'ringing' | 'ended' | 'failed';
   detail: string;
   fromNumber?: string | null;
+  unsupportedByApi?: boolean;
 }
 
 export async function makeUazapiCall(
@@ -610,6 +643,7 @@ export async function makeUazapiCall(
       callId: null,
       status: 'failed',
       detail: 'Nenhuma instância UaZapi conectada ou token não configurado para esta unidade.',
+      unsupportedByApi: true,
     };
   }
   const number = toGotalkPhone(phone);
@@ -625,17 +659,23 @@ export async function makeUazapiCall(
   try {
     const resp = await uazapiFetch(creds, '/calls/offer', {
       method: 'POST',
-      body: JSON.stringify({ to, isVideo }),
+      body: JSON.stringify({ to, number, isVideo }),
     });
     const data = (await resp.json().catch(() => ({}))) as Record<string, unknown>;
     if (!resp.ok) {
       const errMsg = String(data.message || data.error || `UaZapi /calls/offer HTTP ${resp.status}`);
+      const unsupportedByApi =
+        resp.status === 404 ||
+        resp.status === 405 ||
+        resp.status === 501 ||
+        /not found|not implemented|not supported|não suportad|rota/i.test(errMsg);
       setUazapiLastError(errMsg);
       return {
         dispatched: false,
         callId: null,
         status: 'failed',
         detail: errMsg,
+        unsupportedByApi,
       };
     }
     const callId = pickStringId(

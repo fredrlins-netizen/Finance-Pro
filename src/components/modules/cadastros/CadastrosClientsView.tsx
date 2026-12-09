@@ -36,8 +36,10 @@ import {
   getActiveUnitHeader,
   getAuthToken,
   parseJsonResponse,
+  toPlus55UnmaskedPhone,
 } from '../../../lib/api.ts';
 import { ProtectedDocumentViewerModal } from '../../common/ProtectedDocumentViewerModal.tsx';
+import { WhatsappVoiceCallIviBar } from '../../WhatsappVoiceCallIviBar.tsx';
 import { Admission, AuthUser, Client, DocumentObject, ModuleId, NavigationIntent, Unit } from '../../../types.ts';
 import {
   AdmissionQuickViewerModal,
@@ -56,12 +58,15 @@ type ClientRow = Client & { docsCount?: number; docsSampleNames?: string[]; admi
 
 interface WaThread {
   id: number;
+  clientId?: number | null;
   provider: string;
   contactName: string;
   contactPhone: string;
+  operatorName?: string | null;
   lastMessagePreview: string;
   updatedAt: string;
   instanceLabel?: string | null;
+  uazapiInstanceId?: string | null;
 }
 
 interface WaMsg {
@@ -70,6 +75,7 @@ interface WaMsg {
   provider?: string;
   direction: string;
   senderName: string;
+  operatorName?: string | null;
   body: string;
   contentType: string;
   attachmentUrl?: string | null;
@@ -1491,6 +1497,20 @@ export const CadastrosClientsView: React.FC<CadastrosClientsViewProps> = ({
                 </div>
               </div>
 
+              <WhatsappVoiceCallIviBar
+                clientId={editingId}
+                client={editingClientObj}
+                thread={
+                  waSelectedThread === 'all'
+                    ? waThreads[0] || null
+                    : waThreads.find((t) => t.id === waSelectedThread) || waThreads[0] || null
+                }
+                phone={editingClientObj?.whatsapp || editingClientObj?.phone || ''}
+                contactName={editingClientObj?.fullName || fullName}
+                allowVideo
+                onCallCompleted={() => loadClientWhatsapp(editingId)}
+              />
+
               <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
                 <div className="lg:col-span-4 border border-slate-200 rounded-xl divide-y divide-slate-100 max-h-96 overflow-y-auto dark:border-slate-700 dark:divide-slate-800">
                   {waLoading ? (
@@ -1515,7 +1535,11 @@ export const CadastrosClientsView: React.FC<CadastrosClientsViewProps> = ({
                           </span>
                           <span className="font-mono text-[10px] opacity-75">{formatDateBR(th.updatedAt)}</span>
                         </div>
-                        <div className="font-semibold truncate">{th.contactName || th.contactPhone}</div>
+                        <div className="font-semibold truncate">{th.contactName || toPlus55UnmaskedPhone(th.contactPhone) || th.contactPhone}</div>
+                        <div className="font-mono text-[11px] opacity-80 truncate">
+                          {toPlus55UnmaskedPhone(th.contactPhone) || th.contactPhone}
+                          {th.operatorName ? ` · Op: ${th.operatorName}` : ''}
+                        </div>
                         <div className="text-[11px] opacity-80 truncate">{th.lastMessagePreview}</div>
                       </button>
                     ))
@@ -1535,9 +1559,12 @@ export const CadastrosClientsView: React.FC<CadastrosClientsViewProps> = ({
                                 out ? 'bg-emerald-600 text-white' : 'bg-white border border-slate-200 text-slate-800 dark:bg-slate-900 dark:border-slate-700 dark:text-slate-100'
                               }`}
                             >
-                              <div className="flex items-center justify-between gap-3 text-[10px] opacity-80">
-                                <span className="font-bold">{m.senderName}</span>
-                                <span className="font-mono">{formatDateTimeBR(m.createdAt)}</span>
+                              <div className="flex items-center justify-between gap-3 text-[10px] opacity-85">
+                                <span className="font-bold truncate">
+                                  {m.senderName}
+                                  {m.operatorName && m.operatorName !== m.senderName ? ` · Op: ${m.operatorName}` : ''}
+                                </span>
+                                <span className="font-mono shrink-0">{formatDateTimeBR(m.createdAt)}</span>
                               </div>
                               <p className="whitespace-pre-wrap leading-relaxed">{m.body}</p>
                             </div>

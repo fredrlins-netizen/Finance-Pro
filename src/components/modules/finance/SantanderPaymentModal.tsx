@@ -6,15 +6,24 @@ import {
   CheckCircle2,
   Copy,
   Download,
+  FileText,
   Landmark,
   Loader2,
   MessageSquare,
   QrCode,
   RefreshCw,
   Send,
+  ShieldCheck,
   X,
+  Zap,
 } from 'lucide-react';
-import { apiFetch, formatBRL, formatDateBR, formatDateTimeBR } from '../../../lib/api.ts';
+import {
+  apiFetch,
+  downloadAuthenticatedUri,
+  formatBRL,
+  formatDateBR,
+  formatDateTimeBR,
+} from '../../../lib/api.ts';
 import { downloadSantanderBoletoPdf } from '../../../lib/santanderBoletoPdf.ts';
 import { BankAccount, Client, FinancialTitle, SantanderEmissionLog, Unit } from '../../../types.ts';
 import { SendBoletoWhatsappModal } from './SendBoletoWhatsappModal.tsx';
@@ -53,7 +62,7 @@ export const SantanderPaymentModal: React.FC<SantanderPaymentModalProps> = ({
     'BAIXAR' | 'ALTERAR_VENCIMENTO' | 'PROTESTAR' | 'SUSTAR_PROTESTO'
   >('ALTERAR_VENCIMENTO');
   const [newDueDate, setNewDueDate] = useState('');
-  const [copiedField, setCopiedField] = useState<'linha' | 'pix' | 'barcode' | null>(null);
+  const [copiedField, setCopiedField] = useState<'linha' | 'pix' | 'pixKey' | 'barcode' | null>(null);
   const [sendWhatsappOpen, setSendWhatsappOpen] = useState(false);
 
   const loadPaymentData = useCallback(async () => {
@@ -94,7 +103,26 @@ export const SantanderPaymentModal: React.FC<SantanderPaymentModalProps> = ({
   const activeAccount =
     accounts.find((a) => a.id === Number(selectedAccountId)) || data?.account || null;
 
-  const handleCopy = async (text: string, field: 'linha' | 'pix' | 'barcode') => {
+  const rawJson = (
+    title?.santanderRawJson && typeof title.santanderRawJson === 'object'
+      ? title.santanderRawJson
+      : {}
+  ) as Record<string, unknown>;
+  const pixKey =
+    activeAccount?.santanderSummary?.pixKey ||
+    String(rawJson.pixKey || '') ||
+    activeAccount?.beneficiaryDocument ||
+    '';
+  const pixKeyType =
+    activeAccount?.santanderSummary?.pixKeyType ||
+    String(rawJson.pixKeyType || 'CNPJ');
+  const webhookStatus = String(
+    rawJson.webhookStatus ||
+      (activeAccount?.santanderSummary?.pixWebhookUrl ? 'WEBHOOK_ATIVO' : 'FALLBACK_ATIVO')
+  );
+  const executionMode = activeAccount?.santanderSummary?.executionMode || 'homologation_offline';
+
+  const handleCopy = async (text: string, field: 'linha' | 'pix' | 'pixKey' | 'barcode') => {
     if (!text) return;
     try {
       await navigator.clipboard.writeText(text);
@@ -145,6 +173,8 @@ export const SantanderPaymentModal: React.FC<SantanderPaymentModalProps> = ({
         txid: string;
         chargeType: string;
         executionMode: string;
+        pixKey?: string;
+        webhookStatus?: string;
       }>(`/api/santander/titles/${title.id}/emit-pix`, {
         method: 'POST',
         body: JSON.stringify({
@@ -153,7 +183,7 @@ export const SantanderPaymentModal: React.FC<SantanderPaymentModalProps> = ({
         }),
       });
       setSuccessMsg(
-        `Cobrança PIX (${res.chargeType.toUpperCase()}) emitida (${res.executionMode === 'live_mtls' ? 'API mTLS' : 'Homologação BR Code EMV'}) · txid ${res.txid}.`
+        `Chave/QR PIX (${res.chargeType.toUpperCase()}) gerada (${res.executionMode === 'live_mtls' ? 'API mTLS' : 'Homologação BR Code EMV'}) · Chave: ${res.pixKey || pixKey || 'Santander'} · Webhook e Fallback ativos · txid ${res.txid}.`
       );
       await loadPaymentData();
       await onUpdated?.();
@@ -161,6 +191,85 @@ export const SantanderPaymentModal: React.FC<SantanderPaymentModalProps> = ({
       setErrorMsg(err instanceof Error ? err.message : 'Erro ao gerar cobrança PIX.');
     } finally {
       setBusyAction(null);
+    }
+  };
+
+  const handleActivateWebhook = async () => {
+    if (!title) return;
+    setBusyAction('webhook');
+    setErrorMsg('');
+    setSuccessMsg('');
+    try {
+      const res = await apiFetch<{
+        webhookActive: boolean;
+        webhookUrl: string;
+        fallbackActive: boolean;
+        executionMode?: string;
+        message?: string;
+      }>(`/api/santander/titles/${title.id}/activate-pix-webhook`, {
+        method: 'POST',
+        body: JSON.stringify({
+          bankAccountId: selectedAccountId ? Number(selectedAccountId) : undefined,
+        }),
+      });
+      setSuccessMsg(
+        res.message ||
+          `Webhook PIX (${res.webhookActive ? 'ATIVO' : 'FALLBACK'}) · Receptor: ${res.webhookUrl || '/api/santander/webhooks/pix'}`
+      );
+      await loadPaymentData();
+      await onUpdated?.();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Erro ao ativar webhook PIX.');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleVerifyFallback = async (simulateHomologationPaid = false) => {
+    if (!title) return;
+    setBusyAction(simulateHomologationPaid ? 'simulate_pix' : 'fallback');
+    setErrorMsg('');
+    setSuccessMsg('');
+    try {
+      const res = await apiFetch<{
+        settled?: boolean;
+        alreadyPaid?: boolean;
+        pixStatus?: string;
+        message?: string;
+        receiptDoc?: { id?: number; fileName?: string } | null;
+        iviRecorded?: boolean;
+      }>(`/api/santander/titles/${title.id}/pix-verify-fallback`, {
+        method: 'POST',
+        body: JSON.stringify({ simulateHomologationPaid }),
+      });
+      if (res.settled || res.alreadyPaid) {
+        setSuccessMsg(
+          `PIX confirmado e baixado automaticamente! Comprovante "${res.receiptDoc?.fileName || 'PDF'}" anexado ao título, banner enviado à Cobrança Operacional${res.iviRecorded ? ' e registrado na conversa pela Ivi' : ''}.`
+        );
+      } else {
+        setSuccessMsg(
+          res.message ||
+            `Consulta fallback concluída (${res.pixStatus || 'ATIVA'}). Aguardando compensação do PIX.`
+        );
+      }
+      await loadPaymentData();
+      await onUpdated?.();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Erro na verificação fallback do PIX.');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleDownloadReceiptPdf = async () => {
+    if (!title?.receiptDocId) return;
+    try {
+      await downloadAuthenticatedUri(
+        `/api/documents/${title.receiptDocId}/download`,
+        `Comprovante_PIX_${title.documentNumber || title.titleCode}.pdf`
+      );
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Erro ao baixar comprovante PDF.');
     }
   };
 
@@ -507,13 +616,42 @@ export const SantanderPaymentModal: React.FC<SantanderPaymentModalProps> = ({
                     )}
                   </div>
 
-                  {/* Right: PIX QR Code */}
+                  {/* Right: PIX QR Code, Chave PIX & Monitoramento Webhook/Fallback */}
                   <div className="md:col-span-5 rounded-lg border border-slate-200 p-4 space-y-3 flex flex-col dark:border-slate-700">
                     <div className="flex items-center justify-between border-b border-slate-100 pb-2 dark:border-slate-800">
-                      <span className="font-bold text-slate-900 dark:text-slate-100">PIX QR Code</span>
+                      <span className="font-bold text-slate-900 dark:text-slate-100">PIX &amp; Chave Recebedora</span>
                       <span className="font-mono text-[11px] font-bold text-emerald-700 dark:text-emerald-300">
                         {title.pixStatus || 'AGUARDANDO'}
                       </span>
+                    </div>
+
+                    {/* Chave PIX Recebedora */}
+                    <div className="rounded-lg border border-slate-200 bg-slate-50/80 p-2.5 space-y-1 dark:border-slate-700 dark:bg-slate-800/60">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+                          Chave PIX ({pixKeyType})
+                        </span>
+                        {pixKey && (
+                          <button
+                            type="button"
+                            onClick={() => void handleCopy(pixKey, 'pixKey')}
+                            className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-700 hover:underline dark:text-emerald-300"
+                          >
+                            {copiedField === 'pixKey' ? (
+                              <>
+                                <Check className="w-3 h-3" /> Copiada
+                              </>
+                            ) : (
+                              <>
+                                <Copy className="w-3 h-3" /> Copiar Chave
+                              </>
+                            )}
+                          </button>
+                        )}
+                      </div>
+                      <div className="font-mono text-[11px] font-bold text-slate-900 break-all select-all dark:text-slate-100">
+                        {pixKey || 'Chave PIX não configurada na conta Santander'}
+                      </div>
                     </div>
 
                     {data?.qrCodeDataUrl ? (
@@ -521,7 +659,7 @@ export const SantanderPaymentModal: React.FC<SantanderPaymentModalProps> = ({
                         <img
                           src={data.qrCodeDataUrl}
                           alt="QR Code PIX Santander"
-                          className="w-40 h-40 object-contain"
+                          className="w-36 h-36 object-contain"
                         />
                         {title.pixTxid && (
                           <div className="mt-1 font-mono text-[10px] text-slate-500 truncate max-w-full">
@@ -530,7 +668,7 @@ export const SantanderPaymentModal: React.FC<SantanderPaymentModalProps> = ({
                         )}
                       </div>
                     ) : (
-                      <div className="flex-1 min-h-[140px] rounded-lg border border-dashed border-slate-200 bg-slate-50/70 flex flex-col items-center justify-center text-center p-4 text-slate-500 dark:border-slate-700 dark:bg-slate-800/40 dark:text-slate-400">
+                      <div className="flex-1 min-h-[120px] rounded-lg border border-dashed border-slate-200 bg-slate-50/70 flex flex-col items-center justify-center text-center p-4 text-slate-500 dark:border-slate-700 dark:bg-slate-800/40 dark:text-slate-400">
                         <QrCode className="w-7 h-7 mb-1.5 opacity-50" />
                         <span>Clique em "Gerar PIX QR Code" ou emita o Boleto SX Híbrido acima.</span>
                       </div>
@@ -560,7 +698,7 @@ export const SantanderPaymentModal: React.FC<SantanderPaymentModalProps> = ({
                         </div>
                         <textarea
                           readOnly
-                          rows={3}
+                          rows={2}
                           value={title.pixCopiaECola}
                           className="w-full rounded-lg border border-slate-200 bg-slate-50 p-2 font-mono text-[10px] text-slate-800 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200"
                         />
@@ -571,6 +709,80 @@ export const SantanderPaymentModal: React.FC<SantanderPaymentModalProps> = ({
                         )}
                       </div>
                     )}
+
+                    {/* Monitoramento Webhook & Fallback Automático */}
+                    <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-2.5 space-y-2 dark:border-slate-700 dark:bg-slate-800/50">
+                      <div className="flex items-center justify-between gap-2 text-[11px]">
+                        <span className="inline-flex items-center gap-1 font-semibold text-slate-700 dark:text-slate-200">
+                          <ShieldCheck className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                          Webhook &amp; Fallback 45s
+                        </span>
+                        <span className="font-mono text-[10px] font-semibold text-emerald-700 dark:text-emerald-300">
+                          {webhookStatus === 'WEBHOOK_ATIVO_MTLS' ? 'Webhook mTLS Ativo' : 'Ativo'}
+                        </span>
+                      </div>
+
+                      <div className="flex flex-wrap gap-1.5">
+                        <button
+                          type="button"
+                          disabled={Boolean(busyAction) || accounts.length === 0}
+                          onClick={() => void handleActivateWebhook()}
+                          className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-slate-700 hover:bg-slate-100 disabled:opacity-45 whitespace-nowrap dark:border-slate-600 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+                        >
+                          {busyAction === 'webhook' ? (
+                            <Loader2 className="w-3 h-3 animate-spin" />
+                          ) : (
+                            <ShieldCheck className="w-3 h-3 text-emerald-600 dark:text-emerald-400" />
+                          )}
+                          Sincronizar Webhook
+                        </button>
+
+                        {title.pixTxid && String(title.status || '').toUpperCase() !== 'PAGO' && (
+                          <button
+                            type="button"
+                            disabled={Boolean(busyAction)}
+                            onClick={() => void handleVerifyFallback(false)}
+                            className="inline-flex items-center gap-1 rounded-md border border-blue-200 bg-blue-50 px-2.5 py-1.5 text-[11px] font-semibold text-blue-800 hover:bg-blue-100 disabled:opacity-45 whitespace-nowrap dark:border-blue-800/70 dark:bg-blue-950/50 dark:text-blue-300 dark:hover:bg-blue-900/60"
+                          >
+                            {busyAction === 'fallback' ? (
+                              <Loader2 className="w-3 h-3 animate-spin" />
+                            ) : (
+                              <RefreshCw className="w-3 h-3" />
+                            )}
+                            Verificar PIX (Fallback)
+                          </button>
+                        )}
+
+                        {title.pixTxid &&
+                          executionMode !== 'live_mtls' &&
+                          String(title.status || '').toUpperCase() !== 'PAGO' && (
+                            <button
+                              type="button"
+                              disabled={Boolean(busyAction)}
+                              onClick={() => void handleVerifyFallback(true)}
+                              className="inline-flex items-center gap-1 rounded-md bg-emerald-600 px-2.5 py-1.5 text-[11px] font-semibold text-white hover:bg-emerald-700 disabled:opacity-45 whitespace-nowrap"
+                            >
+                              {busyAction === 'simulate_pix' ? (
+                                <Loader2 className="w-3 h-3 animate-spin" />
+                              ) : (
+                                <Zap className="w-3 h-3" />
+                              )}
+                              Simular Recebimento PIX
+                            </button>
+                          )}
+
+                        {title.receiptDocId && (
+                          <button
+                            type="button"
+                            onClick={() => void handleDownloadReceiptPdf()}
+                            className="inline-flex items-center gap-1 rounded-md border border-emerald-300 bg-emerald-50 px-2.5 py-1.5 text-[11px] font-semibold text-emerald-800 hover:bg-emerald-100 whitespace-nowrap dark:border-emerald-800/70 dark:bg-emerald-950/50 dark:text-emerald-300 dark:hover:bg-emerald-900/60"
+                          >
+                            <FileText className="w-3 h-3" />
+                            Comprovante PIX (PDF)
+                          </button>
+                        )}
+                      </div>
+                    </div>
                   </div>
                 </div>
               )}

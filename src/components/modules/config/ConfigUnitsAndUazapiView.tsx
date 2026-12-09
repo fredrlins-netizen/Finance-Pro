@@ -25,6 +25,7 @@ import {
   getActiveUnitHeader,
   getAuthToken,
   parseJsonResponse,
+  toPlus55UnmaskedPhone,
 } from '../../../lib/api.ts';
 import {
   AuthUser,
@@ -1016,6 +1017,8 @@ interface UazapiHistoryRow {
   createdAt: string;
   phone: string;
   contactName: string;
+  operatorName?: string | null;
+  senderName?: string | null;
   direction: string;
   contentType: string;
   body: string;
@@ -2047,6 +2050,7 @@ export const ConfigUazapiView: React.FC<{
                   <tr>
                     <th className="px-4 py-2.5 whitespace-nowrap">Data / Hora</th>
                     <th className="px-4 py-2.5 whitespace-nowrap">Telefone &amp; Contato</th>
+                    <th className="px-4 py-2.5 whitespace-nowrap">Operador</th>
                     <th className="px-4 py-2.5 whitespace-nowrap">Direção</th>
                     <th className="px-4 py-2.5 whitespace-nowrap">Tipo</th>
                     <th className="px-4 py-2.5">Mensagem</th>
@@ -2056,13 +2060,13 @@ export const ConfigUazapiView: React.FC<{
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
                   {histLoading ? (
                     <tr>
-                      <td colSpan={6} className="px-4 py-8 text-center text-slate-500 dark:text-slate-400">
+                      <td colSpan={7} className="px-4 py-8 text-center text-slate-500 dark:text-slate-400">
                         Carregando histórico UaZapi...
                       </td>
                     </tr>
                   ) : histRows.length === 0 ? (
                     <tr>
-                      <td colSpan={6} className="px-4 py-8 text-center text-slate-500 dark:text-slate-400">
+                      <td colSpan={7} className="px-4 py-8 text-center text-slate-500 dark:text-slate-400">
                         Nenhuma mensagem UaZapi encontrada para os filtros selecionados.
                       </td>
                     </tr>
@@ -2073,8 +2077,13 @@ export const ConfigUazapiView: React.FC<{
                           {formatDateTimeBR(r.createdAt)}
                         </td>
                         <td className="px-4 py-2.5 whitespace-nowrap">
-                          <div className="font-mono font-semibold text-slate-900 tabular-nums dark:text-slate-100">{r.phone}</div>
+                          <div className="font-mono font-semibold text-slate-900 tabular-nums dark:text-slate-100">
+                            {toPlus55UnmaskedPhone(r.phone) || r.phone}
+                          </div>
                           <div className="text-[11px] text-slate-500 truncate max-w-[160px] dark:text-slate-400">{r.contactName}</div>
+                        </td>
+                        <td className="px-4 py-2.5 whitespace-nowrap text-[11px] font-medium text-slate-700 dark:text-slate-200">
+                          {r.operatorName || (r.direction === 'outbound' ? r.senderName : '') || '—'}
                         </td>
                         <td className="px-4 py-2.5 whitespace-nowrap">
                           <span

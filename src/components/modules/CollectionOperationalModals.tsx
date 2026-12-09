@@ -15,6 +15,7 @@ import {
   Paperclip,
   PauseCircle,
   Phone,
+  QrCode,
   Send,
   Trash2,
   Upload,
@@ -23,6 +24,7 @@ import {
 } from 'lucide-react';
 import {
   apiFetch,
+  downloadAuthenticatedUri as sharedDownloadAuthenticatedUri,
   formatBRL,
   formatBytes,
   formatDateBR,
@@ -997,7 +999,7 @@ export const CollectionContactModal: React.FC<{
 
               {(channel === 'TELEFONE' || channel === 'WHATSAPP') && (
                 <div className="space-y-2">
-                  <UazapiCallPanel client={client} thread={clientThread} />
+                  <UazapiCallPanel client={client} thread={clientThread} allowVideo={false} />
                 </div>
               )}
 
@@ -1420,6 +1422,9 @@ export const CollectionSidePanel: React.FC<{
   onOpenContactModal: (t: FinancialTitle) => void;
   onOpenClientModal: (clientId: number, tab: 'dados' | 'whatsapp' | 'atendimentos') => void;
   onOpenAdmissionModal: (adm: Admission) => void;
+  onOpenPaymentModal?: (t: FinancialTitle) => void;
+  onGeneratePix?: (t: FinancialTitle) => Promise<void> | void;
+  generatingPixTitleId?: number | null;
   onClose: () => void;
   onReload: (toastMsg?: string) => Promise<void>;
 }> = ({
@@ -1438,6 +1443,9 @@ export const CollectionSidePanel: React.FC<{
   onOpenContactModal,
   onOpenClientModal,
   onOpenAdmissionModal,
+  onOpenPaymentModal,
+  onGeneratePix,
+  generatingPixTitleId = null,
   onClose,
   onReload,
 }) => {
@@ -1729,8 +1737,51 @@ export const CollectionSidePanel: React.FC<{
               className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-lg bg-slate-900 px-3 py-2 text-xs font-semibold text-white hover:bg-slate-800 whitespace-nowrap dark:bg-emerald-600 dark:hover:bg-emerald-500"
             >
               <Calculator className="w-3.5 h-3.5" />
-              Simular & Registrar Contato ({notes.filter((n) => n.titleId === title.id).length})
+              Simular &amp; Registrar Contato ({notes.filter((n) => n.titleId === title.id).length})
             </button>
+
+            {onGeneratePix && !isPaid && String(title.status || '').toUpperCase() !== 'CANCELADO' && (
+              <button
+                type="button"
+                disabled={generatingPixTitleId === title.id}
+                onClick={() => void onGeneratePix(title)}
+                className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-emerald-300 bg-emerald-50 px-3 py-2 text-xs font-semibold text-emerald-800 hover:bg-emerald-100 disabled:opacity-50 whitespace-nowrap dark:border-emerald-800/70 dark:bg-emerald-950/50 dark:text-emerald-300 dark:hover:bg-emerald-900/60"
+              >
+                <QrCode className="w-3.5 h-3.5" />
+                {generatingPixTitleId === title.id
+                  ? 'Gerando PIX...'
+                  : title.pixTxid
+                  ? 'Ver Chave PIX'
+                  : 'Gerar Chave PIX'}
+              </button>
+            )}
+
+            {onOpenPaymentModal && (
+              <button
+                type="button"
+                onClick={() => onOpenPaymentModal(title)}
+                className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 whitespace-nowrap dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+              >
+                <QrCode className="w-3.5 h-3.5 text-red-700 dark:text-red-300" />
+                Boleto / PIX
+              </button>
+            )}
+
+            {title.receiptDocId && (
+              <button
+                type="button"
+                onClick={() =>
+                  void sharedDownloadAuthenticatedUri(
+                    `/api/documents/${title.receiptDocId}/download`,
+                    `Comprovante_${title.documentNumber || title.titleCode}.pdf`
+                  )
+                }
+                className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-emerald-300 bg-emerald-50 px-3 py-2 text-xs font-semibold text-emerald-800 hover:bg-emerald-100 whitespace-nowrap dark:border-emerald-800/70 dark:bg-emerald-950/50 dark:text-emerald-300 dark:hover:bg-emerald-900/60"
+              >
+                <Download className="w-3.5 h-3.5" />
+                Comprovante PDF
+              </button>
+            )}
           </div>
         </div>
 

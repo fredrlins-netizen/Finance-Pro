@@ -1099,6 +1099,7 @@ export const whatsappCallLogs = pgTable('whatsapp_call_logs', {
   recordingMimeType: text('recording_mime_type').notNull().default(''),
   recordingFileName: text('recording_file_name').notNull().default(''),
   audioTranscript: text('audio_transcript').notNull().default(''),
+  callSummary: text('call_summary').notNull().default(''),
   initiatedByName: text('initiated_by_name').notNull().default('Sistema'),
   endedAt: timestamp('ended_at'),
   createdAt: timestamp('created_at').defaultNow().notNull(),
@@ -1943,3 +1944,78 @@ export const santanderEmissionLogs = pgTable('santander_emission_logs', {
   createdByName: text('created_by_name').notNull().default('Sistema'),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 });
+
+export const collectionPixNotifications = pgTable('collection_pix_notifications', {
+  id: serial('id').primaryKey(),
+  titleId: integer('title_id')
+    .references(() => financialTitles.id, { onDelete: 'cascade' })
+    .notNull(),
+  titleNumber: text('title_number').notNull().default(''),
+  clientId: integer('client_id')
+    .references(() => clients.id, { onDelete: 'cascade' })
+    .notNull(),
+  clientName: text('client_name').notNull().default(''),
+  unitId: integer('unit_id')
+    .references(() => units.id, { onDelete: 'cascade' })
+    .notNull(),
+  amountCents: integer('amount_cents').notNull().default(0),
+  txid: text('txid').notNull().default(''),
+  endToEndId: text('end_to_end_id').notNull().default(''),
+  payerName: text('payer_name').notNull().default(''),
+  payerDocument: text('payer_document').notNull().default(''),
+  receiptDocId: integer('receipt_doc_id').references(() => documentObjects.id, { onDelete: 'set null' }),
+  receiptFileName: text('receipt_file_name').notNull().default(''),
+  source: text('source').notNull().default('webhook'), // 'webhook' | 'fallback' | 'homologation'
+  dismissedByUserIds: jsonb('dismissed_by_user_ids').$type<number[]>().notNull().default([]),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+});
+
+export interface SantanderPixBatchTitleSnapshot {
+  titleId: number;
+  documentNumber: string;
+  titleCode: string;
+  description: string;
+  dueDate: string;
+  expectedCents: number;
+  allocatedCents?: number;
+}
+
+export const santanderPixBatches = pgTable('santander_pix_batches', {
+  id: serial('id').primaryKey(),
+  txid: text('txid').notNull().unique(),
+  unitId: integer('unit_id')
+    .references(() => units.id, { onDelete: 'cascade' })
+    .notNull(),
+  clientId: integer('client_id')
+    .references(() => clients.id, { onDelete: 'cascade' })
+    .notNull(),
+  bankAccountId: integer('bank_account_id').references(() => bankAccounts.id, { onDelete: 'set null' }),
+  titleIdsJson: jsonb('title_ids_json').$type<number[]>().notNull().default([]),
+  titleSnapshotsJson: jsonb('title_snapshots_json')
+    .$type<SantanderPixBatchTitleSnapshot[]>()
+    .notNull()
+    .default([]),
+  expectedTotalCents: integer('expected_total_cents').notNull().default(0),
+  paidCents: integer('paid_cents').notNull().default(0),
+  status: text('status').notNull().default('ATIVA'), // 'ATIVA' | 'AWAITING_ALLOCATION' | 'CONCLUIDA'
+  chargeType: text('charge_type').notNull().default('cobv'),
+  pixKey: text('pix_key').notNull().default(''),
+  pixCopiaECola: text('pix_copia_e_cola').notNull().default(''),
+  pixLocation: text('pix_location').notNull().default(''),
+  expiresAt: timestamp('expires_at', { withTimezone: true }),
+  endToEndId: text('end_to_end_id').notNull().default(''),
+  payerName: text('payer_name').notNull().default(''),
+  payerDocument: text('payer_document').notNull().default(''),
+  paidAt: timestamp('paid_at', { withTimezone: true }),
+  paymentSource: text('payment_source').notNull().default(''), // 'webhook' | 'fallback' | 'homologation'
+  receiptDocId: integer('receipt_doc_id').references(() => documentObjects.id, { onDelete: 'set null' }),
+  allocationsJson: jsonb('allocations_json')
+    .$type<Array<{ titleId: number; amountCents: number }>>()
+    .notNull()
+    .default([]),
+  createdByName: text('created_by_name').notNull().default('Sistema'),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+});
+
+

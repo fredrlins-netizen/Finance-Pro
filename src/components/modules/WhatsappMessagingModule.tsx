@@ -20,7 +20,8 @@ import {
   Volume2,
   X,
 } from 'lucide-react';
-import { apiFetch, formatDateTimeBR, getActiveUnitHeader, getAuthToken, parseJsonResponse } from '../../lib/api.ts';
+import { apiFetch, formatDateTimeBR, getActiveUnitHeader, getAuthToken, parseJsonResponse, toPlus55UnmaskedPhone } from '../../lib/api.ts';
+import { WhatsappVoiceCallIviBar } from '../WhatsappVoiceCallIviBar.tsx';
 import {
   AuthUser,
   Client,
@@ -141,6 +142,19 @@ export const WhatsappMessagingModule: React.FC<WhatsappMessagingModuleProps> = (
   const [draft, setDraft] = useState('');
   const [busy, setBusy] = useState(false);
   const [syncing, setSyncing] = useState(false);
+  const [showVoiceCallBar, setShowVoiceCallBar] = useState(false);
+  const [iviSummaryBusy, setIviSummaryBusy] = useState(false);
+  const [iviSummary, setIviSummary] = useState<{
+    threadId: number;
+    summary: string;
+    sentiment: string;
+    commitments: string[];
+    recommendedNextStep: string;
+    operatorName?: string;
+    providerChannel?: string;
+    messagesCount?: number;
+    audioTranscriptsCount?: number;
+  } | null>(null);
   const [banner, setBanner] = useState<{ kind: 'info' | 'warn' | 'error'; text: string } | null>(null);
 
   // HSM Template Modal/Drawer
@@ -213,7 +227,7 @@ export const WhatsappMessagingModule: React.FC<WhatsappMessagingModuleProps> = (
   useEffect(() => {
     if (!navIntent) return;
     if (navIntent.clientPhone) {
-      setNewPhone(navIntent.clientPhone);
+      setNewPhone(toPlus55UnmaskedPhone(navIntent.clientPhone) || navIntent.clientPhone);
       setNewName(navIntent.clientName || '');
       setNewClientId(navIntent.clientId || null);
       setNewUnitId(navIntent.unitId || activeUnitId || units[0]?.id || 1);
@@ -303,7 +317,16 @@ export const WhatsappMessagingModule: React.FC<WhatsappMessagingModuleProps> = (
       const res = await apiFetch<{
         ok: boolean;
         uazapi?: { instancesChecked: number; connectedCount: number; threadsSynced: number; messagesSynced: number };
-        gotalk?: { configured: boolean; synced: { channelsSynced: number; templatesSynced: number } | null; error: string | null };
+        gotalk?: {
+          configured: boolean;
+          synced: {
+            channelsSynced: number;
+            templatesSynced: number;
+            attendancesSynced?: number;
+            messagesSynced?: number;
+          } | null;
+          error: string | null;
+        };
       }>('/api/whatsapp/sync', {
         method: 'POST',
         body: JSON.stringify({}),
@@ -314,7 +337,7 @@ export const WhatsappMessagingModule: React.FC<WhatsappMessagingModuleProps> = (
       const gtMsg = res.gotalk?.configured
         ? res.gotalk.error
           ? `GoTalk: ${res.gotalk.error}`
-          : `GoTalk sincronizado (${res.gotalk.synced?.channelsSynced || 0} canais).`
+          : `GoTalk sincronizado (${res.gotalk.synced?.channelsSynced || 0} canais, ${res.gotalk.synced?.attendancesSynced || 0} atend., ${res.gotalk.synced?.messagesSynced || 0} msg).`
         : 'GoTalk não autenticado (configure credenciais se desejar usar).';
       showToast(res.gotalk?.error ? 'warn' : 'info', `${uazMsg} ${gtMsg}`.trim());
       await loadData(true);
@@ -322,6 +345,33 @@ export const WhatsappMessagingModule: React.FC<WhatsappMessagingModuleProps> = (
       showToast('error', err instanceof Error ? err.message : 'Falha na sincronização WhatsApp.');
     } finally {
       setSyncing(false);
+    }
+  };
+
+  const handleSummarizeWithIvi = async () => {
+    if (!activeThread || iviSummaryBusy) return;
+    setIviSummaryBusy(true);
+    try {
+      const res = await apiFetch<{
+        threadId: number;
+        summary: string;
+        sentiment: string;
+        commitments: string[];
+        recommendedNextStep: string;
+        operatorName?: string;
+        providerChannel?: string;
+        messagesCount?: number;
+        audioTranscriptsCount?: number;
+      }>(`/api/whatsapp/threads/${activeThread.id}/ivi-summary`, {
+        method: 'POST',
+        body: JSON.stringify({}),
+      });
+      setIviSummary(res);
+      showToast('info', 'Resumo gerado pela Ivi IA com sucesso.');
+    } catch (err) {
+      showToast('error', err instanceof Error ? err.message : 'Erro ao resumir conversa com a Ivi.');
+    } finally {
+      setIviSummaryBusy(false);
     }
   };
 
@@ -452,13 +502,14 @@ export const WhatsappMessagingModule: React.FC<WhatsappMessagingModuleProps> = (
     }
     setCreatingThread(true);
     try {
+      const normalizedPhone = toPlus55UnmaskedPhone(newPhone) || newPhone.trim();
       const res = await apiFetch<{ thread: WhatsappThread; created: boolean }>('/api/whatsapp/threads', {
         method: 'POST',
         body: JSON.stringify({
           unitId: newUnitId,
           provider: newProvider,
-          contactPhone: newPhone.trim(),
-          contactName: newName.trim() || newPhone.trim(),
+          contactPhone: normalizedPhone,
+          contactName: newName.trim() || normalizedPhone,
           clientId: newClientId,
           uazapiInstanceId: newProvider === 'uazapi' && newInstanceId ? newInstanceId : undefined,
           channelDbId: newProvider === 'gotalk' && newChannelDbId ? Number(newChannelDbId) : undefined,
@@ -725,7 +776,8 @@ export const WhatsappMessagingModule: React.FC<WhatsappMessagingModuleProps> = (
                       </div>
                     </div>
                     <div className="mt-0.5 text-[11px] font-mono text-slate-500 dark:text-slate-400 truncate">
-                      {t.contactPhone} · {t.provider.toUpperCase()} · {channelLabel}
+                      {toPlus55UnmaskedPhone(t.contactPhone) || t.contactPhone} · {t.provider.toUpperCase()} · {channelLabel}
+                      {t.operatorName ? ` · Op: ${t.operatorName}` : ''}
                     </div>
                     <div className="mt-1 text-xs text-slate-600 dark:text-slate-300 truncate">
                       {t.lastMessagePreview || 'Sem mensagens'}
@@ -759,13 +811,14 @@ export const WhatsappMessagingModule: React.FC<WhatsappMessagingModuleProps> = (
                     <button
                       type="button"
                       onClick={() => {
-                        navigator.clipboard?.writeText(activeThread.contactPhone).catch(() => {});
+                        const phoneVal = toPlus55UnmaskedPhone(activeThread.contactPhone) || activeThread.contactPhone;
+                        navigator.clipboard?.writeText(phoneVal).catch(() => {});
                         showToast('info', 'Telefone copiado.');
                       }}
                       className="inline-flex items-center gap-1 font-mono text-[11px] text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200 tabular-nums"
                     >
                       <Phone className="w-3 h-3" />
-                      {activeThread.contactPhone}
+                      {toPlus55UnmaskedPhone(activeThread.contactPhone) || activeThread.contactPhone}
                     </button>
                   </div>
                   <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate mt-0.5">
@@ -836,6 +889,31 @@ export const WhatsappMessagingModule: React.FC<WhatsappMessagingModuleProps> = (
 
                   <button
                     type="button"
+                    onClick={() => setShowVoiceCallBar((s) => !s)}
+                    title="Realizar ligação de voz via UaZapi com escuta e resumo da Ivi"
+                    className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 font-semibold transition-colors ${
+                      showVoiceCallBar
+                        ? 'border-emerald-600 bg-emerald-50 text-emerald-800 dark:border-emerald-500 dark:bg-emerald-950/60 dark:text-emerald-300'
+                        : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700'
+                    }`}
+                  >
+                    <Phone className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                    Ligar + Ivi
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={iviSummaryBusy}
+                    onClick={handleSummarizeWithIvi}
+                    title="Gerar resumo executivo desta conversa pela Ivi IA"
+                    className="inline-flex items-center gap-1 rounded-lg border border-blue-200 dark:border-blue-800/70 bg-blue-50 dark:bg-blue-950/60 px-2.5 py-1.5 font-semibold text-blue-800 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-900/60 disabled:opacity-50"
+                  >
+                    <Sparkles className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
+                    {iviSummaryBusy ? 'Resumindo...' : 'Resumir c/ Ivi'}
+                  </button>
+
+                  <button
+                    type="button"
                     disabled={busy}
                     onClick={handleSimulateInboundAudio}
                     title="Simular recebimento de áudio para transcrição Ivi"
@@ -846,6 +924,63 @@ export const WhatsappMessagingModule: React.FC<WhatsappMessagingModuleProps> = (
                   </button>
                 </div>
               </div>
+
+              {iviSummary && iviSummary.threadId === activeThread.id && (
+                <div className="px-4 py-3 border-b border-blue-100 dark:border-blue-900/70 bg-blue-50/70 dark:bg-blue-950/40 text-xs space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-2 font-semibold text-blue-900 dark:text-blue-200">
+                      <Sparkles className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
+                      <span>Resumo Ivi IA ({(iviSummary.providerChannel || activeThread.provider).toUpperCase()})</span>
+                      {iviSummary.operatorName && (
+                        <span className="text-[11px] font-normal text-blue-800 dark:text-blue-300">
+                          · Operador: {iviSummary.operatorName}
+                        </span>
+                      )}
+                      {typeof iviSummary.messagesCount === 'number' && (
+                        <span className="text-[11px] font-mono text-blue-700 dark:text-blue-300">
+                          · {iviSummary.messagesCount} msg(s)
+                        </span>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setIviSummary(null)}
+                      className="text-blue-600 dark:text-blue-300 hover:text-blue-900 dark:hover:text-white"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                  <p className="text-slate-800 dark:text-slate-100 leading-relaxed">{iviSummary.summary}</p>
+                  <div className="flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-slate-700 dark:text-slate-300">
+                    <span>
+                      <strong>Sentimento:</strong> {iviSummary.sentiment}
+                    </span>
+                    <span>
+                      <strong>Próxima ação:</strong> {iviSummary.recommendedNextStep}
+                    </span>
+                  </div>
+                  {iviSummary.commitments?.length > 0 && (
+                    <ul className="list-disc pl-4 text-[11px] text-slate-700 dark:text-slate-300 space-y-0.5">
+                      {iviSummary.commitments.map((c, idx) => (
+                        <li key={idx}>{c}</li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              )}
+
+              {showVoiceCallBar && (
+                <div className="px-4 py-2.5 border-b border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-900">
+                  <WhatsappVoiceCallIviBar
+                    clientId={activeThread.clientId}
+                    thread={activeThread}
+                    phone={activeThread.contactPhone}
+                    contactName={activeThread.contactName}
+                    allowVideo
+                    onCallCompleted={() => loadData(true)}
+                  />
+                </div>
+              )}
 
               {/* Message Timeline */}
               <div className="flex-1 overflow-y-auto p-4 space-y-3 bg-slate-50/50 dark:bg-slate-950/60">
@@ -868,8 +1003,15 @@ export const WhatsappMessagingModule: React.FC<WhatsappMessagingModuleProps> = (
                         }`}
                       >
                         <div className="flex items-center justify-between gap-4 text-[11px] text-slate-500 dark:text-slate-400 mb-1">
-                          <span className="font-semibold text-slate-700 dark:text-slate-200">{msg.senderName}</span>
-                          <span className="font-mono flex items-center gap-1 tabular-nums">
+                          <span className="font-semibold text-slate-700 dark:text-slate-200 truncate">
+                            {msg.senderName}
+                            {msg.operatorName && msg.operatorName !== msg.senderName && (
+                              <span className="ml-1.5 font-normal text-[10px] text-emerald-700 dark:text-emerald-300">
+                                · Operador: {msg.operatorName}
+                              </span>
+                            )}
+                          </span>
+                          <span className="font-mono flex items-center gap-1 tabular-nums shrink-0">
                             {formatDateTimeBR(msg.createdAt)}
                             {isOutbound && msg.ackStatus === 1 && <Check className="w-3.5 h-3.5 text-slate-400" />}
                             {isOutbound && msg.ackStatus === 2 && <CheckCheck className="w-3.5 h-3.5 text-slate-500" />}
@@ -1151,14 +1293,15 @@ export const WhatsappMessagingModule: React.FC<WhatsappMessagingModuleProps> = (
                         onClick={() => {
                           setNewClientId(c.id);
                           setNewName(c.fullName);
-                          setNewPhone(c.whatsapp || c.phone || '');
+                          const rawPh = c.whatsapp || c.phone || '';
+                          setNewPhone(toPlus55UnmaskedPhone(rawPh) || rawPh);
                           if (c.unitId) setNewUnitId(c.unitId);
                           setClientLookup('');
                         }}
                         className="w-full text-left px-3 py-1.5 hover:bg-slate-50 dark:hover:bg-slate-800 flex items-center justify-between gap-2"
                       >
                         <span className="font-medium text-slate-800 dark:text-slate-100 truncate">{c.fullName}</span>
-                        <span className="font-mono text-[11px] text-slate-500">{c.whatsapp || c.phone}</span>
+                        <span className="font-mono text-[11px] text-slate-500">{toPlus55UnmaskedPhone(c.whatsapp || c.phone) || c.whatsapp || c.phone}</span>
                       </button>
                     ))}
                   </div>
@@ -1173,7 +1316,11 @@ export const WhatsappMessagingModule: React.FC<WhatsappMessagingModuleProps> = (
                     required
                     value={newPhone}
                     onChange={(e) => setNewPhone(e.target.value)}
-                    placeholder="Ex: 81999990000"
+                    onBlur={() => {
+                      const norm = toPlus55UnmaskedPhone(newPhone);
+                      if (norm) setNewPhone(norm);
+                    }}
+                    placeholder="Ex: +5581999990000"
                     className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 font-mono text-slate-900 dark:text-slate-100"
                   />
                 </div>

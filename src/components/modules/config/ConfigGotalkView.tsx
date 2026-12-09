@@ -16,6 +16,7 @@ import {
   Plus,
   RefreshCw,
   Send,
+  Sparkles,
   Trash2,
   X,
 } from 'lucide-react';
@@ -464,6 +465,16 @@ export const ConfigGotalkView: React.FC<{
   const [convOffset, setConvOffset] = useState(0);
   const [replyText, setReplyText] = useState('');
   const [sendingReply, setSendingReply] = useState(false);
+  const [iviSummaryBusy, setIviSummaryBusy] = useState(false);
+  const [iviSummary, setIviSummary] = useState<{
+    threadId: number;
+    summary: string;
+    sentiment: string;
+    commitments: string[];
+    recommendedNextStep: string;
+    operatorName?: string;
+    messagesCount?: number;
+  } | null>(null);
 
   // HSM Modal
   const [hsmModalOpen, setHsmModalOpen] = useState(false);
@@ -521,6 +532,31 @@ export const ConfigGotalkView: React.FC<{
       loadConversation(selectedAtt.id, 0);
     }
   }, [subTab, selectedAtt, loadConversation]);
+
+  const handleSummarizeAttendance = async () => {
+    if (!selectedAtt || iviSummaryBusy) return;
+    setIviSummaryBusy(true);
+    try {
+      const res = await apiFetch<{
+        threadId: number;
+        summary: string;
+        sentiment: string;
+        commitments: string[];
+        recommendedNextStep: string;
+        operatorName?: string;
+        messagesCount?: number;
+      }>(`/api/whatsapp/threads/${selectedAtt.id}/ivi-summary`, {
+        method: 'POST',
+        body: JSON.stringify({}),
+      });
+      setIviSummary(res);
+      onToast('Resumo gerado pela Ivi IA.');
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Erro ao gerar resumo com a Ivi.');
+    } finally {
+      setIviSummaryBusy(false);
+    }
+  };
 
   const handleSendReply = async () => {
     if (!selectedAtt || !replyText.trim()) return;
@@ -1448,20 +1484,58 @@ export const ConfigGotalkView: React.FC<{
                       {selectedAtt.contactPhone} · {selectedAtt.department} · {selectedAtt.status}
                     </div>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (templates[0]) setSelectedTemplateName(templates[0].templateName);
-                      setHsmVars({});
-                      setHsmErr('');
-                      setHsmModalOpen(true);
-                    }}
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-1.5 font-semibold text-emerald-800 hover:bg-emerald-100 whitespace-nowrap shrink-0 dark:border-emerald-800/70 dark:bg-emerald-950/50 dark:text-emerald-300 dark:hover:bg-emerald-900/60"
-                  >
-                    <MessageSquare className="w-3.5 h-3.5" />
-                    Enviar Template HSM
-                  </button>
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      disabled={iviSummaryBusy}
+                      onClick={handleSummarizeAttendance}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 px-3 py-1.5 font-semibold text-blue-800 hover:bg-blue-100 whitespace-nowrap shrink-0 disabled:opacity-50 dark:border-blue-800/70 dark:bg-blue-950/50 dark:text-blue-300 dark:hover:bg-blue-900/60"
+                    >
+                      <Sparkles className="w-3.5 h-3.5" />
+                      {iviSummaryBusy ? 'Resumindo...' : 'Resumir c/ Ivi'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (templates[0]) setSelectedTemplateName(templates[0].templateName);
+                        setHsmVars({});
+                        setHsmErr('');
+                        setHsmModalOpen(true);
+                      }}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-1.5 font-semibold text-emerald-800 hover:bg-emerald-100 whitespace-nowrap shrink-0 dark:border-emerald-800/70 dark:bg-emerald-950/50 dark:text-emerald-300 dark:hover:bg-emerald-900/60"
+                    >
+                      <MessageSquare className="w-3.5 h-3.5" />
+                      Enviar Template HSM
+                    </button>
+                  </div>
                 </div>
+
+                {iviSummary && iviSummary.threadId === selectedAtt.id && (
+                  <div className="rounded-xl border border-blue-200 bg-blue-50/70 p-3 text-xs space-y-1.5 dark:border-blue-800/70 dark:bg-blue-950/40">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="inline-flex items-center gap-1.5 font-semibold text-blue-900 dark:text-blue-200">
+                        <Sparkles className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
+                        Resumo Ivi IA ({iviSummary.operatorName || selectedAtt.operatorName})
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setIviSummary(null)}
+                        className="text-blue-700 hover:text-blue-950 dark:text-blue-300 dark:hover:text-white"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                    <p className="text-slate-800 dark:text-slate-100 leading-relaxed">{iviSummary.summary}</p>
+                    <div className="flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-slate-700 dark:text-slate-300">
+                      <span>
+                        <strong>Sentimento:</strong> {iviSummary.sentiment}
+                      </span>
+                      <span>
+                        <strong>Próxima ação:</strong> {iviSummary.recommendedNextStep}
+                      </span>
+                    </div>
+                  </div>
+                )}
 
                 <div className="space-y-2 max-h-[360px] overflow-y-auto pr-1">
                   {convTotal > 100 && (

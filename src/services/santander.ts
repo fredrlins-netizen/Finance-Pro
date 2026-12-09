@@ -1,9 +1,10 @@
 import crypto from 'node:crypto';
 import https from 'node:https';
 import { URL } from 'node:url';
+import { jsPDF } from 'jspdf';
 import QRCode from 'qrcode';
-import { and, desc, eq, inArray, sql } from 'drizzle-orm';
-import { db } from '../db/index.ts';
+import { and, desc, eq, inArray, notInArray, sql } from 'drizzle-orm';
+import { db, pool } from '../db/index.ts';
 import {
   auditLogs,
   bankAccountApiConfigs,
@@ -11,11 +12,21 @@ import {
   bankMovements,
   chartOfAccounts,
   clients,
+  collectionCases,
+  collectionPixNotifications,
+  documentObjects,
   financialTitles,
+  prospectionLeads,
   santanderEmissionLogs,
+  santanderPixBatches,
+  type SantanderPixBatchTitleSnapshot,
   titleSettlements,
   units,
+  whatsappMessages,
+  whatsappThreads,
 } from '../db/schema.ts';
+import { putBucketObject, sanitizeFileName } from './bucketStorage.ts';
+import { phonesMatchBR, toPlus55UnmaskedPhone } from './gotalk.ts';
 import { decryptUazapiToken, encryptUazapiToken } from './uazapi.ts';
 
 export const SANTANDER_BOLETO_URLS = {
@@ -1297,6 +1308,8 @@ export async function emitSantanderPixForTitle(params: {
   bankAccountId?: number | null;
   chargeType?: 'cob' | 'cobv';
   expirationSeconds?: number;
+  publicBaseUrl?: string;
+  activateWebhook?: boolean;
   actorName: string;
 }) {
   const [title] = await db.select().from(financialTitles).where(eq(financialTitles.id, params.titleId)).limit(1);
@@ -1322,6 +1335,8 @@ export async function emitSantanderPixForTitle(params: {
   if (!pixKey && config.executionMode === 'live_mtls') {
     throw new Error('Chave PIX (pixKey) do recebedor não configurada na Conta Corrente.');
   }
+  const effectivePixKey = pixKey || account.beneficiaryDocument || '90400888000142';
+  const effectivePixKeyType = config.pixKeyType || 'CNPJ';
 
   const effectiveChargeType: 'cob' | 'cobv' =
     params.chargeType || (config.pixDefaultChargeType === 'cob' ? 'cob' : 'cobv');
@@ -1348,7 +1363,7 @@ export async function emitSantanderPixForTitle(params: {
       calendario: { expiracao: expSec },
       devedor,
       valor: { original: originalStr },
-      chave: pixKey || account.beneficiaryDocument || '90400888000142',
+      chave: effectivePixKey,
       solicitacaoPagador: `Título ${title.documentNumber || title.titleCode} - ${title.description || 'Assessoria'}`.slice(0, 140),
     };
   } else {
@@ -1375,7 +1390,7 @@ export async function emitSantanderPixForTitle(params: {
         ...(finePct > 0 ? { multa: { modalidade: 2, valorPerc: finePct.toFixed(2) } } : {}),
         ...(interestPct > 0 ? { juros: { modalidade: 2, valorPerc: (interestPct / 30).toFixed(2) } } : {}),
       },
-      chave: pixKey || account.beneficiaryDocument || '90400888000142',
+      chave: effectivePixKey,
       solicitacaoPagador: `Título ${title.documentNumber || title.titleCode} - Venc. ${dueIso}`.slice(0, 140),
     };
   }
@@ -1390,7 +1405,7 @@ export async function emitSantanderPixForTitle(params: {
 
   if (config.executionMode === 'homologation_offline') {
     pixCopiaECola = buildEmvPixCopiaECola({
-      pixKey: pixKey || account.beneficiaryDocument || '90400888000142',
+      pixKey: effectivePixKey,
       merchantName: account.beneficiaryName || unitRow?.legalName || 'FINANCEPRO ASSESSORIA',
       merchantCity: config.pixBeneficiaryCity || unitRow?.city || 'RECIFE',
       amountCents,
@@ -1469,6 +1484,42 @@ export async function emitSantanderPixForTitle(params: {
     pixStatus = String(resp.json.status || 'ATIVA');
   }
 
+  let webhookStatus: {
+    webhookActive: boolean;
+    webhookUrl: string;
+    fallbackActive: boolean;
+    executionMode: string;
+    message: string;
+  } = {
+    webhookActive: false,
+    webhookUrl: config.pixWebhookUrl || '/api/santander/webhooks/pix',
+    fallbackActive: true,
+    executionMode: config.executionMode,
+    message: 'Monitoramento automático por fallback ativo.',
+  };
+
+  if (params.activateWebhook !== false) {
+    try {
+      webhookStatus = await ensureSantanderPixWebhook({
+        bankAccountId: account.id,
+        titleId: title.id,
+        publicBaseUrl: params.publicBaseUrl,
+        actorName: params.actorName,
+      });
+    } catch (whErr) {
+      webhookStatus = {
+        webhookActive: false,
+        webhookUrl: config.pixWebhookUrl || '/api/santander/webhooks/pix',
+        fallbackActive: true,
+        executionMode: config.executionMode,
+        message:
+          whErr instanceof Error
+            ? `Webhook em fallback automático: ${whErr.message}`
+            : 'Webhook em fallback automático.',
+      };
+    }
+  }
+
   const [updatedTitle] = await db
     .update(financialTitles)
     .set({
@@ -1480,7 +1531,13 @@ export async function emitSantanderPixForTitle(params: {
       pixStatus,
       pixChargeType: effectiveChargeType,
       pixExpiresAt: expiresAt,
-      santanderRawJson: rawResp,
+      santanderRawJson: {
+        ...(rawResp || {}),
+        pixKey: effectivePixKey,
+        pixKeyType: effectivePixKeyType,
+        webhookStatus,
+        fallbackActive: true,
+      },
       updatedAt: new Date(),
     })
     .where(eq(financialTitles.id, title.id))
@@ -1495,11 +1552,15 @@ export async function emitSantanderPixForTitle(params: {
     environment: config.environment,
     txid,
     chargeType: effectiveChargeType,
+    pixKey: effectivePixKey,
+    pixKeyType: effectivePixKeyType,
     pixCopiaECola,
     pixLocation,
     pixStatus,
     expiresAt: expiresAt.toISOString(),
     qrCodeDataUrl,
+    webhookStatus,
+    fallbackActive: true,
   };
 }
 
@@ -1785,6 +1846,8 @@ export async function listConfiguredSantanderAccounts() {
             covenantCode: cfg.covenantCode,
             workspaceId: cfg.workspaceId,
             pixKey: cfg.pixKey,
+            pixKeyType: cfg.pixKeyType,
+            pixWebhookUrl: cfg.pixWebhookUrl,
             hasClientId: Boolean(cfg.clientId || process.env.SANTANDER_CLIENT_ID),
             hasClientSecret: Boolean(cfg.clientSecretEncrypted || process.env.SANTANDER_CLIENT_SECRET),
             hasCertificate: Boolean(cfg.pfxBase64Encrypted || (cfg.certPemEncrypted && cfg.keyPemEncrypted)),
@@ -2444,4 +2507,2490 @@ export async function syncSantanderOpenTitlesSettlements(params: {
   };
 }
 
+// =============================================================================
+// PIX Webhook Registration, Fallback Polling, Automatic PDF Receipt, Settlement & Ivi Log
+// =============================================================================
+
+let pixRuntimeSchemaEnsured = false;
+export async function ensureSantanderPixRuntimeSchema(): Promise<void> {
+  if (pixRuntimeSchemaEnsured) return;
+  try {
+    await pool.query(`SELECT 1 FROM collection_pix_notifications LIMIT 1`);
+    await pool.query(`SELECT 1 FROM santander_pix_batches LIMIT 1`);
+    pixRuntimeSchemaEnsured = true;
+    return;
+  } catch {
+    // Fallback only if table does not exist yet
+  }
+  try {
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS collection_pix_notifications (
+        id serial PRIMARY KEY,
+        title_id integer NOT NULL REFERENCES financial_titles(id) ON DELETE CASCADE,
+        title_number text NOT NULL DEFAULT '',
+        client_id integer NOT NULL REFERENCES clients(id) ON DELETE CASCADE,
+        client_name text NOT NULL DEFAULT '',
+        unit_id integer NOT NULL REFERENCES units(id) ON DELETE CASCADE,
+        amount_cents integer NOT NULL DEFAULT 0,
+        txid text NOT NULL DEFAULT '',
+        end_to_end_id text NOT NULL DEFAULT '',
+        payer_name text NOT NULL DEFAULT '',
+        payer_document text NOT NULL DEFAULT '',
+        receipt_doc_id integer REFERENCES document_objects(id) ON DELETE SET NULL,
+        receipt_file_name text NOT NULL DEFAULT '',
+        source text NOT NULL DEFAULT 'webhook',
+        dismissed_by_user_ids jsonb NOT NULL DEFAULT '[]'::jsonb,
+        created_at timestamptz NOT NULL DEFAULT now()
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_collection_pix_notif_title_txid
+        ON collection_pix_notifications (title_id, txid);
+
+      CREATE TABLE IF NOT EXISTS santander_pix_batches (
+        id serial PRIMARY KEY,
+        txid text NOT NULL UNIQUE,
+        unit_id integer NOT NULL REFERENCES units(id) ON DELETE CASCADE,
+        client_id integer NOT NULL REFERENCES clients(id) ON DELETE CASCADE,
+        bank_account_id integer REFERENCES bank_accounts(id) ON DELETE SET NULL,
+        title_ids_json jsonb NOT NULL DEFAULT '[]'::jsonb,
+        title_snapshots_json jsonb NOT NULL DEFAULT '[]'::jsonb,
+        expected_total_cents integer NOT NULL DEFAULT 0,
+        paid_cents integer NOT NULL DEFAULT 0,
+        status text NOT NULL DEFAULT 'ATIVA',
+        charge_type text NOT NULL DEFAULT 'cobv',
+        pix_key text NOT NULL DEFAULT '',
+        pix_copia_e_cola text NOT NULL DEFAULT '',
+        pix_location text NOT NULL DEFAULT '',
+        expires_at timestamptz,
+        end_to_end_id text NOT NULL DEFAULT '',
+        payer_name text NOT NULL DEFAULT '',
+        payer_document text NOT NULL DEFAULT '',
+        paid_at timestamptz,
+        payment_source text NOT NULL DEFAULT '',
+        receipt_doc_id integer REFERENCES document_objects(id) ON DELETE SET NULL,
+        allocations_json jsonb NOT NULL DEFAULT '[]'::jsonb,
+        created_by_name text NOT NULL DEFAULT 'Sistema',
+        updated_at timestamptz NOT NULL DEFAULT now(),
+        created_at timestamptz NOT NULL DEFAULT now()
+      );
+    `);
+    pixRuntimeSchemaEnsured = true;
+  } catch (err) {
+    console.warn('[Santander PIX] ensureSantanderPixRuntimeSchema warning:', err);
+  }
+}
+
+function resolveSafeWebhookBaseUrl(candidate?: string | null): string {
+  const candidates = [candidate, process.env.PUBLIC_APP_URL, process.env.APP_URL];
+  for (const raw of candidates) {
+    if (!raw || !raw.trim()) continue;
+    try {
+      const normalized = validateSantanderOverrideUrl(raw.trim());
+      if (normalized.startsWith('https://')) {
+        return normalized;
+      }
+    } catch {
+      // Ignore loopback/HTTP local URLs safely
+    }
+  }
+  return '';
+}
+
+export async function ensureSantanderPixWebhook(params: {
+  bankAccountId: number;
+  titleId?: number | null;
+  publicBaseUrl?: string;
+  actorName: string;
+}) {
+  const loaded = await getOrInitSantanderConfigForAccount(params.bankAccountId);
+  if (!loaded) throw new Error('Conta bancária não encontrada.');
+  const { account, config } = loaded;
+
+  const pixKey = (config.pixKey || account.beneficiaryDocument || '').trim();
+  const safeBase = resolveSafeWebhookBaseUrl(params.publicBaseUrl);
+  const webhookUrl =
+    (config.pixWebhookUrl || '').trim() ||
+    (safeBase ? `${safeBase}/api/santander/webhooks/pix` : '');
+
+  if (webhookUrl && !config.pixWebhookUrl && config.id > 0) {
+    await db
+      .update(bankAccountApiConfigs)
+      .set({ pixWebhookUrl: webhookUrl, updatedAt: new Date() })
+      .where(eq(bankAccountApiConfigs.id, config.id));
+  }
+
+  if (config.executionMode === 'live_mtls' && pixKey && webhookUrl.startsWith('https://')) {
+    const baseUrl = getPixBaseUrl(config);
+    const endpoint = `${baseUrl}/api/v2/webhook/${encodeURIComponent(pixKey)}`;
+    const creds = resolveDecryptedCredentials(config);
+    const agent = buildMtlsAgent(creds);
+    const { accessToken } = await getSantanderAccessToken(config, 'pix');
+
+    const resp = await httpsMtlsRequest({
+      url: endpoint,
+      method: 'PUT',
+      agent,
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+      body: JSON.stringify({ webhookUrl }),
+    });
+
+    const ok = resp.status >= 200 && resp.status < 300;
+    await recordEmissionLog({
+      bankAccountId: account.id,
+      titleId: params.titleId ?? null,
+      apiScope: 'webhook',
+      operation: 'PUT_PIX_WEBHOOK',
+      environment: config.environment,
+      executionMode: config.executionMode,
+      endpoint,
+      httpStatus: resp.status,
+      ok,
+      externalRef: pixKey,
+      requestSummaryJson: { pixKey, webhookUrl },
+      responseSummaryJson: resp.json || { raw: resp.rawText.slice(0, 300) },
+      errorMessage: ok ? '' : `HTTP ${resp.status}: ${resp.rawText.slice(0, 260)}`,
+      createdByName: params.actorName,
+    });
+
+    return {
+      webhookActive: ok,
+      webhookUrl,
+      fallbackActive: true,
+      executionMode: config.executionMode,
+      message: ok
+        ? 'Webhook PIX Santander sincronizado + fallback automático ativo.'
+        : `Webhook Santander retornou HTTP ${resp.status}; fallback automático ativo para garantir baixa.`,
+    };
+  }
+
+  const effectiveUrl = webhookUrl || '/api/santander/webhooks/pix';
+  await recordEmissionLog({
+    bankAccountId: account.id,
+    titleId: params.titleId ?? null,
+    apiScope: 'webhook',
+    operation:
+      config.executionMode === 'homologation_offline'
+        ? 'SYNC_PIX_WEBHOOK_HOMOLOGATION'
+        : 'SYNC_PIX_WEBHOOK_FALLBACK_ACTIVE',
+    environment: config.environment,
+    executionMode: config.executionMode,
+    endpoint: effectiveUrl,
+    httpStatus: 200,
+    ok: true,
+    externalRef: pixKey || String(account.id),
+    requestSummaryJson: { pixKey, webhookUrl: effectiveUrl },
+    responseSummaryJson: { webhookActive: true, fallbackActive: true },
+    createdByName: params.actorName,
+  });
+
+  return {
+    webhookActive: config.executionMode === 'homologation_offline' || Boolean(webhookUrl),
+    webhookUrl: effectiveUrl,
+    fallbackActive: true,
+    executionMode: config.executionMode,
+    message:
+      config.executionMode === 'homologation_offline'
+        ? 'Webhook receptor local + verificação automática por fallback ativos.'
+        : 'Fallback automático ativo (configure URL HTTPS pública na Conta Corrente para push mTLS direto).',
+  };
+}
+
+function formatBrlCents(cents: number): string {
+  return (Number(cents || 0) / 100).toLocaleString('pt-BR', {
+    style: 'currency',
+    currency: 'BRL',
+  });
+}
+
+function formatDateTimePtBr(date: Date): string {
+  return new Intl.DateTimeFormat('pt-BR', {
+    dateStyle: 'short',
+    timeStyle: 'medium',
+    timeZone: 'America/Sao_Paulo',
+  }).format(date);
+}
+
+export function buildPixReceiptPdfBuffer(params: {
+  titleNumber: string;
+  titleCode: string;
+  description: string;
+  dueDate: Date | string | null;
+  paidAt: Date;
+  settledCents: number;
+  clientName: string;
+  clientDocument: string;
+  beneficiaryName: string;
+  beneficiaryDocument: string;
+  bankLabel: string;
+  pixKey: string;
+  txid: string;
+  endToEndId: string;
+  payerName: string;
+  payerDocument: string;
+  sourceLabel: string;
+}): Buffer {
+  const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
+  const margin = 16;
+  const pageWidth = 210;
+  const contentWidth = pageWidth - margin * 2;
+  let y = 18;
+
+  // Cabeçalho executivo
+  doc.setFillColor(15, 23, 42);
+  doc.rect(margin, y, contentWidth, 22, 'F');
+  doc.setTextColor(255, 255, 255);
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(13);
+  doc.text('COMPROVANTE DE RECEBIMENTO PIX', margin + 6, y + 9);
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(9);
+  doc.text('Banco Santander (033) · Conciliacao e Baixa Automatica FinancePro', margin + 6, y + 16);
+
+  y += 30;
+  doc.setFillColor(236, 253, 245);
+  doc.setDrawColor(16, 185, 129);
+  doc.roundedRect(margin, y, contentWidth, 22, 2, 2, 'FD');
+  doc.setTextColor(6, 78, 59);
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(10);
+  doc.text('VALOR RECEBIDO E LIQUIDADO', margin + 6, y + 8);
+  doc.setFontSize(16);
+  doc.text(formatBrlCents(params.settledCents), margin + 6, y + 17);
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(9);
+  doc.text(`Confirmado em: ${formatDateTimePtBr(params.paidAt)}`, pageWidth - margin - 6, y + 15, {
+    align: 'right',
+  });
+
+  y += 30;
+  const drawSection = (title: string, rows: Array<[string, string]>) => {
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(10);
+    doc.setTextColor(15, 23, 42);
+    doc.text(title, margin, y);
+    y += 3;
+    doc.setDrawColor(203, 213, 225);
+    doc.line(margin, y, pageWidth - margin, y);
+    y += 5;
+
+    for (const [label, value] of rows) {
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(8.5);
+      doc.setTextColor(71, 85, 105);
+      doc.text(`${label}:`, margin, y);
+
+      doc.setFont('helvetica', 'normal');
+      doc.setTextColor(15, 23, 42);
+      const wrapped = doc.splitTextToSize(String(value || '—'), contentWidth - 48);
+      doc.text(wrapped, margin + 48, y);
+      y += Math.max(5.5, wrapped.length * 4.5);
+    }
+    y += 4;
+  };
+
+  const dueStr = params.dueDate ? new Date(params.dueDate).toLocaleDateString('pt-BR') : '—';
+  drawSection('DADOS DO TITULO BAIXADO', [
+    ['Numero do Titulo', params.titleNumber || params.titleCode],
+    ['Codigo Interno', params.titleCode || '—'],
+    ['Descricao', params.description || 'Titulo Financeiro'],
+    ['Vencimento Original', dueStr],
+    ['Canal de Baixa', params.sourceLabel],
+  ]);
+
+  drawSection('PAGADOR / CLIENTE DO TITULO', [
+    ['Cliente Vinculado', params.clientName || '—'],
+    ['CPF / CNPJ Cliente', params.clientDocument || '—'],
+    ['Pagador Informado PIX', params.payerName || params.clientName || '—'],
+    ['Documento Pagador', params.payerDocument || params.clientDocument || '—'],
+  ]);
+
+  drawSection('RECEBEDOR E RASTREABILIDADE BACEN PIX', [
+    ['Beneficiario', params.beneficiaryName || 'FinancePro Assessoria'],
+    ['CPF / CNPJ Recebedor', params.beneficiaryDocument || '—'],
+    ['Instituicao / Conta', params.bankLabel || 'Banco Santander (033)'],
+    ['Chave PIX Recebedora', params.pixKey || '—'],
+    ['TXID Cobranca', params.txid || '—'],
+    ['EndToEndId (E2E)', params.endToEndId || 'Nao informado pelo PSP'],
+  ]);
+
+  doc.setDrawColor(226, 232, 240);
+  doc.line(margin, 272, pageWidth - margin, 272);
+  doc.setFontSize(7.5);
+  doc.setTextColor(100, 116, 139);
+  doc.text(
+    `Documento gerado automaticamente pelo FinancePro Assessoria · Anexo oficial do Titulo ${params.titleNumber || params.titleCode}`,
+    margin,
+    278
+  );
+
+  const ab = doc.output('arraybuffer');
+  return Buffer.from(ab);
+}
+
+async function registerIviPixReceiptInClientConversation(params: {
+  title: typeof financialTitles.$inferSelect;
+  client: typeof clients.$inferSelect;
+  settledCents: number;
+  paidAt: Date;
+  txid: string;
+  endToEndId: string;
+  sourceLabel: string;
+  receiptDocId: number | null;
+  receiptFileName: string;
+}) {
+  const { title, client } = params;
+  const externalId = `ivi-pix-receipt-${title.id}-${params.txid || 'pix'}`;
+
+  const [existingMsg] = await db
+    .select()
+    .from(whatsappMessages)
+    .where(eq(whatsappMessages.externalMessageId, externalId))
+    .limit(1);
+
+  if (existingMsg) {
+    return { recorded: false, alreadyRecorded: true, message: existingMsg };
+  }
+
+  const allUnitThreads = await db
+    .select()
+    .from(whatsappThreads)
+    .where(eq(whatsappThreads.unitId, title.unitId))
+    .orderBy(desc(whatsappThreads.updatedAt));
+
+  const clientPhoneRaw = client.whatsapp || client.phone || '';
+  let targetThread =
+    allUnitThreads.find((th) => th.clientId === client.id) ||
+    allUnitThreads.find((th) => clientPhoneRaw && phonesMatchBR(th.contactPhone, clientPhoneRaw)) ||
+    null;
+
+  if (!targetThread) {
+    const normalizedPhone =
+      toPlus55UnmaskedPhone(clientPhoneRaw) || `+55000000${String(client.id).padStart(4, '0')}`;
+    const [createdThread] = await db
+      .insert(whatsappThreads)
+      .values({
+        clientId: client.id,
+        unitId: title.unitId,
+        contactName: client.fullName || title.clientName || `Cliente #${client.id}`,
+        contactPhone: normalizedPhone,
+        provider: 'uazapi',
+        operatorName: 'Ivi IA',
+        department: 'Cobrança',
+        unreadCount: 0,
+        lastMessagePreview: 'Registro automático de recebimento PIX pela Ivi',
+        updatedAt: new Date(),
+      })
+      .returning();
+    targetThread = createdThread;
+  } else if (!targetThread.clientId) {
+    await db
+      .update(whatsappThreads)
+      .set({ clientId: client.id })
+      .where(eq(whatsappThreads.id, targetThread.id));
+  }
+
+  const titleLabel = title.documentNumber || title.titleCode;
+  const brl = formatBrlCents(params.settledCents);
+  const dtStr = formatDateTimePtBr(params.paidAt);
+
+  const bodyLines = [
+    `[Ivi IA · Registro Automático de Recebimento PIX]`,
+    `Pagamento PIX confirmado e título baixado automaticamente no sistema.`,
+    `• Nº Título: ${titleLabel}`,
+    `• Cliente: ${client.fullName || title.clientName}`,
+    `• Valor Recebido: ${brl}`,
+    `• Data/Hora: ${dtStr}`,
+    `• TXID: ${params.txid || '—'}`,
+    ...(params.endToEndId ? [`• EndToEndId: ${params.endToEndId}`] : []),
+    `• Origem da Identificação: ${params.sourceLabel}`,
+    ...(params.receiptFileName ? [`• Comprovante anexado no Título/Bucket: ${params.receiptFileName}`] : []),
+  ];
+  const body = bodyLines.join('\n');
+
+  const [createdMsg] = await db
+    .insert(whatsappMessages)
+    .values({
+      threadId: targetThread.id,
+      externalMessageId: externalId,
+      direction: 'outbound',
+      contentType: params.receiptDocId ? 'document' : 'text',
+      body,
+      attachmentUrl: params.receiptDocId ? `/api/documents/${params.receiptDocId}/download` : null,
+      attachmentName: params.receiptFileName || null,
+      attachmentMimeType: params.receiptDocId ? 'application/pdf' : null,
+      deliveryProvider: 'ivi_pix_receipt',
+      deliveryStatus: 'recorded',
+      deliveryDetail: `${params.sourceLabel} · TXID ${params.txid || 'N/A'}`,
+      operatorName: 'Ivi IA',
+      department: 'Cobrança',
+      senderName: 'Ivi IA',
+      createdAt: params.paidAt,
+    })
+    .returning();
+
+  await db
+    .update(whatsappThreads)
+    .set({
+      lastMessagePreview: `Ivi · PIX ${brl} recebido (Título ${titleLabel})`,
+      updatedAt: new Date(),
+    })
+    .where(eq(whatsappThreads.id, targetThread.id));
+
+  try {
+    const cleanLeadDigits = stripNonDigits(clientPhoneRaw).slice(-8);
+    if (cleanLeadDigits.length >= 8) {
+      const leads = await db
+        .select()
+        .from(prospectionLeads)
+        .where(eq(prospectionLeads.unitId, title.unitId));
+      const matchingLead = leads.find(
+        (l) => stripNonDigits(l.phone).slice(-8) === cleanLeadDigits
+      );
+      if (matchingLead) {
+        const nextTranscript = [
+          ...(Array.isArray(matchingLead.aiTranscript) ? matchingLead.aiTranscript : []),
+          {
+            sender: 'Ivi IA',
+            authorName: 'Ivi IA',
+            text: `Recebimento PIX confirmado para o título ${titleLabel} (${brl}) em ${dtStr}. Comprovante ${params.receiptFileName || 'anexado'}.`,
+            timestamp: new Date().toISOString(),
+            type: 'text' as const,
+            sourceProvider: 'ivi_pix_receipt',
+            externalMessageId: externalId,
+          },
+        ];
+        await db
+          .update(prospectionLeads)
+          .set({ aiTranscript: nextTranscript, lastMessageAt: new Date() })
+          .where(eq(prospectionLeads.id, matchingLead.id));
+      }
+    }
+  } catch (leadErr) {
+    console.warn('[Santander PIX] Erro não bloqueante ao atualizar aiTranscript do lead:', leadErr);
+  }
+
+  return { recorded: true, alreadyRecorded: false, message: createdMsg, threadId: targetThread.id };
+}
+
+export async function settleSantanderPixPayment(params: {
+  titleId: number;
+  settledCents?: number;
+  endToEndId?: string;
+  paidAt?: Date | string;
+  payerName?: string;
+  payerDocument?: string;
+  source: 'webhook' | 'fallback' | 'homologation';
+  actorName: string;
+  actorId?: number | null;
+}) {
+  await ensureSantanderPixRuntimeSchema();
+
+  const [initialTitle] = await db
+    .select()
+    .from(financialTitles)
+    .where(eq(financialTitles.id, params.titleId))
+    .limit(1);
+  if (!initialTitle) throw new Error('Título financeiro não encontrado.');
+
+  const [clientRow] = await db
+    .select()
+    .from(clients)
+    .where(eq(clients.id, initialTitle.clientId))
+    .limit(1);
+  if (!clientRow) throw new Error('Cliente do título não encontrado.');
+
+  const { account, config } = await resolveTargetAccountForEmission(
+    initialTitle.bankAccountId,
+    'pix',
+    initialTitle.unitId
+  );
+
+  const effectivePaidDate =
+    params.paidAt instanceof Date
+      ? params.paidAt
+      : typeof params.paidAt === 'string' && !Number.isNaN(Date.parse(params.paidAt))
+      ? new Date(params.paidAt)
+      : new Date();
+  const effectivePaidIso = effectivePaidDate.toISOString().slice(0, 10);
+  const txid = initialTitle.pixTxid || '';
+  const endToEndId = String(params.endToEndId || '').trim();
+  const sourceLabel =
+    params.source === 'webhook'
+      ? 'Webhook PIX Banco Santander'
+      : params.source === 'fallback'
+      ? 'Verificação Automática Fallback PIX Santander'
+      : 'Homologação PIX Santander';
+
+  const txOutcome = await db.transaction(async (tx) => {
+    const [lockedTitle] = await tx
+      .select()
+      .from(financialTitles)
+      .where(eq(financialTitles.id, params.titleId))
+      .limit(1);
+    if (!lockedTitle) throw new Error('Título não encontrado.');
+
+    const existingSettlements = await tx
+      .select()
+      .from(titleSettlements)
+      .where(eq(titleSettlements.titleId, lockedTitle.id));
+
+    const alreadyPaid =
+      String(lockedTitle.status || '').trim().toUpperCase() === 'PAGO' &&
+      Number(lockedTitle.currentBalanceCents ?? 0) === 0;
+    const hasPixSettlement = existingSettlements.some(
+      (s) =>
+        (txid && (s.history || '').includes(txid)) ||
+        String(s.origin || '').toUpperCase().includes('PIX')
+    );
+
+    const openBal =
+      lockedTitle.currentBalanceCents > 0 ? lockedTitle.currentBalanceCents : lockedTitle.amountCents;
+    const settledCents =
+      params.settledCents && params.settledCents > 0 ? Math.round(params.settledCents) : openBal;
+
+    if (alreadyPaid || hasPixSettlement) {
+      return {
+        settledNow: false,
+        title: lockedTitle,
+        settledCents: existingSettlements[0]?.amountCents || settledCents,
+        movementId: existingSettlements[0]?.movementId ?? null,
+      };
+    }
+
+    let resolvedCatName = 'Recebimento PIX Santander';
+    if (lockedTitle.chartAccountId) {
+      const [catRow] = await tx
+        .select()
+        .from(chartOfAccounts)
+        .where(eq(chartOfAccounts.id, lockedTitle.chartAccountId))
+        .limit(1);
+      if (catRow) resolvedCatName = `${catRow.code} - ${catRow.name}`;
+    }
+
+    const docLabel = lockedTitle.documentNumber || lockedTitle.titleCode;
+    const [createdMov] = await tx
+      .insert(bankMovements)
+      .values({
+        bankAccountId: account.id,
+        movementType: 'CREDITO',
+        amountCents: settledCents,
+        description: `Recebimento PIX ${account.bankName} - ${docLabel} (${clientRow.fullName})`,
+        documentNumber: docLabel,
+        movementDate: effectivePaidDate,
+        categoryId: lockedTitle.chartAccountId ?? null,
+        categoryName: resolvedCatName,
+        origin: 'BAIXA_RECEBER',
+        status: 'CONCILIADO',
+        reconciled: true,
+        reconciliationDate: effectivePaidIso,
+        compensationDate: effectivePaidIso,
+        titleId: lockedTitle.id,
+        titleSource: 'RECEBER',
+        unitId: lockedTitle.unitId,
+      })
+      .returning();
+
+    await tx
+      .update(bankAccounts)
+      .set({ currentBalanceCents: sql`${bankAccounts.currentBalanceCents} + ${settledCents}` })
+      .where(eq(bankAccounts.id, account.id));
+
+    const interestExtra = Math.max(0, settledCents - openBal);
+    await tx.insert(titleSettlements).values({
+      titleId: lockedTitle.id,
+      settlementDate: effectivePaidDate,
+      principalCents: Math.min(openBal, settledCents),
+      interestCents: interestExtra,
+      fineCents: 0,
+      discountCents: 0,
+      amountCents: settledCents,
+      origin: 'PIX AUTOMATICO SANTANDER',
+      paymentMethod: 'PIX Santander',
+      history: `${sourceLabel}${txid ? ` [PIX-TXID:${txid}]` : ''}${endToEndId ? ` [E2E:${endToEndId}]` : ''}`,
+      bankAccountId: account.id,
+      movementId: createdMov.id,
+      batchUuid: crypto.randomUUID(),
+      createdByName: params.actorName,
+    });
+
+    const prevRaw =
+      lockedTitle.santanderRawJson && typeof lockedTitle.santanderRawJson === 'object'
+        ? lockedTitle.santanderRawJson
+        : {};
+
+    const [updatedTitle] = await tx
+      .update(financialTitles)
+      .set({
+        currentBalanceCents: 0,
+        status: 'PAGO',
+        pixStatus: 'CONCLUIDA',
+        paidAt: effectivePaidDate,
+        bankAccountId: account.id,
+        collectorId: params.actorId ?? lockedTitle.collectorId,
+        santanderRawJson: {
+          ...prevRaw,
+          endToEndId: endToEndId || undefined,
+          payerName: params.payerName || undefined,
+          payerDocument: params.payerDocument || undefined,
+          settledSource: params.source,
+          settledAt: effectivePaidDate.toISOString(),
+        },
+        updatedAt: new Date(),
+      })
+      .where(eq(financialTitles.id, lockedTitle.id))
+      .returning();
+
+    await tx
+      .update(collectionCases)
+      .set({ status: 'pago' })
+      .where(eq(collectionCases.titleId, lockedTitle.id));
+
+    await tx.insert(auditLogs).values({
+      userId: params.actorId ?? null,
+      userName: params.actorName,
+      action: 'SANTANDER_PIX_AUTO_SETTLE',
+      entityType: 'CONTAS_RECEBER',
+      entityId: String(lockedTitle.id),
+      details: {
+        source: params.source,
+        txid,
+        endToEndId,
+        settledCents,
+        bankAccountId: account.id,
+        movementId: createdMov.id,
+      },
+      unitId: lockedTitle.unitId,
+    });
+
+    return {
+      settledNow: true,
+      title: updatedTitle,
+      settledCents,
+      movementId: createdMov.id,
+    };
+  });
+
+  // Gerar e anexar Comprovante PDF oficial no Bucket da Invicta (se ainda não existir)
+  let receiptDoc: typeof documentObjects.$inferSelect | null = null;
+  if (txOutcome.title.receiptDocId) {
+    const [existingDoc] = await db
+      .select()
+      .from(documentObjects)
+      .where(eq(documentObjects.id, txOutcome.title.receiptDocId))
+      .limit(1);
+    if (existingDoc && !existingDoc.deletedAt) {
+      receiptDoc = existingDoc;
+    }
+  }
+
+  let finalTitle = txOutcome.title;
+  if (!receiptDoc) {
+    const docNumClean = sanitizeFileName(finalTitle.documentNumber || finalTitle.titleCode || String(finalTitle.id));
+    const fileName = `Comprovante_PIX_${docNumClean}_${effectivePaidIso}.pdf`;
+    const pdfBuf = buildPixReceiptPdfBuffer({
+      titleNumber: finalTitle.documentNumber || finalTitle.titleCode,
+      titleCode: finalTitle.titleCode,
+      description: finalTitle.description || '',
+      dueDate: finalTitle.dueDate,
+      paidAt: effectivePaidDate,
+      settledCents: txOutcome.settledCents,
+      clientName: clientRow.fullName,
+      clientDocument: clientRow.cpfCnpj,
+      beneficiaryName: account.beneficiaryName || 'FinancePro Assessoria',
+      beneficiaryDocument: account.beneficiaryDocument || '',
+      bankLabel: `${account.bankName} · Ag ${account.agency || '—'} / CC ${account.accountNumber || '—'}`,
+      pixKey: config.pixKey || account.beneficiaryDocument || '',
+      txid,
+      endToEndId,
+      payerName: params.payerName || clientRow.fullName,
+      payerDocument: params.payerDocument || clientRow.cpfCnpj,
+      sourceLabel,
+    });
+
+    const folderPath = `bucketdainvicta/U${finalTitle.unitId}/C${finalTitle.clientId}/COMPROVANTES`;
+    const uploaded = await putBucketObject(pdfBuf, {
+      folderPath,
+      mimeType: 'application/pdf',
+      originalName: fileName,
+    });
+
+    const [createdDoc] = await db
+      .insert(documentObjects)
+      .values({
+        unitId: finalTitle.unitId,
+        clientId: finalTitle.clientId,
+        admissionId: finalTitle.admissionId,
+        folderPath,
+        fileName,
+        mimeType: 'application/pdf',
+        sizeBytes: uploaded.sizeBytes,
+        sha256Hash: uploaded.sha256Hash,
+        storageUri: uploaded.storageUri,
+        docCategory: 'comprovante',
+        uploadedBy: params.actorName || 'PIX Santander Automático',
+      })
+      .returning();
+
+    receiptDoc = createdDoc;
+
+    const [linkedTitle] = await db
+      .update(financialTitles)
+      .set({ receiptDocId: receiptDoc.id, updatedAt: new Date() })
+      .where(eq(financialTitles.id, finalTitle.id))
+      .returning();
+    if (linkedTitle) finalTitle = linkedTitle;
+  }
+
+  if (txOutcome.settledNow) {
+    await recordEmissionLog({
+      bankAccountId: account.id,
+      titleId: finalTitle.id,
+      apiScope: params.source === 'webhook' ? 'webhook' : 'pix',
+      operation:
+        params.source === 'webhook'
+          ? 'WEBHOOK_PIX_LIQUIDACAO'
+          : params.source === 'fallback'
+          ? 'FALLBACK_PIX_LIQUIDACAO'
+          : 'HOMOLOGATION_PIX_LIQUIDACAO',
+      environment: config.environment,
+      executionMode: config.executionMode,
+      endpoint: params.source === 'webhook' ? '/api/santander/webhooks/pix' : 'fallback://pix-poll',
+      httpStatus: 200,
+      ok: true,
+      externalRef: txid || String(finalTitle.id),
+      requestSummaryJson: { txid, endToEndId, source: params.source },
+      responseSummaryJson: {
+        titleId: finalTitle.id,
+        settledCents: txOutcome.settledCents,
+        receiptDocId: receiptDoc.id,
+      },
+      createdByName: params.actorName,
+    });
+  }
+
+  // Ivi registra automaticamente na conversa do cliente (idempotente)
+  const iviResult = await registerIviPixReceiptInClientConversation({
+    title: finalTitle,
+    client: clientRow,
+    settledCents: txOutcome.settledCents,
+    paidAt: effectivePaidDate,
+    txid,
+    endToEndId,
+    sourceLabel,
+    receiptDocId: receiptDoc?.id ?? null,
+    receiptFileName: receiptDoc?.fileName || '',
+  });
+
+  // Persistir notificação para o banner do grupo de Cobrança Operacional (idempotente por titleId + txid)
+  let notification: typeof collectionPixNotifications.$inferSelect | null = null;
+  const [existingNotif] = await db
+    .select()
+    .from(collectionPixNotifications)
+    .where(
+      and(
+        eq(collectionPixNotifications.titleId, finalTitle.id),
+        eq(collectionPixNotifications.txid, txid)
+      )
+    )
+    .limit(1);
+
+  if (existingNotif) {
+    notification = existingNotif;
+  } else {
+    const [insertedNotif] = await db
+      .insert(collectionPixNotifications)
+      .values({
+        titleId: finalTitle.id,
+        titleNumber: finalTitle.documentNumber || finalTitle.titleCode,
+        clientId: finalTitle.clientId,
+        clientName: clientRow.fullName || finalTitle.clientName || 'Cliente',
+        unitId: finalTitle.unitId,
+        amountCents: txOutcome.settledCents,
+        txid,
+        endToEndId,
+        payerName: params.payerName || clientRow.fullName || '',
+        payerDocument: params.payerDocument || clientRow.cpfCnpj || '',
+        receiptDocId: receiptDoc?.id ?? null,
+        receiptFileName: receiptDoc?.fileName || '',
+        source: params.source,
+        dismissedByUserIds: [],
+      })
+      .onConflictDoNothing()
+      .returning();
+    notification = insertedNotif || null;
+  }
+
+  return {
+    settled: txOutcome.settledNow,
+    alreadySettled: !txOutcome.settledNow,
+    title: finalTitle,
+    client: clientRow,
+    account,
+    receiptDoc,
+    iviMessage: iviResult.message,
+    iviRecorded: iviResult.recorded,
+    notification,
+    settledCents: txOutcome.settledCents,
+    endToEndId,
+    source: params.source,
+    actorName: params.actorName,
+  };
+}
+
+export async function verifyAndPollPixTitleFallback(params: {
+  titleId: number;
+  simulateHomologationPaid?: boolean;
+  actorName: string;
+  actorId?: number | null;
+}) {
+  const [title] = await db
+    .select()
+    .from(financialTitles)
+    .where(eq(financialTitles.id, params.titleId))
+    .limit(1);
+  if (!title) throw new Error('Título financeiro não encontrado.');
+
+  const stUpper = String(title.status || '').trim().toUpperCase();
+  if (stUpper === 'PAGO' && title.receiptDocId) {
+    return {
+      settled: false,
+      alreadyPaid: true,
+      title,
+      message: 'Título já liquidado e com comprovante anexado.',
+    };
+  }
+
+  const { config } = await resolveTargetAccountForEmission(title.bankAccountId, 'pix', title.unitId);
+
+  if (isStatusLiquidated(title.pixStatus)) {
+    const res = await settleSantanderPixPayment({
+      titleId: title.id,
+      source: 'fallback',
+      actorName: params.actorName,
+      actorId: params.actorId,
+    });
+    return { ...res, alreadyPaid: res.alreadySettled, message: 'PIX identificado e título baixado com comprovante.' };
+  }
+
+  if (config.executionMode === 'live_mtls' && title.pixTxid) {
+    const consulted = await consultSantanderTitleStatus({
+      titleId: title.id,
+      actorName: params.actorName,
+    });
+    const pixRemote = consulted.summary.pixRemote as Record<string, unknown> | undefined;
+    if (pixRemote) {
+      const remotePixStatus = String(pixRemote.status || consulted.title.pixStatus || '');
+      const pixArr = Array.isArray(pixRemote.pix)
+        ? (pixRemote.pix as Array<{
+            valor?: string;
+            horario?: string;
+            endToEndId?: string;
+            pagador?: { nome?: string; cpf?: string; cnpj?: string };
+          }>)
+        : [];
+      if (isStatusLiquidated(remotePixStatus) || pixArr.length > 0) {
+        const firstPix = pixArr[0];
+        const pixValNum = Number(firstPix?.valor || 0);
+        const settledCents = Number.isFinite(pixValNum) && pixValNum > 0 ? Math.round(pixValNum * 100) : undefined;
+        const res = await settleSantanderPixPayment({
+          titleId: title.id,
+          settledCents,
+          endToEndId: firstPix?.endToEndId,
+          paidAt: firstPix?.horario,
+          payerName: firstPix?.pagador?.nome,
+          payerDocument: firstPix?.pagador?.cpf || firstPix?.pagador?.cnpj,
+          source: 'fallback',
+          actorName: params.actorName,
+          actorId: params.actorId,
+        });
+        return {
+          ...res,
+          alreadyPaid: res.alreadySettled,
+          message: 'Pagamento PIX identificado via Fallback Santander e título baixado com comprovante!',
+        };
+      }
+    }
+    return {
+      settled: false,
+      alreadyPaid: false,
+      title: consulted.title,
+      pixStatus: consulted.title.pixStatus || 'ATIVA',
+      executionMode: config.executionMode,
+      message: 'PIX consultado na API Santander — ainda aguardando pagamento pelo pagador.',
+    };
+  }
+
+  if (config.executionMode === 'homologation_offline' && params.simulateHomologationPaid) {
+    if (!title.pixTxid) {
+      await emitSantanderPixForTitle({
+        titleId: title.id,
+        bankAccountId: title.bankAccountId,
+        actorName: params.actorName,
+      });
+    }
+    const res = await settleSantanderPixPayment({
+      titleId: title.id,
+      source: 'homologation',
+      actorName: params.actorName,
+      actorId: params.actorId,
+    });
+    return {
+      ...res,
+      alreadyPaid: res.alreadySettled,
+      message: 'Recebimento PIX homologado: título baixado, comprovante anexado e Ivi notificada!',
+    };
+  }
+
+  return {
+    settled: false,
+    alreadyPaid: false,
+    title,
+    pixStatus: title.pixStatus || 'ATIVA',
+    executionMode: config.executionMode,
+    message:
+      config.executionMode === 'homologation_offline'
+        ? 'Modo Homologação: aguardando evento Webhook PIX ou confirmação de pagamento.'
+        : 'Título sem TXID PIX emitido para consulta fallback.',
+  };
+}
+
+let pixFallbackPollRunning = false;
+
+export async function pollPendingSantanderPixTitles(params?: {
+  allowedUnitIds?: number[] | null;
+  actorName?: string;
+  actorId?: number | null;
+  onSettled?: (settlementResult: Awaited<ReturnType<typeof settleSantanderPixPayment>>) => void;
+  onBatchResult?: (batchResult: PixBatchSettlementResult) => void;
+}) {
+  if (pixFallbackPollRunning) {
+    return { checkedCount: 0, settledCount: 0, skippedConcurrent: true, settledTitles: [] as number[] };
+  }
+  pixFallbackPollRunning = true;
+  try {
+    await ensureSantanderPixRuntimeSchema();
+    const candidates = await db
+      .select()
+      .from(financialTitles)
+      .where(
+        and(
+          eq(financialTitles.scope, 'RECEBER'),
+          notInArray(financialTitles.status, ['CANCELADO', 'AGRUPADO', 'FATURA_GERADA', 'DEVOLUCAO_VINCULADA'])
+        )
+      );
+
+    const openPixTitles = candidates.filter((t) => {
+      if (params?.allowedUnitIds && !params.allowedUnitIds.includes(t.unitId)) return false;
+      if (!t.pixTxid) return false;
+      const st = String(t.status || '').trim().toUpperCase();
+      if (st === 'PAGO' && t.receiptDocId) return false;
+      return true;
+    });
+
+    const activeBatches = await db
+      .select()
+      .from(santanderPixBatches)
+      .where(eq(santanderPixBatches.status, 'ATIVA'));
+    const permittedBatches = activeBatches.filter(
+      (b) => !params?.allowedUnitIds || params.allowedUnitIds.includes(b.unitId)
+    );
+
+    if (openPixTitles.length === 0 && permittedBatches.length === 0) {
+      return { checkedCount: 0, settledCount: 0, settledTitles: [] as number[] };
+    }
+
+    const configs = await db.select().from(bankAccountApiConfigs);
+    const cfgByAcc = new Map(configs.map((c) => [c.bankAccountId, c]));
+    const settledTitles: number[] = [];
+
+    for (const batch of permittedBatches) {
+      const cfg = batch.bankAccountId ? cfgByAcc.get(batch.bankAccountId) : undefined;
+      if (cfg?.executionMode !== 'live_mtls') continue;
+      try {
+        const res = await verifyAndPollPixBatchFallback({
+          batchId: batch.id,
+          actorName: params?.actorName || 'Fallback PIX Santander (Lote)',
+          actorId: params?.actorId ?? null,
+        });
+        if (res.settled || res.requiresManualAllocation) {
+          if (res.settled) {
+            for (const tid of batch.titleIdsJson || []) settledTitles.push(tid);
+          }
+          params?.onBatchResult?.(res);
+        }
+      } catch (err) {
+        console.warn(`[Santander PIX Fallback] Erro ao consultar lote PIX #${batch.id}:`, err);
+      }
+    }
+
+    for (const t of openPixTitles) {
+      const cfg = t.bankAccountId ? cfgByAcc.get(t.bankAccountId) : undefined;
+      const needsCheck = isStatusLiquidated(t.pixStatus) || cfg?.executionMode === 'live_mtls';
+      if (!needsCheck) continue;
+
+      try {
+        const res = await verifyAndPollPixTitleFallback({
+          titleId: t.id,
+          actorName: params?.actorName || 'Fallback PIX Santander',
+          actorId: params?.actorId ?? null,
+        });
+        if ('settled' in res && res.settled && 'notification' in res) {
+          settledTitles.push(t.id);
+          params?.onSettled?.(res as Awaited<ReturnType<typeof settleSantanderPixPayment>>);
+        }
+      } catch (err) {
+        console.warn(`[Santander PIX Fallback] Erro ao consultar título #${t.id}:`, err);
+      }
+    }
+
+    return {
+      checkedCount: openPixTitles.length + permittedBatches.length,
+      settledCount: settledTitles.length,
+      settledTitles,
+    };
+  } finally {
+    pixFallbackPollRunning = false;
+  }
+}
+
+export function startSantanderPixFallbackPoller(
+  broadcast: (event: string, payload: unknown) => void,
+  onSettledBroadcast?: (res: Awaited<ReturnType<typeof settleSantanderPixPayment>>) => void,
+  onBatchBroadcast?: (res: PixBatchSettlementResult) => void
+) {
+  const runCycle = async () => {
+    try {
+      await pollPendingSantanderPixTitles({
+        actorName: 'Fallback PIX Santander (Agendado)',
+        onBatchResult: (batchRes) => {
+          if (onBatchBroadcast) {
+            onBatchBroadcast(batchRes);
+          } else if (batchRes.requiresManualAllocation) {
+            broadcast('collection:pix_allocation_required', {
+              batchId: batchRes.batch.id,
+              txid: batchRes.batch.txid,
+              clientId: batchRes.batch.clientId,
+              clientName: batchRes.client.fullName,
+              unitId: batchRes.batch.unitId,
+              expectedTotalCents: batchRes.expectedTotalCents,
+              paidCents: batchRes.paidCents,
+              shortfallCents: Math.max(0, batchRes.expectedTotalCents - batchRes.paidCents),
+              titleIds: batchRes.batch.titleIdsJson,
+              createdAt: new Date().toISOString(),
+            });
+          } else if (batchRes.settled && batchRes.notification) {
+            broadcast('finance_updated', {
+              entity: 'financial_title',
+              id: batchRes.notification.titleId,
+              unitId: batchRes.batch.unitId,
+            });
+            broadcast('collection:pix_received', {
+              id: batchRes.notification.id,
+              notificationId: batchRes.notification.id,
+              titleId: batchRes.notification.titleId,
+              titleNumber: batchRes.notification.titleNumber,
+              clientId: batchRes.batch.clientId,
+              clientName: batchRes.client.fullName,
+              amountCents: batchRes.paidCents,
+              txid: batchRes.batch.txid,
+              endToEndId: batchRes.endToEndId || '',
+              receiptDocId: batchRes.receiptDoc?.id ?? null,
+              receiptFileName: batchRes.receiptDoc?.fileName || '',
+              source: batchRes.source,
+              unitId: batchRes.batch.unitId,
+              targetGroup: 'collection_operational',
+              createdAt: new Date().toISOString(),
+            });
+          }
+        },
+        onSettled: (res) => {
+          if (onSettledBroadcast) {
+            onSettledBroadcast(res);
+          } else {
+            broadcast('finance_updated', { entity: 'financial_title', id: res.title.id, unitId: res.title.unitId });
+            broadcast('collection:pix_received', {
+              id: res.notification?.id ?? undefined,
+              notificationId: res.notification?.id ?? null,
+              titleId: res.title.id,
+              titleNumber: res.title.documentNumber || res.title.titleCode,
+              clientId: res.title.clientId,
+              clientName: res.client.fullName || res.title.clientName || 'Cliente',
+              amountCents: res.settledCents,
+              txid: res.title.pixTxid || '',
+              endToEndId: res.endToEndId || '',
+              receiptDocId: res.receiptDoc?.id ?? res.title.receiptDocId ?? null,
+              receiptFileName: res.receiptDoc?.fileName || '',
+              source: res.source,
+              unitId: res.title.unitId,
+              targetGroup: 'collection_operational',
+              createdAt: new Date().toISOString(),
+            });
+          }
+        },
+      });
+    } catch (err) {
+      console.warn('[Santander PIX Fallback] Falha no ciclo de polling:', err);
+    }
+  };
+
+  setTimeout(() => void runCycle(), 15_000);
+  setInterval(() => void runCycle(), 45_000);
+}
+
+// =============================================================================
+// Multi-Title Combined PIX Batch Emission & Partial Payment Manual Allocation
+// =============================================================================
+
+export interface PixBatchSettlementResult {
+  settled: boolean;
+  alreadySettled?: boolean;
+  requiresManualAllocation: boolean;
+  batch: typeof santanderPixBatches.$inferSelect;
+  client: typeof clients.$inferSelect;
+  titles: Array<typeof financialTitles.$inferSelect>;
+  account: typeof bankAccounts.$inferSelect | null;
+  expectedTotalCents: number;
+  paidCents: number;
+  endToEndId?: string;
+  receiptDoc?: typeof documentObjects.$inferSelect | null;
+  iviMessage?: typeof whatsappMessages.$inferSelect | null;
+  iviRecorded?: boolean;
+  notification?: typeof collectionPixNotifications.$inferSelect | null;
+  source: 'webhook' | 'fallback' | 'homologation' | 'manual_allocation';
+  actorName: string;
+}
+
+async function registerIviPixBatchReceiptInClientConversation(params: {
+  batch: typeof santanderPixBatches.$inferSelect;
+  client: typeof clients.$inferSelect;
+  titles: Array<typeof financialTitles.$inferSelect>;
+  allocations: Array<{ titleId: number; amountCents: number; remainingCents: number; status: string }>;
+  paidCents: number;
+  paidAt: Date;
+  sourceLabel: string;
+  receiptDocId: number | null;
+  receiptFileName: string;
+  isManualAllocation?: boolean;
+}) {
+  const { batch, client, titles, allocations } = params;
+  const externalId = `ivi-pix-batch-receipt-${batch.id}-${batch.txid}`;
+
+  const [existingMsg] = await db
+    .select()
+    .from(whatsappMessages)
+    .where(eq(whatsappMessages.externalMessageId, externalId))
+    .limit(1);
+
+  if (existingMsg) {
+    return { recorded: false, alreadyRecorded: true, message: existingMsg };
+  }
+
+  const allUnitThreads = await db
+    .select()
+    .from(whatsappThreads)
+    .where(eq(whatsappThreads.unitId, batch.unitId))
+    .orderBy(desc(whatsappThreads.updatedAt));
+
+  const clientPhoneRaw = client.whatsapp || client.phone || '';
+  let targetThread =
+    allUnitThreads.find((th) => th.clientId === client.id) ||
+    allUnitThreads.find((th) => clientPhoneRaw && phonesMatchBR(th.contactPhone, clientPhoneRaw)) ||
+    null;
+
+  if (!targetThread) {
+    const normalizedPhone =
+      toPlus55UnmaskedPhone(clientPhoneRaw) || `+55000000${String(client.id).padStart(4, '0')}`;
+    const [createdThread] = await db
+      .insert(whatsappThreads)
+      .values({
+        clientId: client.id,
+        unitId: batch.unitId,
+        contactName: client.fullName || `Cliente #${client.id}`,
+        contactPhone: normalizedPhone,
+        provider: 'uazapi',
+        operatorName: 'Ivi IA',
+        department: 'Cobrança',
+        unreadCount: 0,
+        lastMessagePreview: 'Registro automático de recebimento PIX pela Ivi',
+        updatedAt: new Date(),
+      })
+      .returning();
+    targetThread = createdThread;
+  } else if (!targetThread.clientId) {
+    await db
+      .update(whatsappThreads)
+      .set({ clientId: client.id })
+      .where(eq(whatsappThreads.id, targetThread.id));
+  }
+
+  const titleById = new Map(titles.map((t) => [t.id, t]));
+  const brl = formatBrlCents(params.paidCents);
+  const dtStr = formatDateTimePtBr(params.paidAt);
+
+  const allocLines = allocations
+    .filter((a) => a.amountCents > 0)
+    .map((a) => {
+      const t = titleById.get(a.titleId);
+      const label = t ? t.documentNumber || t.titleCode : `#${a.titleId}`;
+      const remStr =
+        a.remainingCents > 0 ? ` (Saldo restante: ${formatBrlCents(a.remainingCents)})` : ' (Quitado)';
+      return `  - Título ${label}: ${formatBrlCents(a.amountCents)}${remStr}`;
+    });
+
+  const bodyLines = [
+    params.isManualAllocation
+      ? `[Ivi IA · Registro de Recebimento PIX com Associação Manual]`
+      : `[Ivi IA · Registro Automático de Recebimento PIX (Múltiplos Títulos)]`,
+    `Pagamento PIX confirmado no sistema.`,
+    `• Cliente: ${client.fullName}`,
+    `• Valor Total Recebido: ${brl}`,
+    ...(allocLines.length > 0 ? [`• Rateio Aplicado:`, ...allocLines] : []),
+    `• Data/Hora: ${dtStr}`,
+    `• TXID: ${batch.txid}`,
+    ...(batch.endToEndId ? [`• EndToEndId: ${batch.endToEndId}`] : []),
+    `• Origem: ${params.sourceLabel}`,
+    ...(params.receiptFileName ? [`• Comprovante anexado no Bucket: ${params.receiptFileName}`] : []),
+  ];
+
+  const [createdMsg] = await db
+    .insert(whatsappMessages)
+    .values({
+      threadId: targetThread.id,
+      externalMessageId: externalId,
+      direction: 'outbound',
+      contentType: params.receiptDocId ? 'document' : 'text',
+      body: bodyLines.join('\n'),
+      attachmentUrl: params.receiptDocId ? `/api/documents/${params.receiptDocId}/download` : null,
+      attachmentName: params.receiptFileName || null,
+      attachmentMimeType: params.receiptDocId ? 'application/pdf' : null,
+      deliveryProvider: 'ivi_pix_receipt',
+      deliveryStatus: 'recorded',
+      deliveryDetail: `${params.sourceLabel} · TXID ${batch.txid}`,
+      operatorName: 'Ivi IA',
+      department: 'Cobrança',
+      senderName: 'Ivi IA',
+      createdAt: params.paidAt,
+    })
+    .returning();
+
+  await db
+    .update(whatsappThreads)
+    .set({
+      lastMessagePreview: `Ivi · PIX ${brl} recebido (${titles.length} título(s))`,
+      updatedAt: new Date(),
+    })
+    .where(eq(whatsappThreads.id, targetThread.id));
+
+  return { recorded: true, alreadyRecorded: false, message: createdMsg, threadId: targetThread.id };
+}
+
+export async function emitSantanderPixBatchForTitles(params: {
+  titleIds: number[];
+  bankAccountId?: number | null;
+  chargeType?: 'cob' | 'cobv';
+  expirationSeconds?: number;
+  publicBaseUrl?: string;
+  actorName: string;
+}) {
+  await ensureSantanderPixRuntimeSchema();
+  const uniqueIds = Array.from(new Set(params.titleIds.filter((n) => Number.isInteger(n) && n > 0)));
+  if (uniqueIds.length === 0) {
+    throw new Error('Selecione ao menos 1 título em aberto para gerar o PIX.');
+  }
+
+  const matchedTitles = await db
+    .select()
+    .from(financialTitles)
+    .where(inArray(financialTitles.id, uniqueIds));
+  if (matchedTitles.length !== uniqueIds.length) {
+    throw new Error('Um ou mais títulos selecionados não foram encontrados.');
+  }
+
+  const clientIds = new Set(matchedTitles.map((t) => t.clientId));
+  const unitIds = new Set(matchedTitles.map((t) => t.unitId));
+  if (clientIds.size !== 1 || unitIds.size !== 1) {
+    throw new Error('Selecione títulos pertencentes ao mesmo cliente e unidade.');
+  }
+
+  for (const t of matchedTitles) {
+    if (String(t.scope).toUpperCase() === 'PAGAR') {
+      throw new Error('Emissão PIX disponível apenas para Contas a Receber.');
+    }
+    const st = String(t.status || '').trim().toUpperCase();
+    if (['PAGO', 'CANCELADO', 'AGRUPADO', 'FATURA_GERADA'].includes(st)) {
+      throw new Error(
+        `O título ${t.documentNumber || t.titleCode} está com status "${t.status}" e não pode compor cobrança PIX.`
+      );
+    }
+  }
+
+  const orderedTitles = [...matchedTitles].sort((a, b) =>
+    String(a.dueDate || '').localeCompare(String(b.dueDate || ''))
+  );
+  const snapshots: SantanderPixBatchTitleSnapshot[] = orderedTitles.map((t) => ({
+    titleId: t.id,
+    documentNumber: t.documentNumber || t.titleCode,
+    titleCode: t.titleCode,
+    description: t.description || '',
+    dueDate: new Date(t.dueDate).toISOString(),
+    expectedCents: t.currentBalanceCents > 0 ? t.currentBalanceCents : t.amountCents,
+  }));
+  const expectedTotalCents = snapshots.reduce((acc, s) => acc + Math.max(0, s.expectedCents), 0);
+  if (expectedTotalCents <= 0) {
+    throw new Error('O somatório dos saldos dos títulos selecionados precisa ser maior que R$ 0,00.');
+  }
+
+  const firstTitle = orderedTitles[0];
+  const [clientRow] = await db.select().from(clients).where(eq(clients.id, firstTitle.clientId)).limit(1);
+  if (!clientRow) throw new Error('Cliente pagador não encontrado.');
+  const [unitRow] = await db.select().from(units).where(eq(units.id, firstTitle.unitId)).limit(1);
+
+  const { account, config } = await resolveTargetAccountForEmission(
+    params.bankAccountId ?? firstTitle.bankAccountId,
+    'pix',
+    firstTitle.unitId
+  );
+  if (!config.pixEnabled) {
+    throw new Error(`Emissão de PIX desabilitada na configuração da conta "${account.bankName}".`);
+  }
+  const pixKey = (config.pixKey || '').trim();
+  if (!pixKey && config.executionMode === 'live_mtls') {
+    throw new Error('Chave PIX (pixKey) do recebedor não configurada na Conta Corrente.');
+  }
+  const effectivePixKey = pixKey || account.beneficiaryDocument || '90400888000142';
+  const effectiveChargeType: 'cob' | 'cobv' =
+    params.chargeType || (config.pixDefaultChargeType === 'cob' ? 'cob' : 'cobv');
+
+  const txid = generatePixTxid('FPB');
+  const originalStr = (expectedTotalCents / 100).toFixed(2);
+  const payerDigits = stripNonDigits(clientRow.cpfCnpj);
+  const isCnpj = payerDigits.length > 11;
+  const devedor: Record<string, string> = {
+    nome: removeAccentsUpper(clientRow.fullName, 100) || 'PAGADOR',
+    ...(isCnpj
+      ? { cnpj: payerDigits.padStart(14, '0').slice(-14) }
+      : { cpf: payerDigits.padStart(11, '0').slice(-11) }),
+  };
+
+  const docsSummary = snapshots
+    .slice(0, 4)
+    .map((s) => s.documentNumber)
+    .join(', ');
+  const solicitacaoPagador = `Titulos: ${docsSummary}${snapshots.length > 4 ? ` +${snapshots.length - 4}` : ''}`.slice(
+    0,
+    140
+  );
+
+  let payload: Record<string, unknown>;
+  let expiresAt: Date;
+  if (effectiveChargeType === 'cob') {
+    const expSec = Math.max(60, params.expirationSeconds || config.pixExpirationSeconds || 3600);
+    expiresAt = new Date(Date.now() + expSec * 1000);
+    payload = {
+      calendario: { expiracao: expSec },
+      devedor,
+      valor: { original: originalStr },
+      chave: effectivePixKey,
+      solicitacaoPagador,
+    };
+  } else {
+    const earliestDue = new Date(firstTitle.dueDate);
+    const dueIso = earliestDue.toISOString().slice(0, 10);
+    const valDays = Math.max(0, config.pixValidityDaysAfterDue ?? 30);
+    expiresAt = new Date(earliestDue.getTime() + valDays * 86400000);
+    payload = {
+      calendario: {
+        dataVencimento: dueIso,
+        validadeAposVencimento: valDays,
+      },
+      devedor: {
+        ...devedor,
+        logradouro: removeAccentsUpper(
+          [clientRow.address, clientRow.addressNumber].filter(Boolean).join(', ') || 'RUA PRINCIPAL',
+          100
+        ),
+        cidade: removeAccentsUpper(clientRow.city || unitRow?.city || 'RECIFE', 50),
+        uf: removeAccentsUpper(clientRow.state || unitRow?.state || 'PE', 2),
+        cep: stripNonDigits(clientRow.zipCode || '50010000').padStart(8, '0').slice(0, 8),
+      },
+      valor: { original: originalStr },
+      chave: effectivePixKey,
+      solicitacaoPagador,
+    };
+  }
+
+  const baseUrl = getPixBaseUrl(config);
+  const endpoint = `${baseUrl}/api/v2/${effectiveChargeType}/${txid}`;
+
+  let pixCopiaECola = '';
+  let pixLocation = '';
+
+  if (config.executionMode === 'homologation_offline') {
+    pixCopiaECola = buildEmvPixCopiaECola({
+      pixKey: effectivePixKey,
+      merchantName: account.beneficiaryName || unitRow?.legalName || 'FINANCEPRO ASSESSORIA',
+      merchantCity: config.pixBeneficiaryCity || unitRow?.city || 'RECIFE',
+      amountCents: expectedTotalCents,
+      txid,
+      description: docsSummary.slice(0, 40),
+    });
+    pixLocation = `pix.santander.com.br/qr/v2/${txid.toLowerCase()}`;
+
+    await recordEmissionLog({
+      bankAccountId: account.id,
+      titleId: firstTitle.id,
+      apiScope: 'pix',
+      operation: `PUT_${effectiveChargeType.toUpperCase()}_BATCH_HOMOLOGATION`,
+      environment: config.environment,
+      executionMode: config.executionMode,
+      endpoint,
+      httpStatus: 201,
+      ok: true,
+      externalRef: txid,
+      requestSummaryJson: { txid, titleIds: orderedTitles.map((t) => t.id), expectedTotalCents },
+      responseSummaryJson: { txid, pixLocation, count: orderedTitles.length },
+      createdByName: params.actorName,
+    });
+  } else {
+    const creds = resolveDecryptedCredentials(config);
+    const agent = buildMtlsAgent(creds);
+    const { accessToken } = await getSantanderAccessToken(config, 'pix');
+
+    const resp = await httpsMtlsRequest({
+      url: endpoint,
+      method: 'PUT',
+      agent,
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+      body: JSON.stringify(payload),
+    });
+
+    const ok = resp.status >= 200 && resp.status < 300;
+    await recordEmissionLog({
+      bankAccountId: account.id,
+      titleId: firstTitle.id,
+      apiScope: 'pix',
+      operation: `PUT_${effectiveChargeType.toUpperCase()}_BATCH`,
+      environment: config.environment,
+      executionMode: config.executionMode,
+      endpoint,
+      httpStatus: resp.status,
+      ok,
+      externalRef: txid,
+      requestSummaryJson: { txid, titleIds: orderedTitles.map((t) => t.id), expectedTotalCents },
+      responseSummaryJson: resp.json || { raw: resp.rawText.slice(0, 400) },
+      errorMessage: ok ? '' : `HTTP ${resp.status}: ${resp.rawText.slice(0, 300)}`,
+      createdByName: params.actorName,
+    });
+
+    if (!ok || !resp.json) {
+      throw new Error(`Santander PIX recusou cobrança agrupada (HTTP ${resp.status}): ${resp.rawText.slice(0, 320)}`);
+    }
+
+    pixCopiaECola = String(resp.json.pixCopiaECola || '');
+    pixLocation = String(resp.json.location || (resp.json.loc as { location?: string } | undefined)?.location || '');
+  }
+
+  let webhookStatus = {
+    webhookActive: false,
+    webhookUrl: config.pixWebhookUrl || '/api/santander/webhooks/pix',
+    fallbackActive: true,
+    executionMode: config.executionMode,
+    message: 'Monitoramento automático por fallback ativo.',
+  };
+  try {
+    webhookStatus = await ensureSantanderPixWebhook({
+      bankAccountId: account.id,
+      titleId: firstTitle.id,
+      publicBaseUrl: params.publicBaseUrl,
+      actorName: params.actorName,
+    });
+  } catch {
+    // non-blocking fallback keeps active
+  }
+
+  const [createdBatch] = await db
+    .insert(santanderPixBatches)
+    .values({
+      txid,
+      unitId: firstTitle.unitId,
+      clientId: firstTitle.clientId,
+      bankAccountId: account.id,
+      titleIdsJson: orderedTitles.map((t) => t.id),
+      titleSnapshotsJson: snapshots,
+      expectedTotalCents,
+      paidCents: 0,
+      status: 'ATIVA',
+      chargeType: effectiveChargeType,
+      pixKey: effectivePixKey,
+      pixCopiaECola,
+      pixLocation,
+      expiresAt,
+      createdByName: params.actorName,
+    })
+    .returning();
+
+  const qrCodeDataUrl = await generateQrCodeDataUrl(pixCopiaECola);
+
+  return {
+    ...createdBatch,
+    clientName: clientRow.fullName,
+    titles: snapshots,
+    qrCodeDataUrl,
+    executionMode: config.executionMode,
+    environment: config.environment,
+    webhookStatus,
+  };
+}
+
+export async function processSantanderPixBatchPayment(params: {
+  batchId: number;
+  paidCents?: number;
+  endToEndId?: string;
+  paidAt?: Date | string;
+  payerName?: string;
+  payerDocument?: string;
+  source: 'webhook' | 'fallback' | 'homologation';
+  actorName: string;
+  actorId?: number | null;
+}): Promise<PixBatchSettlementResult> {
+  await ensureSantanderPixRuntimeSchema();
+
+  const [batch] = await db
+    .select()
+    .from(santanderPixBatches)
+    .where(eq(santanderPixBatches.id, params.batchId))
+    .limit(1);
+  if (!batch) throw new Error('Lote/cobrança PIX não encontrado.');
+
+  const [clientRow] = await db.select().from(clients).where(eq(clients.id, batch.clientId)).limit(1);
+  if (!clientRow) throw new Error('Cliente do lote PIX não encontrado.');
+
+  const titleIds = Array.isArray(batch.titleIdsJson) ? batch.titleIdsJson : [];
+  const linkedTitles = titleIds.length
+    ? await db.select().from(financialTitles).where(inArray(financialTitles.id, titleIds))
+    : [];
+
+  const { account, config } = await resolveTargetAccountForEmission(
+    batch.bankAccountId,
+    'pix',
+    batch.unitId
+  );
+
+  const effectivePaidDate =
+    params.paidAt instanceof Date
+      ? params.paidAt
+      : typeof params.paidAt === 'string' && !Number.isNaN(Date.parse(params.paidAt))
+      ? new Date(params.paidAt)
+      : new Date();
+  const effectivePaidIso = effectivePaidDate.toISOString().slice(0, 10);
+  const endToEndId = String(params.endToEndId || '').trim();
+  const sourceLabel =
+    params.source === 'webhook'
+      ? 'Webhook PIX Banco Santander'
+      : params.source === 'fallback'
+      ? 'Verificação Automática Fallback PIX Santander'
+      : 'Homologação PIX Santander';
+
+  if (batch.status === 'CONCLUIDA') {
+    return {
+      settled: false,
+      alreadySettled: true,
+      requiresManualAllocation: false,
+      batch,
+      client: clientRow,
+      titles: linkedTitles,
+      account,
+      expectedTotalCents: batch.expectedTotalCents,
+      paidCents: batch.paidCents,
+      endToEndId: batch.endToEndId,
+      source: params.source,
+      actorName: params.actorName,
+    };
+  }
+
+  const openLinkedTitles = linkedTitles.filter((t) => {
+    const st = String(t.status || '').toUpperCase();
+    return !['PAGO', 'CANCELADO', 'AGRUPADO', 'FATURA_GERADA'].includes(st);
+  });
+  const liveExpectedCents = openLinkedTitles.reduce(
+    (acc, t) => acc + (t.currentBalanceCents > 0 ? t.currentBalanceCents : t.amountCents),
+    0
+  );
+  const referenceExpectedCents = liveExpectedCents > 0 ? liveExpectedCents : batch.expectedTotalCents;
+  const effectivePaidCents =
+    params.paidCents && params.paidCents > 0 ? Math.round(params.paidCents) : referenceExpectedCents;
+
+  // Regra 05: Se o valor realizado for menor que o somatório dos títulos selecionados -> associação manual!
+  if (effectivePaidCents < referenceExpectedCents) {
+    const [pendingBatch] = await db
+      .update(santanderPixBatches)
+      .set({
+        status: 'AWAITING_ALLOCATION',
+        paidCents: effectivePaidCents,
+        endToEndId,
+        payerName: params.payerName || clientRow.fullName || '',
+        payerDocument: params.payerDocument || clientRow.cpfCnpj || '',
+        paidAt: effectivePaidDate,
+        paymentSource: params.source,
+        updatedAt: new Date(),
+      })
+      .where(eq(santanderPixBatches.id, batch.id))
+      .returning();
+
+    await recordEmissionLog({
+      bankAccountId: account.id,
+      titleId: linkedTitles[0]?.id ?? null,
+      apiScope: params.source === 'webhook' ? 'webhook' : 'pix',
+      operation: 'PIX_BATCH_PARTIAL_AWAITING_MANUAL_ALLOCATION',
+      environment: config.environment,
+      executionMode: config.executionMode,
+      endpoint: params.source === 'webhook' ? '/api/santander/webhooks/pix' : 'fallback://pix-batch',
+      httpStatus: 200,
+      ok: true,
+      externalRef: batch.txid,
+      requestSummaryJson: { expectedTotalCents: referenceExpectedCents, paidCents: effectivePaidCents },
+      responseSummaryJson: { batchId: batch.id, status: 'AWAITING_ALLOCATION' },
+      createdByName: params.actorName,
+    });
+
+    return {
+      settled: false,
+      requiresManualAllocation: true,
+      batch: pendingBatch || batch,
+      client: clientRow,
+      titles: linkedTitles,
+      account,
+      expectedTotalCents: referenceExpectedCents,
+      paidCents: effectivePaidCents,
+      endToEndId,
+      source: params.source,
+      actorName: params.actorName,
+    };
+  }
+
+  // Pagamento >= somatório dos títulos: liquidar todos automaticamente!
+  const sortedOpen = [...openLinkedTitles].sort((a, b) =>
+    String(a.dueDate || '').localeCompare(String(b.dueDate || ''))
+  );
+  const allocationsPlan: Array<{ titleId: number; amountCents: number; remainingCents: number; status: string }> = [];
+
+  const txResult = await db.transaction(async (tx) => {
+    const [lockedBatch] = await tx
+      .select()
+      .from(santanderPixBatches)
+      .where(eq(santanderPixBatches.id, batch.id))
+      .limit(1);
+    if (!lockedBatch || lockedBatch.status === 'CONCLUIDA') {
+      return { settledNow: false, updatedTitles: linkedTitles, batchRow: lockedBatch || batch };
+    }
+
+    let resolvedCatName = 'Recebimento PIX Santander';
+    if (sortedOpen[0]?.chartAccountId) {
+      const [catRow] = await tx
+        .select()
+        .from(chartOfAccounts)
+        .where(eq(chartOfAccounts.id, sortedOpen[0].chartAccountId))
+        .limit(1);
+      if (catRow) resolvedCatName = `${catRow.code} - ${catRow.name}`;
+    }
+
+    const docSummary = sortedOpen.map((t) => t.documentNumber || t.titleCode).join(', ').slice(0, 80);
+    const [createdMov] = await tx
+      .insert(bankMovements)
+      .values({
+        bankAccountId: account.id,
+        movementType: 'CREDITO',
+        amountCents: effectivePaidCents,
+        description: `Recebimento PIX Lote ${account.bankName} - ${docSummary} (${clientRow.fullName})`,
+        documentNumber: docSummary || batch.txid,
+        movementDate: effectivePaidDate,
+        categoryId: sortedOpen[0]?.chartAccountId ?? null,
+        categoryName: resolvedCatName,
+        origin: 'BAIXA_RECEBER',
+        status: 'CONCILIADO',
+        reconciled: true,
+        reconciliationDate: effectivePaidIso,
+        compensationDate: effectivePaidIso,
+        titleId: sortedOpen[0]?.id ?? null,
+        titleSource: 'RECEBER',
+        unitId: batch.unitId,
+      })
+      .returning();
+
+    await tx
+      .update(bankAccounts)
+      .set({ currentBalanceCents: sql`${bankAccounts.currentBalanceCents} + ${effectivePaidCents}` })
+      .where(eq(bankAccounts.id, account.id));
+
+    const extraCents = Math.max(0, effectivePaidCents - referenceExpectedCents);
+    const updatedTitles: Array<typeof financialTitles.$inferSelect> = [];
+
+    for (let i = 0; i < sortedOpen.length; i++) {
+      const t = sortedOpen[i];
+      const openBal = t.currentBalanceCents > 0 ? t.currentBalanceCents : t.amountCents;
+      const interestPortion = i === sortedOpen.length - 1 ? extraCents : 0;
+      const titleTotalPaid = openBal + interestPortion;
+
+      await tx.insert(titleSettlements).values({
+        titleId: t.id,
+        settlementDate: effectivePaidDate,
+        principalCents: openBal,
+        interestCents: interestPortion,
+        fineCents: 0,
+        discountCents: 0,
+        amountCents: titleTotalPaid,
+        origin: 'PIX AUTOMATICO SANTANDER (LOTE)',
+        paymentMethod: 'PIX Santander',
+        history: `${sourceLabel} [PIX-TXID:${batch.txid}]${endToEndId ? ` [E2E:${endToEndId}]` : ''}`,
+        bankAccountId: account.id,
+        movementId: createdMov.id,
+        batchUuid: crypto.randomUUID(),
+        createdByName: params.actorName,
+      });
+
+      const [uTitle] = await tx
+        .update(financialTitles)
+        .set({
+          currentBalanceCents: 0,
+          status: 'PAGO',
+          pixStatus: 'CONCLUIDA',
+          paidAt: effectivePaidDate,
+          bankAccountId: account.id,
+          collectorId: params.actorId ?? t.collectorId,
+          updatedAt: new Date(),
+        })
+        .where(eq(financialTitles.id, t.id))
+        .returning();
+      updatedTitles.push(uTitle);
+
+      await tx
+        .update(collectionCases)
+        .set({ status: 'pago' })
+        .where(eq(collectionCases.titleId, t.id));
+
+      allocationsPlan.push({
+        titleId: t.id,
+        amountCents: titleTotalPaid,
+        remainingCents: 0,
+        status: 'PAGO',
+      });
+    }
+
+    const [concludedBatch] = await tx
+      .update(santanderPixBatches)
+      .set({
+        status: 'CONCLUIDA',
+        paidCents: effectivePaidCents,
+        endToEndId,
+        payerName: params.payerName || clientRow.fullName || '',
+        payerDocument: params.payerDocument || clientRow.cpfCnpj || '',
+        paidAt: effectivePaidDate,
+        paymentSource: params.source,
+        allocationsJson: allocationsPlan.map((a) => ({ titleId: a.titleId, amountCents: a.amountCents })),
+        updatedAt: new Date(),
+      })
+      .where(eq(santanderPixBatches.id, batch.id))
+      .returning();
+
+    await tx.insert(auditLogs).values({
+      userId: params.actorId ?? null,
+      userName: params.actorName,
+      action: 'SANTANDER_PIX_BATCH_AUTO_SETTLE',
+      entityType: 'CONTAS_RECEBER',
+      entityId: String(batch.id),
+      details: {
+        txid: batch.txid,
+        paidCents: effectivePaidCents,
+        allocations: allocationsPlan,
+        movementId: createdMov.id,
+      },
+      unitId: batch.unitId,
+    });
+
+    return { settledNow: true, updatedTitles, batchRow: concludedBatch };
+  });
+
+  if (!txResult.settledNow) {
+    return {
+      settled: false,
+      alreadySettled: true,
+      requiresManualAllocation: false,
+      batch: txResult.batchRow,
+      client: clientRow,
+      titles: txResult.updatedTitles,
+      account,
+      expectedTotalCents: referenceExpectedCents,
+      paidCents: effectivePaidCents,
+      endToEndId,
+      source: params.source,
+      actorName: params.actorName,
+    };
+  }
+
+  // Comprovante PDF oficial no Bucket da Invicta
+  const docsLabel = txResult.updatedTitles.map((t) => t.documentNumber || t.titleCode).join(', ');
+  const fileName = `Comprovante_PIX_Lote_${sanitizeFileName(batch.txid.slice(0, 12))}_${effectivePaidIso}.pdf`;
+  const pdfBuf = buildPixReceiptPdfBuffer({
+    titleNumber: docsLabel || batch.txid,
+    titleCode: `LOTE-${batch.id}`,
+    description: `Baixa combinada PIX (${txResult.updatedTitles.length} título(s)): ${docsLabel}`,
+    dueDate: txResult.updatedTitles[0]?.dueDate ?? null,
+    paidAt: effectivePaidDate,
+    settledCents: effectivePaidCents,
+    clientName: clientRow.fullName,
+    clientDocument: clientRow.cpfCnpj,
+    beneficiaryName: account.beneficiaryName || 'FinancePro Assessoria',
+    beneficiaryDocument: account.beneficiaryDocument || '',
+    bankLabel: `${account.bankName} · Ag ${account.agency || '—'} / CC ${account.accountNumber || '—'}`,
+    pixKey: batch.pixKey || config.pixKey || account.beneficiaryDocument || '',
+    txid: batch.txid,
+    endToEndId,
+    payerName: params.payerName || clientRow.fullName,
+    payerDocument: params.payerDocument || clientRow.cpfCnpj,
+    sourceLabel,
+  });
+
+  const folderPath = `bucketdainvicta/U${batch.unitId}/C${batch.clientId}/COMPROVANTES`;
+  const uploaded = await putBucketObject(pdfBuf, {
+    folderPath,
+    mimeType: 'application/pdf',
+    originalName: fileName,
+  });
+
+  const [createdDoc] = await db
+    .insert(documentObjects)
+    .values({
+      unitId: batch.unitId,
+      clientId: batch.clientId,
+      admissionId: txResult.updatedTitles[0]?.admissionId ?? null,
+      folderPath,
+      fileName,
+      mimeType: 'application/pdf',
+      sizeBytes: uploaded.sizeBytes,
+      sha256Hash: uploaded.sha256Hash,
+      storageUri: uploaded.storageUri,
+      docCategory: 'comprovante',
+      uploadedBy: params.actorName || 'PIX Santander Automático',
+    })
+    .returning();
+
+  const [finalBatch] = await db
+    .update(santanderPixBatches)
+    .set({ receiptDocId: createdDoc.id, updatedAt: new Date() })
+    .where(eq(santanderPixBatches.id, batch.id))
+    .returning();
+
+  for (const t of txResult.updatedTitles) {
+    await db
+      .update(financialTitles)
+      .set({ receiptDocId: createdDoc.id, updatedAt: new Date() })
+      .where(eq(financialTitles.id, t.id));
+  }
+
+  const iviRes = await registerIviPixBatchReceiptInClientConversation({
+    batch: finalBatch || txResult.batchRow,
+    client: clientRow,
+    titles: txResult.updatedTitles,
+    allocations: allocationsPlan,
+    paidCents: effectivePaidCents,
+    paidAt: effectivePaidDate,
+    sourceLabel,
+    receiptDocId: createdDoc.id,
+    receiptFileName: createdDoc.fileName,
+  });
+
+  let notification: typeof collectionPixNotifications.$inferSelect | null = null;
+  const primaryTitle = txResult.updatedTitles[0];
+  if (primaryTitle) {
+    const [insertedNotif] = await db
+      .insert(collectionPixNotifications)
+      .values({
+        titleId: primaryTitle.id,
+        titleNumber: docsLabel.slice(0, 120),
+        clientId: batch.clientId,
+        clientName: clientRow.fullName || 'Cliente',
+        unitId: batch.unitId,
+        amountCents: effectivePaidCents,
+        txid: batch.txid,
+        endToEndId,
+        payerName: params.payerName || clientRow.fullName || '',
+        payerDocument: params.payerDocument || clientRow.cpfCnpj || '',
+        receiptDocId: createdDoc.id,
+        receiptFileName: createdDoc.fileName,
+        source: params.source,
+        dismissedByUserIds: [],
+      })
+      .onConflictDoNothing()
+      .returning();
+    notification = insertedNotif || null;
+  }
+
+  return {
+    settled: true,
+    requiresManualAllocation: false,
+    batch: finalBatch || txResult.batchRow,
+    client: clientRow,
+    titles: txResult.updatedTitles,
+    account,
+    expectedTotalCents: referenceExpectedCents,
+    paidCents: effectivePaidCents,
+    endToEndId,
+    receiptDoc: createdDoc,
+    iviMessage: iviRes.message,
+    iviRecorded: iviRes.recorded,
+    notification,
+    source: params.source,
+    actorName: params.actorName,
+  };
+}
+
+export async function applyManualPixBatchAllocation(params: {
+  batchId: number;
+  allocations: Array<{ titleId: number; amountCents: number }>;
+  actorName: string;
+  actorId?: number | null;
+}): Promise<PixBatchSettlementResult> {
+  await ensureSantanderPixRuntimeSchema();
+
+  const [batch] = await db
+    .select()
+    .from(santanderPixBatches)
+    .where(eq(santanderPixBatches.id, params.batchId))
+    .limit(1);
+  if (!batch) throw new Error('Cobrança PIX não encontrada.');
+  if (batch.status === 'CONCLUIDA') {
+    throw new Error('Este recebimento PIX já foi associado e concluído anteriormente.');
+  }
+  if (batch.paidCents <= 0) {
+    throw new Error('Este lote PIX ainda não possui valor pago registrado para associação.');
+  }
+
+  const allowedSet = new Set(batch.titleIdsJson || []);
+  const cleanAllocations: Array<{ titleId: number; amountCents: number }> = [];
+  const seen = new Set<number>();
+  let totalAllocated = 0;
+
+  for (const item of params.allocations) {
+    const tid = Number(item.titleId);
+    const amt = Math.round(Number(item.amountCents || 0));
+    if (!Number.isInteger(tid) || !allowedSet.has(tid)) {
+      throw new Error(`Título #${item.titleId} não pertence a esta cobrança PIX.`);
+    }
+    if (seen.has(tid)) {
+      throw new Error(`Título #${tid} informado em duplicidade na associação.`);
+    }
+    if (!Number.isFinite(amt) || amt < 0) {
+      throw new Error('Os valores associados devem ser iguais ou maiores que R$ 0,00.');
+    }
+    seen.add(tid);
+    totalAllocated += amt;
+    cleanAllocations.push({ titleId: tid, amountCents: amt });
+  }
+
+  if (totalAllocated !== batch.paidCents) {
+    throw new Error(
+      `A soma da associação (${formatBrlCents(totalAllocated)}) deve ser exatamente igual ao valor PIX recebido (${formatBrlCents(batch.paidCents)}).`
+    );
+  }
+
+  const [clientRow] = await db.select().from(clients).where(eq(clients.id, batch.clientId)).limit(1);
+  if (!clientRow) throw new Error('Cliente do lote PIX não encontrado.');
+
+  const { account, config } = await resolveTargetAccountForEmission(
+    batch.bankAccountId,
+    'pix',
+    batch.unitId
+  );
+
+  const effectivePaidDate = batch.paidAt ? new Date(batch.paidAt) : new Date();
+  const effectivePaidIso = effectivePaidDate.toISOString().slice(0, 10);
+  const allocationOutcome: Array<{
+    titleId: number;
+    amountCents: number;
+    remainingCents: number;
+    status: string;
+  }> = [];
+
+  const txRes = await db.transaction(async (tx) => {
+    const [lockedBatch] = await tx
+      .select()
+      .from(santanderPixBatches)
+      .where(eq(santanderPixBatches.id, batch.id))
+      .limit(1);
+    if (!lockedBatch || lockedBatch.status === 'CONCLUIDA') {
+      throw new Error('Este recebimento PIX já foi associado e baixado.');
+    }
+
+    const dbTitles = await tx
+      .select()
+      .from(financialTitles)
+      .where(inArray(financialTitles.id, lockedBatch.titleIdsJson));
+    const titleMap = new Map(dbTitles.map((t) => [t.id, t]));
+
+    const allocatedTitles = cleanAllocations
+      .filter((a) => a.amountCents > 0)
+      .map((a) => titleMap.get(a.titleId))
+      .filter((t): t is typeof financialTitles.$inferSelect => Boolean(t));
+
+    if (allocatedTitles.length === 0) {
+      throw new Error('Associe o valor recebido a pelo menos 1 título.');
+    }
+
+    let resolvedCatName = 'Recebimento PIX Santander (Associação Manual)';
+    if (allocatedTitles[0]?.chartAccountId) {
+      const [catRow] = await tx
+        .select()
+        .from(chartOfAccounts)
+        .where(eq(chartOfAccounts.id, allocatedTitles[0].chartAccountId))
+        .limit(1);
+      if (catRow) resolvedCatName = `${catRow.code} - ${catRow.name}`;
+    }
+
+    const docListLabel = allocatedTitles.map((t) => t.documentNumber || t.titleCode).join(', ').slice(0, 80);
+    const [createdMov] = await tx
+      .insert(bankMovements)
+      .values({
+        bankAccountId: account.id,
+        movementType: 'CREDITO',
+        amountCents: lockedBatch.paidCents,
+        description: `Recebimento PIX (Associação Manual) ${account.bankName} - ${docListLabel} (${clientRow.fullName})`,
+        documentNumber: docListLabel || lockedBatch.txid,
+        movementDate: effectivePaidDate,
+        categoryId: allocatedTitles[0]?.chartAccountId ?? null,
+        categoryName: resolvedCatName,
+        origin: 'BAIXA_RECEBER',
+        status: 'CONCILIADO',
+        reconciled: true,
+        reconciliationDate: effectivePaidIso,
+        compensationDate: effectivePaidIso,
+        titleId: allocatedTitles[0]?.id ?? null,
+        titleSource: 'RECEBER',
+        unitId: lockedBatch.unitId,
+      })
+      .returning();
+
+    await tx
+      .update(bankAccounts)
+      .set({ currentBalanceCents: sql`${bankAccounts.currentBalanceCents} + ${lockedBatch.paidCents}` })
+      .where(eq(bankAccounts.id, account.id));
+
+    const updatedTitles: Array<typeof financialTitles.$inferSelect> = [];
+    for (const alloc of cleanAllocations) {
+      const t = titleMap.get(alloc.titleId);
+      if (!t || alloc.amountCents <= 0) {
+        if (t) updatedTitles.push(t);
+        continue;
+      }
+
+      const openBal = t.currentBalanceCents > 0 ? t.currentBalanceCents : t.amountCents;
+      const principalCents = Math.min(openBal, alloc.amountCents);
+      const interestCents = Math.max(0, alloc.amountCents - openBal);
+      const remainingCents = Math.max(0, openBal - alloc.amountCents);
+      const nextStatus = remainingCents === 0 ? 'PAGO' : 'PARCIAL';
+
+      await tx.insert(titleSettlements).values({
+        titleId: t.id,
+        settlementDate: effectivePaidDate,
+        principalCents,
+        interestCents,
+        fineCents: 0,
+        discountCents: 0,
+        amountCents: alloc.amountCents,
+        origin: 'PIX MANUAL SANTANDER (PARCIAL)',
+        paymentMethod: 'PIX Santander (Associação Manual)',
+        history: `Associação manual PIX recebido a menor (${formatBrlCents(lockedBatch.paidCents)}) [PIX-TXID:${lockedBatch.txid}]${lockedBatch.endToEndId ? ` [E2E:${lockedBatch.endToEndId}]` : ''}`,
+        bankAccountId: account.id,
+        movementId: createdMov.id,
+        batchUuid: crypto.randomUUID(),
+        createdByName: params.actorName,
+      });
+
+      const [uTitle] = await tx
+        .update(financialTitles)
+        .set({
+          currentBalanceCents: remainingCents,
+          status: nextStatus,
+          pixStatus: 'CONCLUIDA',
+          ...(remainingCents === 0 ? { paidAt: effectivePaidDate } : {}),
+          bankAccountId: account.id,
+          collectorId: params.actorId ?? t.collectorId,
+          updatedAt: new Date(),
+        })
+        .where(eq(financialTitles.id, t.id))
+        .returning();
+      updatedTitles.push(uTitle);
+
+      await tx
+        .update(collectionCases)
+        .set({ status: remainingCents === 0 ? 'pago' : 'parcial' })
+        .where(eq(collectionCases.titleId, t.id));
+
+      allocationOutcome.push({
+        titleId: t.id,
+        amountCents: alloc.amountCents,
+        remainingCents,
+        status: nextStatus,
+      });
+    }
+
+    const nextSnapshots = (lockedBatch.titleSnapshotsJson || []).map((s) => {
+      const matched = cleanAllocations.find((a) => a.titleId === s.titleId);
+      return { ...s, allocatedCents: matched ? matched.amountCents : 0 };
+    });
+
+    const [concludedBatch] = await tx
+      .update(santanderPixBatches)
+      .set({
+        status: 'CONCLUIDA',
+        allocationsJson: cleanAllocations,
+        titleSnapshotsJson: nextSnapshots,
+        updatedAt: new Date(),
+      })
+      .where(eq(santanderPixBatches.id, lockedBatch.id))
+      .returning();
+
+    await tx.insert(auditLogs).values({
+      userId: params.actorId ?? null,
+      userName: params.actorName,
+      action: 'SANTANDER_PIX_BATCH_MANUAL_ALLOCATE',
+      entityType: 'CONTAS_RECEBER',
+      entityId: String(lockedBatch.id),
+      details: {
+        txid: lockedBatch.txid,
+        expectedTotalCents: lockedBatch.expectedTotalCents,
+        paidCents: lockedBatch.paidCents,
+        allocations: allocationOutcome,
+        movementId: createdMov.id,
+      },
+      unitId: lockedBatch.unitId,
+    });
+
+    return { concludedBatch, updatedTitles, allocatedTitles };
+  });
+
+  const breakdownDesc = allocationOutcome
+    .map((a) => {
+      const t = txRes.updatedTitles.find((x) => x.id === a.titleId);
+      return `${t?.documentNumber || t?.titleCode || a.titleId}: ${formatBrlCents(a.amountCents)}`;
+    })
+    .join(' | ');
+  const docsLabel = txRes.allocatedTitles.map((t) => t.documentNumber || t.titleCode).join(', ');
+  const fileName = `Comprovante_PIX_Manual_${sanitizeFileName(batch.txid.slice(0, 12))}_${effectivePaidIso}.pdf`;
+
+  const pdfBuf = buildPixReceiptPdfBuffer({
+    titleNumber: docsLabel || batch.txid,
+    titleCode: `LOTE-${batch.id}`,
+    description: `Associação manual PIX (${breakdownDesc})`,
+    dueDate: txRes.allocatedTitles[0]?.dueDate ?? null,
+    paidAt: effectivePaidDate,
+    settledCents: batch.paidCents,
+    clientName: clientRow.fullName,
+    clientDocument: clientRow.cpfCnpj,
+    beneficiaryName: account.beneficiaryName || 'FinancePro Assessoria',
+    beneficiaryDocument: account.beneficiaryDocument || '',
+    bankLabel: `${account.bankName} · Ag ${account.agency || '—'} / CC ${account.accountNumber || '—'}`,
+    pixKey: batch.pixKey || config.pixKey || account.beneficiaryDocument || '',
+    txid: batch.txid,
+    endToEndId: batch.endToEndId,
+    payerName: batch.payerName || clientRow.fullName,
+    payerDocument: batch.payerDocument || clientRow.cpfCnpj,
+    sourceLabel: `Associação Manual (${params.actorName})`,
+  });
+
+  const folderPath = `bucketdainvicta/U${batch.unitId}/C${batch.clientId}/COMPROVANTES`;
+  const uploaded = await putBucketObject(pdfBuf, {
+    folderPath,
+    mimeType: 'application/pdf',
+    originalName: fileName,
+  });
+
+  const [createdDoc] = await db
+    .insert(documentObjects)
+    .values({
+      unitId: batch.unitId,
+      clientId: batch.clientId,
+      admissionId: txRes.allocatedTitles[0]?.admissionId ?? null,
+      folderPath,
+      fileName,
+      mimeType: 'application/pdf',
+      sizeBytes: uploaded.sizeBytes,
+      sha256Hash: uploaded.sha256Hash,
+      storageUri: uploaded.storageUri,
+      docCategory: 'comprovante',
+      uploadedBy: params.actorName,
+    })
+    .returning();
+
+  const [finalBatch] = await db
+    .update(santanderPixBatches)
+    .set({ receiptDocId: createdDoc.id, updatedAt: new Date() })
+    .where(eq(santanderPixBatches.id, batch.id))
+    .returning();
+
+  for (const t of txRes.allocatedTitles) {
+    await db
+      .update(financialTitles)
+      .set({ receiptDocId: createdDoc.id, updatedAt: new Date() })
+      .where(eq(financialTitles.id, t.id));
+  }
+
+  const iviRes = await registerIviPixBatchReceiptInClientConversation({
+    batch: finalBatch || txRes.concludedBatch,
+    client: clientRow,
+    titles: txRes.updatedTitles,
+    allocations: allocationOutcome,
+    paidCents: batch.paidCents,
+    paidAt: effectivePaidDate,
+    sourceLabel: `Associação Manual por ${params.actorName}`,
+    receiptDocId: createdDoc.id,
+    receiptFileName: createdDoc.fileName,
+    isManualAllocation: true,
+  });
+
+  let notification: typeof collectionPixNotifications.$inferSelect | null = null;
+  const primaryTitle = txRes.allocatedTitles[0];
+  if (primaryTitle) {
+    const [insertedNotif] = await db
+      .insert(collectionPixNotifications)
+      .values({
+        titleId: primaryTitle.id,
+        titleNumber: docsLabel.slice(0, 120),
+        clientId: batch.clientId,
+        clientName: clientRow.fullName || 'Cliente',
+        unitId: batch.unitId,
+        amountCents: batch.paidCents,
+        txid: batch.txid,
+        endToEndId: batch.endToEndId,
+        payerName: batch.payerName || clientRow.fullName || '',
+        payerDocument: batch.payerDocument || clientRow.cpfCnpj || '',
+        receiptDocId: createdDoc.id,
+        receiptFileName: createdDoc.fileName,
+        source: batch.paymentSource || 'manual_allocation',
+        dismissedByUserIds: [],
+      })
+      .onConflictDoNothing()
+      .returning();
+    notification = insertedNotif || null;
+  }
+
+  return {
+    settled: true,
+    requiresManualAllocation: false,
+    batch: finalBatch || txRes.concludedBatch,
+    client: clientRow,
+    titles: txRes.updatedTitles,
+    account,
+    expectedTotalCents: batch.expectedTotalCents,
+    paidCents: batch.paidCents,
+    endToEndId: batch.endToEndId,
+    receiptDoc: createdDoc,
+    iviMessage: iviRes.message,
+    iviRecorded: iviRes.recorded,
+    notification,
+    source: 'manual_allocation',
+    actorName: params.actorName,
+  };
+}
+
+export async function verifyAndPollPixBatchFallback(params: {
+  batchId: number;
+  simulateHomologationPaid?: boolean;
+  simulatedPaidCents?: number;
+  actorName: string;
+  actorId?: number | null;
+}): Promise<PixBatchSettlementResult> {
+  await ensureSantanderPixRuntimeSchema();
+  const [batch] = await db
+    .select()
+    .from(santanderPixBatches)
+    .where(eq(santanderPixBatches.id, params.batchId))
+    .limit(1);
+  if (!batch) throw new Error('Cobrança PIX não encontrada.');
+
+  const [clientRow] = await db.select().from(clients).where(eq(clients.id, batch.clientId)).limit(1);
+  if (!clientRow) throw new Error('Cliente não encontrado.');
+
+  const linkedTitles = (batch.titleIdsJson || []).length
+    ? await db.select().from(financialTitles).where(inArray(financialTitles.id, batch.titleIdsJson))
+    : [];
+
+  const { account, config } = await resolveTargetAccountForEmission(
+    batch.bankAccountId,
+    'pix',
+    batch.unitId
+  );
+
+  if (batch.status === 'CONCLUIDA') {
+    return {
+      settled: false,
+      alreadySettled: true,
+      requiresManualAllocation: false,
+      batch,
+      client: clientRow,
+      titles: linkedTitles,
+      account,
+      expectedTotalCents: batch.expectedTotalCents,
+      paidCents: batch.paidCents,
+      endToEndId: batch.endToEndId,
+      source: 'fallback',
+      actorName: params.actorName,
+    };
+  }
+
+  if (batch.status === 'AWAITING_ALLOCATION') {
+    return {
+      settled: false,
+      requiresManualAllocation: true,
+      batch,
+      client: clientRow,
+      titles: linkedTitles,
+      account,
+      expectedTotalCents: batch.expectedTotalCents,
+      paidCents: batch.paidCents,
+      endToEndId: batch.endToEndId,
+      source: (batch.paymentSource as 'webhook' | 'fallback' | 'homologation') || 'fallback',
+      actorName: params.actorName,
+    };
+  }
+
+  if (config.executionMode === 'live_mtls') {
+    const baseUrl = getPixBaseUrl(config);
+    const endpoint = `${baseUrl}/api/v2/${batch.chargeType || 'cobv'}/${batch.txid}`;
+    const creds = resolveDecryptedCredentials(config);
+    const agent = buildMtlsAgent(creds);
+    const { accessToken } = await getSantanderAccessToken(config, 'pix');
+    const resp = await httpsMtlsRequest({
+      url: endpoint,
+      method: 'GET',
+      agent,
+      headers: { Authorization: `Bearer ${accessToken}`, Accept: 'application/json' },
+    });
+    if (resp.status >= 200 && resp.status < 300 && resp.json) {
+      const remoteStatus = String(resp.json.status || '');
+      const pixArr = Array.isArray(resp.json.pix)
+        ? (resp.json.pix as Array<{
+            valor?: string;
+            horario?: string;
+            endToEndId?: string;
+            pagador?: { nome?: string; cpf?: string; cnpj?: string };
+          }>)
+        : [];
+      if (isStatusLiquidated(remoteStatus) || pixArr.length > 0) {
+        const totalPaidCents = pixArr.reduce((acc, p) => {
+          const val = Number(p.valor || 0);
+          return acc + (Number.isFinite(val) && val > 0 ? Math.round(val * 100) : 0);
+        }, 0);
+        const firstPix = pixArr[0];
+        return processSantanderPixBatchPayment({
+          batchId: batch.id,
+          paidCents: totalPaidCents > 0 ? totalPaidCents : undefined,
+          endToEndId: firstPix?.endToEndId,
+          paidAt: firstPix?.horario,
+          payerName: firstPix?.pagador?.nome,
+          payerDocument: firstPix?.pagador?.cpf || firstPix?.pagador?.cnpj,
+          source: 'fallback',
+          actorName: params.actorName,
+          actorId: params.actorId,
+        });
+      }
+    }
+
+    return {
+      settled: false,
+      requiresManualAllocation: false,
+      batch,
+      client: clientRow,
+      titles: linkedTitles,
+      account,
+      expectedTotalCents: batch.expectedTotalCents,
+      paidCents: 0,
+      source: 'fallback',
+      actorName: params.actorName,
+    };
+  }
+
+  if (config.executionMode === 'homologation_offline' && params.simulateHomologationPaid) {
+    const e2e = `E${stripNonDigits(account.beneficiaryDocument || '90400888000142').slice(0, 8)}${Date.now()}`;
+    return processSantanderPixBatchPayment({
+      batchId: batch.id,
+      paidCents:
+        params.simulatedPaidCents && params.simulatedPaidCents > 0
+          ? Math.round(params.simulatedPaidCents)
+          : batch.expectedTotalCents,
+      endToEndId: e2e,
+      paidAt: new Date(),
+      payerName: clientRow.fullName,
+      payerDocument: clientRow.cpfCnpj,
+      source: 'homologation',
+      actorName: params.actorName,
+      actorId: params.actorId,
+    });
+  }
+
+  return {
+    settled: false,
+    requiresManualAllocation: false,
+    batch,
+    client: clientRow,
+    titles: linkedTitles,
+    account,
+    expectedTotalCents: batch.expectedTotalCents,
+    paidCents: batch.paidCents,
+    source: 'fallback',
+    actorName: params.actorName,
+  };
+}
+
+export async function listPendingPixAllocations(allowedUnitIds?: number[] | null) {
+  await ensureSantanderPixRuntimeSchema();
+  const rows = await db
+    .select()
+    .from(santanderPixBatches)
+    .where(eq(santanderPixBatches.status, 'AWAITING_ALLOCATION'))
+    .orderBy(desc(santanderPixBatches.paidAt), desc(santanderPixBatches.id));
+
+  const filtered = rows.filter((r) => !allowedUnitIds || allowedUnitIds.includes(r.unitId));
+  if (filtered.length === 0) return [];
+
+  const clientIds = Array.from(new Set(filtered.map((r) => r.clientId)));
+  const allTitleIds = Array.from(new Set(filtered.flatMap((r) => r.titleIdsJson || [])));
+
+  const clientRows = clientIds.length
+    ? await db.select().from(clients).where(inArray(clients.id, clientIds))
+    : [];
+  const clientMap = new Map(clientRows.map((c) => [c.id, c]));
+
+  const titleRows = allTitleIds.length
+    ? await db.select().from(financialTitles).where(inArray(financialTitles.id, allTitleIds))
+    : [];
+  const titleMap = new Map(titleRows.map((t) => [t.id, t]));
+
+  return filtered.map((b) => {
+    const client = clientMap.get(b.clientId);
+    const enrichedTitles = (b.titleSnapshotsJson || []).map((s) => {
+      const live = titleMap.get(s.titleId);
+      return {
+        ...s,
+        liveOpenBalanceCents: live
+          ? live.currentBalanceCents > 0
+            ? live.currentBalanceCents
+            : live.amountCents
+          : s.expectedCents,
+        status: live?.status || 'ABERTO',
+      };
+    });
+    return {
+      ...b,
+      clientName: client?.fullName || `Cliente #${b.clientId}`,
+      titles: enrichedTitles,
+    };
+  });
+}
 

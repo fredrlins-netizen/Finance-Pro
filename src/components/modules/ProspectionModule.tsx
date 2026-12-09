@@ -27,7 +27,7 @@ import {
   X,
 } from 'lucide-react';
 import iviAvatarImg from '../../assets/images/ivi_avatar_1794682376813.jpg';
-import { apiFetch, formatDateTimeBR, getAuthToken } from '../../lib/api.ts';
+import { apiFetch, formatDateTimeBR, getAuthToken, toPlus55UnmaskedPhone } from '../../lib/api.ts';
 import {
   Appointment,
   AuthUser,
@@ -184,16 +184,7 @@ interface ProspectionModuleProps {
 }
 
 function ensurePlus55Prefix(rawPhone: string): string {
-  const digits = String(rawPhone || '').replace(/\D/g, '');
-  if (!digits) return '+55 ';
-  const local = digits.startsWith('55') && digits.length >= 12 ? digits.slice(2) : digits;
-  if (local.length === 11) {
-    return `+55 (${local.slice(0, 2)}) ${local.slice(2, 7)}-${local.slice(7)}`;
-  }
-  if (local.length === 10) {
-    return `+55 (${local.slice(0, 2)}) ${local.slice(2, 6)}-${local.slice(6)}`;
-  }
-  return `+55 ${local}`;
+  return toPlus55UnmaskedPhone(rawPhone) || '+55';
 }
 
 function isWhatsappChannel(channel: string): boolean {
@@ -780,17 +771,42 @@ export const ProspectionModule: React.FC<ProspectionModuleProps> = ({
         method: 'POST',
         body: JSON.stringify({ isVideo: false, provider }),
       });
-      if (res.callResult.dispatched && (res.callResult.callId || res.callLog?.callId)) {
-        setActiveCallId(res.callResult.callId || res.callLog.callId);
+      if (res.callLog) {
+        setActiveCallId(res.callResult.callId || res.callLog.callId || String(res.callLog.id));
         setActiveCallProvider(provider);
         setActiveCallStartedAt(Date.now());
+        if (navigator.mediaDevices?.getUserMedia && typeof MediaRecorder !== 'undefined') {
+          try {
+            const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+            const recorder = new MediaRecorder(stream);
+            const startedAt = Date.now();
+            callAudioChunksRef.current = [];
+            recorder.ondataavailable = (ev) => {
+              if (ev.data.size > 0) callAudioChunksRef.current.push(ev.data);
+            };
+            recorder.onstop = async () => {
+              stream.getTracks().forEach((t) => t.stop());
+              const blob = new Blob(callAudioChunksRef.current, { type: 'audio/webm' });
+              const durSec = Math.max(1, Math.round((Date.now() - startedAt) / 1000));
+              if (blob.size > 0) {
+                await uploadCallRecordingBlob(res.callLog.id, blob, `chamada-${res.callLog.id}.webm`, durSec);
+              }
+            };
+            callRecorderRef.current = recorder;
+            recorder.start(1000);
+            setRecordingCallLogId(res.callLog.id);
+            setRecordingCallStartedAt(startedAt);
+          } catch {
+            // mic unavailable; user can attach file or summarize after ending
+          }
+        }
       } else {
         setActiveCallId(null);
         setActiveCallProvider(null);
       }
       setCallFeedback({
         ok: res.callResult.dispatched,
-        message: res.callResult.detail,
+        message: `${res.callResult.detail} (Escuta da Ivi pronta ao encerrar)`,
       });
       await load();
     } finally {
@@ -802,6 +818,10 @@ export const ProspectionModule: React.FC<ProspectionModuleProps> = ({
     if (!activeLead || !activeCallId) return;
     setBusy(true);
     try {
+      if (callRecorderRef.current && callRecorderRef.current.state !== 'inactive') {
+        callRecorderRef.current.stop();
+        setRecordingCallLogId(null);
+      }
       const durationSeconds = activeCallStartedAt
         ? Math.max(1, Math.round((Date.now() - activeCallStartedAt) / 1000))
         : 0;
@@ -1193,7 +1213,7 @@ export const ProspectionModule: React.FC<ProspectionModuleProps> = ({
                       </span>
                     </div>
                     <p className="text-xs text-slate-500 mt-0.5 dark:text-slate-400">
-                      {activeLead.phone} · {activeLead.channel} · Unidade{' '}
+                      {toPlus55UnmaskedPhone(activeLead.phone) || activeLead.phone} · {activeLead.channel} · Unidade{' '}
                       {units.find((u) => u.id === activeLead.unitId)?.name || 'Matriz'}
                     </p>
                   </div>
@@ -1509,7 +1529,7 @@ export const ProspectionModule: React.FC<ProspectionModuleProps> = ({
                           <div className="flex flex-wrap items-center justify-between gap-2">
                             <span className="font-medium text-slate-800 dark:text-slate-100">
                               {cl.provider.toUpperCase()} · {cl.direction === 'inbound' ? 'Recebida' : 'Realizada'} ·{' '}
-                              {cl.initiatedByName} → {cl.toNumber} ({cl.status})
+                              {cl.initiatedByName} → {toPlus55UnmaskedPhone(cl.toNumber) || cl.toNumber} ({cl.status})
                               {cl.durationSeconds ? ` · ${cl.durationSeconds}s` : ''}
                             </span>
                             <div className="flex items-center gap-1.5 shrink-0">
@@ -1565,6 +1585,12 @@ export const ProspectionModule: React.FC<ProspectionModuleProps> = ({
                             <div className="rounded border border-blue-200 bg-white px-2.5 py-1.5 text-[11px] text-slate-700 dark:border-blue-800/70 dark:bg-slate-900 dark:text-slate-200">
                               <span className="font-bold text-blue-800 dark:text-blue-300">Transcrição da Chamada (Ivi): </span>
                               {cl.audioTranscript}
+                            </div>
+                          )}
+                          {cl.callSummary && (
+                            <div className="rounded border border-emerald-200 bg-emerald-50/70 px-2.5 py-1.5 text-[11px] text-slate-800 whitespace-pre-wrap dark:border-emerald-800/70 dark:bg-emerald-950/40 dark:text-slate-100">
+                              <span className="font-bold text-emerald-800 dark:text-emerald-300">Resumo da Chamada (Ivi IA): </span>
+                              {cl.callSummary}
                             </div>
                           )}
                         </div>

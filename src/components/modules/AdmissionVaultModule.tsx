@@ -48,11 +48,13 @@ import {
   getActiveUnitHeader,
   getAuthToken,
   parseJsonResponse,
+  toPlus55UnmaskedPhone,
 } from '../../lib/api.ts';
 import type { FormMergeContext } from '../../lib/formTemplateRenderer.ts';
 import { FormTemplateButton } from '../FormTemplateButton.tsx';
 import { ProtectedDocumentViewerModal } from '../common/ProtectedDocumentViewerModal.tsx';
 import { FullFreeAreaDocumentShell } from '../DossierDocumentViewer.tsx';
+import { WhatsappVoiceCallIviBar } from '../WhatsappVoiceCallIviBar.tsx';
 import {
   Admission,
   AdmissionScenarioCol,
@@ -3561,7 +3563,10 @@ export const AdmissionVaultModule: React.FC<AdmissionVaultModuleProps> = ({
                       Todas as conversas tratadas com este cliente e titular pelos canais GoTalk ({gotalkCount}) e UaZapi ({uazapiCount}).
                       {interactions.matchedPhones.length > 0 && (
                         <span className="ml-1 font-mono text-[11px] text-slate-600 dark:text-slate-300">
-                          Tel(s): {interactions.matchedPhones.join(' · ')}
+                          Tel(s):{' '}
+                          {interactions.matchedPhones
+                            .map((p) => toPlus55UnmaskedPhone(p) || p)
+                            .join(' · ')}
                         </span>
                       )}
                     </p>
@@ -3611,7 +3616,23 @@ export const AdmissionVaultModule: React.FC<AdmissionVaultModuleProps> = ({
                 ) : interactions.loading ? (
                   <div className="py-8 text-center text-slate-500 dark:text-slate-400">Carregando conversas GoTalk e UaZapi...</div>
                 ) : (
-                  <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+                  <div className="space-y-4">
+                    <WhatsappVoiceCallIviBar
+                      clientId={responsibleClientId}
+                      client={respClient || null}
+                      thread={activeThreadObj || visibleThreads[0] || null}
+                      phone={
+                        activeThreadObj?.contactPhone ||
+                        respClient?.whatsapp ||
+                        respClient?.phone ||
+                        interactions.matchedPhones[0] ||
+                        ''
+                      }
+                      contactName={activeThreadObj?.contactName || respClient?.fullName || ''}
+                      allowVideo
+                      onCallCompleted={loadClientInteractions}
+                    />
+                    <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
                     {/* Coluna Esquerda: Lista de Conversas (GoTalk & UaZapi) */}
                     <div className="lg:col-span-4 space-y-2 border-r border-slate-100 pr-0 lg:pr-3 max-h-[500px] overflow-y-auto dark:border-slate-800">
                       <button
@@ -3665,7 +3686,8 @@ export const AdmissionVaultModule: React.FC<AdmissionVaultModuleProps> = ({
                               )}
                             </div>
                             <div className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
-                              {th.contactPhone} {th.operatorName ? `· Op: ${th.operatorName}` : ''}
+                              {toPlus55UnmaskedPhone(th.contactPhone) || th.contactPhone}{' '}
+                              {th.operatorName ? `· Op: ${th.operatorName}` : ''}
                             </div>
                             <div className="text-[11px] text-slate-600 truncate dark:text-slate-300">{th.lastMessagePreview}</div>
                           </button>
@@ -3826,6 +3848,7 @@ export const AdmissionVaultModule: React.FC<AdmissionVaultModuleProps> = ({
                         )
                       )}
                     </div>
+                  </div>
                   </div>
                 )}
               </div>

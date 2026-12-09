@@ -44,6 +44,7 @@ import {
   fetchGotalkAllChannels,
   normalizePhone,
   phonesMatchBR,
+  toPlus55UnmaskedPhone,
 } from '../services/gotalk.ts';
 import {
   DEFAULT_UAZAPI_SERVER_URL,
@@ -862,15 +863,24 @@ export function registerConfigRoutes(
       const toQ = String(req.query.to || '').trim();
       const allowedUnits = getAllowedUnitIds(req);
 
-      const [allThreads, allMsgs, allUnits] = await Promise.all([
+      const [allThreads, allMsgs, allUnits, allCreds, allCollabs] = await Promise.all([
         db.select().from(whatsappThreads).where(eq(whatsappThreads.provider, 'uazapi')),
         db.select().from(whatsappMessages).orderBy(desc(whatsappMessages.createdAt)),
         db.select().from(units),
+        db.select().from(unitWhatsappCredentials),
+        db.select({ id: collaborators.id, name: collaborators.name }).from(collaborators),
       ]);
 
       const scopedThreads = allowedUnits === null ? allThreads : allThreads.filter((t) => allowedUnits.includes(t.unitId));
       const threadMap = new Map(scopedThreads.map((t) => [t.id, t]));
       const unitMap = new Map(allUnits.map((u) => [u.id, u]));
+      const collabMap = new Map(allCollabs.map((c) => [c.id, c.name]));
+      const instOpMap = new Map(
+        allCreds.map((c) => [
+          c.uazapiInstanceId,
+          (c.assignedCollaboratorId ? collabMap.get(c.assignedCollaboratorId) : null) || c.profileName || c.label || '',
+        ])
+      );
 
       const fromTs = fromQ ? new Date(`${fromQ}T00:00:00`).getTime() : null;
       const toTs = toQ ? new Date(`${toQ}T23:59:59.999`).getTime() : null;
@@ -890,16 +900,26 @@ export function registerConfigRoutes(
         .map((m) => {
           const th = threadMap.get(m.threadId)!;
           const u = unitMap.get(th.unitId);
+          const fallbackInstOp = th.uazapiInstanceId ? instOpMap.get(th.uazapiInstanceId) || '' : '';
+          const cleanSender = m.senderName && m.senderName !== 'Consultor UaZapi' ? m.senderName : '';
+          const resolvedOperator =
+            (m.operatorName && m.operatorName !== 'Consultor UaZapi' ? m.operatorName : '') ||
+            (m.direction === 'outbound' ? cleanSender : '') ||
+            (th.operatorName && th.operatorName !== 'Consultor UaZapi' ? th.operatorName : '') ||
+            fallbackInstOp ||
+            'Operador UaZapi';
           return {
             id: m.id,
             createdAt: m.createdAt,
-            phone: th.contactPhone,
+            phone: toPlus55UnmaskedPhone(th.contactPhone) || th.contactPhone,
             contactName: th.contactName,
             direction: m.direction,
             contentType: m.contentType,
             body: m.body,
             attachmentName: m.attachmentName,
             deletedInOrigin: m.deletedInOrigin,
+            operatorName: resolvedOperator,
+            senderName: cleanSender || (m.direction === 'outbound' ? resolvedOperator : th.contactName),
             unitName: u ? `${u.code} · ${u.name}` : `Unidade #${th.unitId}`,
             instanceId: th.uazapiInstanceId || 'default',
             importedAt: m.createdAt,
@@ -1022,19 +1042,30 @@ export function registerConfigRoutes(
     uazapiImportState.lastError = null;
 
     try {
-      const dbCreds = await db.select().from(unitWhatsappCredentials);
-      const activeCreds: UazapiCredentials[] = [];
+      const [dbCreds, allCollabs] = await Promise.all([
+        db.select().from(unitWhatsappCredentials),
+        db.select({ id: collaborators.id, name: collaborators.name }).from(collaborators),
+      ]);
+      const collabNameMap = new Map(allCollabs.map((c) => [c.id, c.name]));
+      const activeCreds: Array<UazapiCredentials & { operatorHint: string }> = [];
 
       for (const row of dbCreds) {
         if (!row.active) continue;
         const tok = decryptUazapiToken(row.uazapiTokenEncrypted);
         if (tok) {
+          const opHint =
+            (row.assignedCollaboratorId ? collabNameMap.get(row.assignedCollaboratorId) : null) ||
+            row.profileName ||
+            row.label ||
+            req.authUser?.name ||
+            'Operador UaZapi';
           activeCreds.push({
             unitId: row.unitId,
             instanceId: row.uazapiInstanceId,
             label: row.label,
             serverUrl: row.uazapiServerUrl || getDefaultUazapiServerUrl(),
             token: tok,
+            operatorHint: opHint,
           });
         }
       }
@@ -1047,6 +1078,7 @@ export function registerConfigRoutes(
           label: 'Instância Padrão',
           serverUrl: getDefaultUazapiServerUrl(),
           token: envToken,
+          operatorHint: req.authUser?.name || 'Operador UaZapi',
         });
       }
 
@@ -1059,12 +1091,12 @@ export function registerConfigRoutes(
 
       const [allThreads, allClients, firstUnit] = await Promise.all([
         db.select().from(whatsappThreads),
-        db.select({ id: clients.id, phone: clients.phone, whatsapp: clients.whatsapp, unitId: clients.unitId }).from(clients),
+        db.select({ id: clients.id, fullName: clients.fullName, phone: clients.phone, whatsapp: clients.whatsapp, unitId: clients.unitId }).from(clients),
         db.select().from(units).orderBy(units.id).limit(1),
       ]);
 
       const discoveredChats: Array<{
-        creds: UazapiCredentials;
+        creds: UazapiCredentials & { operatorHint: string };
         chat: { chatId: string; name: string; phone: string; unreadCount: number; lastMessagePreview: string };
       }> = [];
 
@@ -1078,9 +1110,10 @@ export function registerConfigRoutes(
       uazapiImportState.totalChats = discoveredChats.length;
 
       for (const { creds, chat } of discoveredChats) {
-        const matchedClient = allClients.find(
-          (c) => phonesMatchBR(c.whatsapp, chat.phone) || phonesMatchBR(c.phone, chat.phone)
-        );
+        const matchedClient =
+          allClients.find((c) => c.unitId === creds.unitId && (phonesMatchBR(c.whatsapp, chat.phone) || phonesMatchBR(c.phone, chat.phone))) ||
+          allClients.find((c) => phonesMatchBR(c.whatsapp, chat.phone) || phonesMatchBR(c.phone, chat.phone));
+        const unmaskedPhone = toPlus55UnmaskedPhone(chat.phone) || normalizePhone(chat.phone) || chat.phone;
         let thread = allThreads.find((t) => phonesMatchBR(t.contactPhone, chat.phone) && t.provider === 'uazapi');
         if (!thread) {
           const [created] = await db
@@ -1088,10 +1121,11 @@ export function registerConfigRoutes(
             .values({
               unitId: creds.unitId || matchedClient?.unitId || firstUnit[0]?.id || 1,
               clientId: matchedClient?.id ?? null,
-              contactName: chat.name || chat.phone,
-              contactPhone: normalizePhone(chat.phone) || chat.phone,
+              contactName: matchedClient?.fullName || chat.name || unmaskedPhone,
+              contactPhone: unmaskedPhone,
               provider: 'uazapi',
               uazapiInstanceId: creds.instanceId || null,
+              operatorName: creds.operatorHint,
               unreadCount: chat.unreadCount,
               lastMessagePreview: chat.lastMessagePreview || 'Importado via Histórico UaZapi',
               updatedAt: new Date(),
@@ -1099,11 +1133,27 @@ export function registerConfigRoutes(
             .returning();
           thread = created;
           allThreads.push(created);
+        } else {
+          await db
+            .update(whatsappThreads)
+            .set({
+              clientId: thread.clientId ?? matchedClient?.id ?? null,
+              contactPhone: unmaskedPhone,
+              operatorName: thread.operatorName || creds.operatorHint,
+              uazapiInstanceId: creds.instanceId || thread.uazapiInstanceId,
+            })
+            .where(eq(whatsappThreads.id, thread.id));
         }
 
         const msgs = await findUazapiMessages(creds, chat.chatId, 25).catch(() => []);
         for (const m of msgs) {
           if (!m.body) continue;
+          const msgOpName =
+            (m.operatorName && m.operatorName !== 'Consultor UaZapi' ? m.operatorName : '') ||
+            (m.fromMe && m.senderName && m.senderName !== 'Consultor UaZapi' ? m.senderName : '') ||
+            creds.operatorHint ||
+            req.authUser?.name ||
+            'Operador UaZapi';
           const dup = await db
             .select({ id: whatsappMessages.id })
             .from(whatsappMessages)
@@ -1117,7 +1167,12 @@ export function registerConfigRoutes(
             contentType: m.type,
             body: m.body,
             ackStatus: m.fromMe ? 2 : null,
-            senderName: m.fromMe ? 'Consultor UaZapi' : m.senderName || chat.name || chat.phone,
+            deliveryProvider: 'uazapi',
+            deliveryStatus: m.fromMe ? 'sent' : 'received',
+            operatorName: msgOpName,
+            senderName: m.fromMe
+              ? msgOpName
+              : m.senderName || matchedClient?.fullName || chat.name || unmaskedPhone,
             createdAt: new Date(m.timestampMs),
           });
           uazapiImportState.messagesInserted += 1;

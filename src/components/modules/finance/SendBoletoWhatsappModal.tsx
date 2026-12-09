@@ -16,6 +16,7 @@ import {
   getActiveUnitHeader,
   getAuthToken,
   parseJsonResponse,
+  toPlus55UnmaskedPhone,
 } from '../../../lib/api.ts';
 import { buildSantanderBoletoPdfFile } from '../../../lib/santanderBoletoPdf.ts';
 import {
@@ -106,7 +107,7 @@ export const SendBoletoWhatsappModal: React.FC<SendBoletoWhatsappModalProps> = (
         const t = pData.title;
         const cl = pData.client;
         const contactPhone = cl?.whatsapp || cl?.phone || '';
-        setPhone(contactPhone);
+        setPhone(toPlus55UnmaskedPhone(contactPhone) || contactPhone);
 
         const bal = (t.currentBalanceCents ?? 0) > 0 ? (t.currentBalanceCents ?? 0) : t.amountCents;
         const lines: string[] = [
@@ -154,6 +155,7 @@ export const SendBoletoWhatsappModal: React.FC<SendBoletoWhatsappModalProps> = (
       setErr('Informe um telefone/WhatsApp válido com DDD (mínimo 8 dígitos).');
       return;
     }
+    const normalizedPhone = toPlus55UnmaskedPhone(phone) || cleanDigits;
     if (!messageText.trim()) {
       setErr('Informe o texto da mensagem para envio.');
       return;
@@ -165,8 +167,8 @@ export const SendBoletoWhatsappModal: React.FC<SendBoletoWhatsappModalProps> = (
       const threadRes = await apiFetch<{ thread: WhatsappThread }>('/api/whatsapp/threads', {
         method: 'POST',
         body: JSON.stringify({
-          contactPhone: cleanDigits,
-          contactName: client?.fullName || title.clientName || cleanDigits,
+          contactPhone: normalizedPhone,
+          contactName: client?.fullName || title.clientName || normalizedPhone,
           provider,
           unitId: title.unitId,
           clientId: title.clientId,
@@ -370,7 +372,11 @@ export const SendBoletoWhatsappModal: React.FC<SendBoletoWhatsappModalProps> = (
                     type="text"
                     value={phone}
                     onChange={(e) => setPhone(e.target.value)}
-                    placeholder="(81) 99999-9999"
+                    onBlur={() => {
+                      const norm = toPlus55UnmaskedPhone(phone);
+                      if (norm) setPhone(norm);
+                    }}
+                    placeholder="+5581999990000"
                     className="w-full rounded-lg border border-slate-300 bg-white pl-8 pr-3 py-2 font-mono text-xs dark:border-slate-600 dark:bg-slate-950 dark:text-slate-100"
                   />
                 </div>

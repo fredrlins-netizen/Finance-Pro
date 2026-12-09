@@ -11,6 +11,7 @@ import {
   Mic,
   PanelRightClose,
   Paperclip,
+  Phone,
   Plus,
   RefreshCw,
   Search,
@@ -19,7 +20,8 @@ import {
   Volume2,
   X,
 } from 'lucide-react';
-import { apiFetch, formatDateTimeBR, getActiveUnitHeader, getAuthToken, parseJsonResponse } from '../lib/api.ts';
+import { apiFetch, formatDateTimeBR, getActiveUnitHeader, getAuthToken, parseJsonResponse, toPlus55UnmaskedPhone } from '../lib/api.ts';
+import { WhatsappVoiceCallIviBar } from './WhatsappVoiceCallIviBar.tsx';
 import {
   GotalkChannelPublic,
   GotalkHsmTemplate,
@@ -110,6 +112,7 @@ export const FixedWhatsAppDock: React.FC<FixedWhatsAppDockProps> = ({
   const [newInstanceId, setNewInstanceId] = useState('');
   const [busy, setBusy] = useState(false);
   const [syncing, setSyncing] = useState(false);
+  const [showCallBar, setShowCallBar] = useState(false);
   const [toast, setToast] = useState('');
   const [errorBanner, setErrorBanner] = useState('');
 
@@ -224,13 +227,14 @@ export const FixedWhatsAppDock: React.FC<FixedWhatsAppDockProps> = ({
     }
     setBusy(true);
     try {
+      const normalized = toPlus55UnmaskedPhone(newPhone) || newPhone.trim();
       const res = await apiFetch<{ thread: WhatsappThread }>('/api/whatsapp/threads', {
         method: 'POST',
         body: JSON.stringify({
           unitId: Number(getActiveUnitHeader()) || 1,
           provider: newProvider,
-          contactPhone: newPhone.trim(),
-          contactName: newName.trim() || undefined,
+          contactPhone: normalized,
+          contactName: newName.trim() || normalized,
           uazapiInstanceId: newProvider === 'uazapi' ? newInstanceId || undefined : undefined,
         }),
       });
@@ -413,6 +417,19 @@ export const FixedWhatsAppDock: React.FC<FixedWhatsAppDockProps> = ({
           )}
           <button
             type="button"
+            onClick={() => setShowCallBar((s) => !s)}
+            disabled={!activeThread}
+            title="Ligar via UaZapi com escuta e resumo da Ivi"
+            className={`p-1.5 rounded-md border ${
+              showCallBar
+                ? 'border-emerald-600 bg-emerald-50 text-emerald-700 dark:border-emerald-500 dark:bg-emerald-950/60 dark:text-emerald-300'
+                : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-emerald-700 dark:text-emerald-400 hover:bg-slate-100 dark:hover:bg-slate-700'
+            }`}
+          >
+            <Phone className="w-3.5 h-3.5" />
+          </button>
+          <button
+            type="button"
             onClick={handleSimulateInboundAudio}
             disabled={busy || !activeThread}
             title="Simular recebimento de áudio para Ivi transcrever"
@@ -553,7 +570,16 @@ export const FixedWhatsAppDock: React.FC<FixedWhatsAppDockProps> = ({
       {/* Persistent Thread Provider/Instance Switcher */}
       {activeThread && (
         <div className="px-3 py-1.5 border-b border-slate-100 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/70 flex items-center justify-between gap-2 text-[11px]">
-          <span className="font-mono text-slate-500 dark:text-slate-400 truncate">{activeThread.contactPhone}</span>
+          <div className="min-w-0">
+            <div className="font-mono text-slate-600 dark:text-slate-300 truncate">
+              {toPlus55UnmaskedPhone(activeThread.contactPhone) || activeThread.contactPhone}
+            </div>
+            {activeThread.operatorName && (
+              <div className="text-[10px] text-slate-500 dark:text-slate-400 truncate">
+                Op: {activeThread.operatorName}
+              </div>
+            )}
+          </div>
           <div className="flex items-center gap-1 shrink-0">
             <select
               value={activeThread.provider}
@@ -593,6 +619,19 @@ export const FixedWhatsAppDock: React.FC<FixedWhatsAppDockProps> = ({
         </div>
       )}
 
+      {showCallBar && activeThread && (
+        <div className="px-2.5 py-2 border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900">
+          <WhatsappVoiceCallIviBar
+            compact
+            clientId={activeThread.clientId}
+            thread={activeThread}
+            phone={activeThread.contactPhone}
+            contactName={activeThread.contactName}
+            onCallCompleted={loadThreads}
+          />
+        </div>
+      )}
+
       {errorBanner && (
         <div className="bg-red-600 text-white text-[11px] font-medium px-3 py-1.5 flex items-center justify-between gap-2">
           <span className="truncate">{errorBanner}</span>
@@ -624,8 +663,15 @@ export const FixedWhatsAppDock: React.FC<FixedWhatsAppDockProps> = ({
               }`}
             >
               <div className="flex items-center justify-between gap-2 text-[10px] text-slate-500 dark:text-slate-400 mb-1">
-                <span className="font-semibold text-slate-700 dark:text-slate-200">{msg.senderName}</span>
-                <span className="font-mono flex items-center gap-1">
+                <span className="font-semibold text-slate-700 dark:text-slate-200 truncate">
+                  {msg.senderName}
+                  {msg.operatorName && msg.operatorName !== msg.senderName && (
+                    <span className="ml-1 font-normal text-emerald-700 dark:text-emerald-300">
+                      · Op: {msg.operatorName}
+                    </span>
+                  )}
+                </span>
+                <span className="font-mono flex items-center gap-1 shrink-0">
                   {formatDateTimeBR(msg.createdAt)}
                   {isOutbound && msg.ackStatus === 1 && <Check className="w-3 h-3 text-slate-400 dark:text-slate-400" />}
                   {isOutbound && msg.ackStatus === 2 && <CheckCheck className="w-3 h-3 text-slate-500 dark:text-slate-400" />}

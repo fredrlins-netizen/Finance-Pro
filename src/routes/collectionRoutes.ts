@@ -14,6 +14,7 @@ import {
   collaborators,
   collectionCases,
   collectionNotes,
+  collectionPixNotifications,
   collectionReports,
   documentObjects,
   financialTitles,
@@ -38,6 +39,7 @@ import {
   type CollectionDebtSnapshot,
   type CollectionNoteAttachment,
 } from '../db/schema.ts';
+import { ensureSantanderPixRuntimeSchema } from '../services/santander.ts';
 import { ensureCommonCadastrosSeed, ensureInitialSeed } from '../db/seed.ts';
 import { dispatchIviSectorNotification } from '../services/internalMessaging.ts';
 import {
@@ -61,6 +63,7 @@ import {
   parsePositiveIntId,
   sanitizeErrorMessage,
 } from '../utils/validation.ts';
+import { phonesMatchBR } from '../services/gotalk.ts';
 
 const receiptUpload = multer({
   storage: multer.memoryStorage(),
@@ -537,6 +540,8 @@ export function registerCollectionRoutes(
                   covenantCode: cfg.covenantCode,
                   workspaceId: cfg.workspaceId,
                   pixKey: cfg.pixKey,
+                  pixKeyType: cfg.pixKeyType,
+                  pixWebhookUrl: cfg.pixWebhookUrl,
                   hasClientId: Boolean(cfg.clientId || process.env.SANTANDER_CLIENT_ID),
                   hasClientSecret: Boolean(cfg.clientSecretEncrypted || process.env.SANTANDER_CLIENT_SECRET),
                   hasCertificate: Boolean(cfg.pfxBase64Encrypted || (cfg.certPemEncrypted && cfg.keyPemEncrypted)),
@@ -1991,13 +1996,14 @@ export function registerCollectionRoutes(
       const validClientId = parsePositiveIntId(clientId);
       if (!validClientId) return res.status(400).json({ error: 'clientId inválido.' });
 
-      const [clientRows, threads, clientTitles] = await Promise.all([
+      const [clientRows, threads, clientTitles, allUsers] = await Promise.all([
         db.select().from(clients).where(eq(clients.id, validClientId)).limit(1),
         db.select().from(whatsappThreads).orderBy(desc(whatsappThreads.updatedAt)),
         db
           .select()
           .from(financialTitles)
           .where(and(eq(financialTitles.clientId, validClientId), eq(financialTitles.scope, 'RECEBER'))),
+        db.select({ id: users.id, name: users.name }).from(users),
       ]);
       const cl = clientRows[0];
       if (!cl) return res.status(404).json({ error: 'Cliente não encontrado.' });
@@ -2005,11 +2011,12 @@ export function registerCollectionRoutes(
         return res.status(403).json({ error: 'Sem permissão para resumir conversas desta unidade.' });
       }
 
-      const phoneDigits = (cl.whatsapp || cl.phone || '').replace(/\D/g, '').slice(-8);
+      const userById = new Map(allUsers.map((u) => [u.id, u.name]));
       const clientThreads = threads.filter(
         (th) =>
           th.clientId === cl.id ||
-          (phoneDigits.length >= 8 && th.contactPhone.replace(/\D/g, '').endsWith(phoneDigits))
+          phonesMatchBR(th.contactPhone, cl.whatsapp) ||
+          phonesMatchBR(th.contactPhone, cl.phone)
       );
       const targetThreads = threadId
         ? clientThreads.filter((th) => th.id === Number(threadId))
@@ -2025,8 +2032,15 @@ export function registerCollectionRoutes(
               .orderBy(asc(whatsappMessages.createdAt))
           : [];
 
-      const threadProviderMap = new Map(effectiveThreads.map((t) => [t.id, t.provider]));
-      const activeThread = effectiveThreads[0] || null;
+      const threadMap = new Map(effectiveThreads.map((t) => [t.id, t]));
+      const resolveThreadOperator = (th: typeof effectiveThreads[number] | null) =>
+        (th?.operatorName && th.operatorName.trim()) ||
+        (th?.assignedOperatorId ? userById.get(th.assignedOperatorId) || null : null) ||
+        null;
+
+      const activeThread =
+        effectiveThreads.find((t) => Boolean(resolveThreadOperator(t))) || effectiveThreads[0] || null;
+      const resolvedOperatorName = resolveThreadOperator(activeThread) || 'Operador da Equipe';
       const openBalanceCents = clientTitles
         .filter((t) => !EXCLUDED_PORTFOLIO_STATUSES.has(normStatusUpper(t.status)))
         .reduce((s, t) => s + Number(t.currentBalanceCents ?? t.amountCents ?? 0), 0);
@@ -2035,21 +2049,29 @@ export function registerCollectionRoutes(
       const summary = await iviSummarizeCollectionWhatsapp({
         clientName: cl.fullName,
         cpfCnpj: cl.cpfCnpj,
-        operatorName: activeThread?.operatorName || 'Operador da Equipe',
+        operatorName: resolvedOperatorName,
         providerLabel: providerSet.join(' + ') || 'WhatsApp',
         openBalanceFormatted: (openBalanceCents / 100).toLocaleString('pt-BR', {
           style: 'currency',
           currency: 'BRL',
         }),
-        messages: messages.map((m) => ({
-          direction: m.direction,
-          senderName: m.senderName,
-          contentType: m.contentType,
-          body: m.body,
-          audioTranscript: m.iviAudioTranscript,
-          createdAt: m.createdAt ? new Date(m.createdAt).toLocaleString('pt-BR') : '',
-          provider: threadProviderMap.get(m.threadId) || 'gotalk',
-        })),
+        messages: messages.map((m) => {
+          const th = threadMap.get(m.threadId) || null;
+          const thOp = resolveThreadOperator(th) || resolvedOperatorName;
+          return {
+            direction: m.direction,
+            senderName:
+              m.direction === 'outbound'
+                ? m.operatorName || m.senderName || thOp
+                : m.senderName || cl.fullName,
+            contentType: m.contentType,
+            body: m.body,
+            audioTranscript: m.iviAudioTranscript,
+            attachmentName: m.attachmentName,
+            createdAt: m.createdAt ? new Date(m.createdAt).toLocaleString('pt-BR') : '',
+            provider: th?.provider || 'gotalk',
+          };
+        }),
       });
 
       res.json(summary);
@@ -2494,4 +2516,78 @@ export function registerCollectionRoutes(
       res.status(500).json({ error: 'Erro ao gerar análise estadual e mensal da Ivi.' });
     }
   });
+
+  // ---------------------------------------------------------------------------
+  // Notificações em Tempo Real de Chegada de PIX (Grupo Cobrança Operacional)
+  // ---------------------------------------------------------------------------
+  app.get(
+    '/api/collection/pix-notifications',
+    requireAuth,
+    requireAnyModule('collection', 'finance'),
+    async (req: AuthRequest, res) => {
+      try {
+        await ensureSantanderPixRuntimeSchema();
+        const allowedUnits = getAllowedUnitIds(req);
+        const userId = req.authUser!.id;
+        const sevenDaysAgo = new Date(Date.now() - 7 * 86400000);
+
+        const rows = await db
+          .select()
+          .from(collectionPixNotifications)
+          .orderBy(desc(collectionPixNotifications.createdAt))
+          .limit(30);
+
+        const visible = rows.filter((r) => {
+          if (new Date(r.createdAt) < sevenDaysAgo) return false;
+          if (allowedUnits !== null && !allowedUnits.includes(r.unitId)) return false;
+          const dismissed = Array.isArray(r.dismissedByUserIds) ? r.dismissedByUserIds : [];
+          return !dismissed.includes(userId);
+        });
+
+        res.json({ notifications: visible });
+      } catch (error) {
+        res.status(500).json({
+          error: sanitizeErrorMessage(error, 'Erro ao carregar notificações de recebimento PIX.'),
+        });
+      }
+    }
+  );
+
+  app.post(
+    '/api/collection/pix-notifications/:id/dismiss',
+    requireAuth,
+    requireAnyModule('collection', 'finance'),
+    async (req: AuthRequest, res) => {
+      try {
+        await ensureSantanderPixRuntimeSchema();
+        const id = parsePositiveIntId(req.params.id);
+        if (!id) return res.status(400).json({ error: 'ID de notificação inválido.' });
+
+        const [row] = await db
+          .select()
+          .from(collectionPixNotifications)
+          .where(eq(collectionPixNotifications.id, id))
+          .limit(1);
+        if (!row) return res.status(404).json({ error: 'Notificação não encontrada.' });
+        if (!isUnitPermitted(req, row.unitId)) {
+          return res.status(403).json({ error: 'Sem permissão para esta unidade.' });
+        }
+
+        const userId = req.authUser!.id;
+        const current = Array.isArray(row.dismissedByUserIds) ? row.dismissedByUserIds : [];
+        if (!current.includes(userId)) {
+          await db
+            .update(collectionPixNotifications)
+            .set({ dismissedByUserIds: [...current, userId] })
+            .where(eq(collectionPixNotifications.id, id));
+        }
+        res.json({ ok: true });
+      } catch (error) {
+        res.status(500).json({
+          error: sanitizeErrorMessage(error, 'Erro ao dispensar notificação PIX.'),
+        });
+      }
+    }
+  );
 }
+

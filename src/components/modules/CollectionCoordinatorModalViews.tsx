@@ -15,8 +15,6 @@ import {
   Monitor,
   Paperclip,
   Phone,
-  PhoneCall,
-  PhoneOff,
   RefreshCw,
   Send,
   ShieldAlert,
@@ -25,7 +23,6 @@ import {
   Upload,
   User,
   UserCheck,
-  Video,
   X,
 } from 'lucide-react';
 import {
@@ -37,8 +34,11 @@ import {
   getActiveUnitHeader,
   getAuthToken,
   parseJsonResponse,
+  toPlus55UnmaskedPhone,
 } from '../../lib/api.ts';
+import { useTheme } from '../../lib/theme.tsx';
 import { DossierDocumentPreviewModal } from '../DossierDocumentViewer.tsx';
+import { WhatsappVoiceCallIviBar } from '../WhatsappVoiceCallIviBar.tsx';
 import {
   Admission,
   AuditLogEntry,
@@ -57,9 +57,7 @@ import {
   RecalcScenario,
   SeriesItem,
   TitleSettlement,
-  UazapiInstanceOption,
   Unit,
-  WhatsappCallLogItem,
   WhatsappMessage,
   WhatsappThread,
 } from '../../types.ts';
@@ -149,7 +147,7 @@ function playBlockedClientAlertTone() {
   }
 }
 
-async function downloadAuthenticatedDocument(doc: DocumentObject) {
+export async function downloadAuthenticatedDocument(doc: DocumentObject) {
   const url = doc.storageUri?.startsWith('/api/')
     ? doc.storageUri
     : `/api/documents/${doc.id}/download`;
@@ -1268,345 +1266,19 @@ export const AuditHistoryModal: React.FC<{
 // -----------------------------------------------------------------------------
 // 4B. PAINEL REUTILIZÁVEL DE LIGAÇÃO VIA UAZAPI (VOZ / VÍDEO + HISTÓRICO)
 // -----------------------------------------------------------------------------
-function formatCallDurationClock(seconds: number): string {
-  const safe = Math.max(0, Math.floor(seconds));
-  const mm = String(Math.floor(safe / 60)).padStart(2, '0');
-  const ss = String(safe % 60).padStart(2, '0');
-  return `${mm}:${ss}`;
-}
-
 export const UazapiCallPanel: React.FC<{
   client?: Client | null;
   thread?: WhatsappThread | null;
+  allowVideo?: boolean;
   onCallLogged?: () => Promise<void> | void;
-}> = ({ client, thread, onCallLogged }) => {
-  const defaultPhone = useMemo(
-    () => client?.whatsapp || client?.phone || thread?.contactPhone || '',
-    [client?.whatsapp, client?.phone, thread?.contactPhone]
-  );
-
-  const [phoneInput, setPhoneInput] = useState(defaultPhone);
-  const [instances, setInstances] = useState<UazapiInstanceOption[]>([]);
-  const [selectedInstanceId, setSelectedInstanceId] = useState('');
-  const [envConfigured, setEnvConfigured] = useState(false);
-  const [calls, setCalls] = useState<WhatsappCallLogItem[]>([]);
-  const [loadingCalls, setLoadingCalls] = useState(false);
-  const [dialing, setDialing] = useState(false);
-  const [terminating, setTerminating] = useState(false);
-  const [activeCall, setActiveCall] = useState<WhatsappCallLogItem | null>(null);
-  const [elapsedSeconds, setElapsedSeconds] = useState(0);
-  const [callFeedback, setCallFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
-  const [historyExpanded, setHistoryExpanded] = useState(false);
-
-  useEffect(() => {
-    setPhoneInput(defaultPhone);
-    setCallFeedback(null);
-    setActiveCall(null);
-    setElapsedSeconds(0);
-  }, [client?.id, thread?.id, defaultPhone]);
-
-  const loadCallData = useCallback(async () => {
-    if (!client?.id && !thread?.id && !defaultPhone) return;
-    setLoadingCalls(true);
-    try {
-      const qs = new URLSearchParams();
-      if (client?.id) qs.set('clientId', String(client.id));
-      if (thread?.id) qs.set('threadId', String(thread.id));
-      if (defaultPhone) qs.set('phone', defaultPhone);
-      const res = await apiFetch<{
-        calls: WhatsappCallLogItem[];
-        instances: UazapiInstanceOption[];
-        envConfigured?: boolean;
-      }>(`/api/whatsapp/uazapi/calls?${qs.toString()}`);
-
-      const loadedCalls = res.calls || [];
-      setCalls(loadedCalls);
-      setInstances(res.instances || []);
-      setEnvConfigured(Boolean(res.envConfigured));
-
-      const preferred =
-        thread?.uazapiInstanceId ||
-        (res.instances || []).find((i) => i.isConnected)?.uazapiInstanceId ||
-        (res.instances || [])[0]?.uazapiInstanceId ||
-        '';
-      setSelectedInstanceId((prev) => prev || preferred);
-
-      const ongoing = loadedCalls.find((c) => c.status === 'initiated');
-      if (ongoing) {
-        setActiveCall(ongoing);
-        const diff = Math.max(
-          0,
-          Math.floor((Date.now() - new Date(ongoing.createdAt).getTime()) / 1000)
-        );
-        setElapsedSeconds(diff);
-      }
-    } catch {
-      // ignore load failure silently until manual action
-    } finally {
-      setLoadingCalls(false);
-    }
-  }, [client?.id, thread?.id, thread?.uazapiInstanceId, defaultPhone]);
-
-  useEffect(() => {
-    void loadCallData();
-  }, [loadCallData]);
-
-  useEffect(() => {
-    if (!activeCall || activeCall.status !== 'initiated') return;
-    const timer = window.setInterval(() => {
-      setElapsedSeconds((prev) => prev + 1);
-    }, 1000);
-    return () => window.clearInterval(timer);
-  }, [activeCall]);
-
-  const handleStartCall = async (isVideo: boolean) => {
-    if (!phoneInput.trim()) {
-      setCallFeedback({ type: 'err', text: 'Informe o número com DDD para discar via Uazapi.' });
-      return;
-    }
-    setDialing(true);
-    setCallFeedback(null);
-    try {
-      const res = await apiFetch<{
-        ok: boolean;
-        call?: WhatsappCallLogItem;
-        result?: { detail?: string };
-        error?: string;
-      }>('/api/whatsapp/uazapi/calls/start', {
-        method: 'POST',
-        body: JSON.stringify({
-          clientId: client?.id ?? null,
-          threadId: thread?.id ?? null,
-          phone: phoneInput.trim(),
-          isVideo,
-          instanceId: selectedInstanceId || null,
-        }),
-      });
-      if (res.call) {
-        setActiveCall(res.call);
-        setElapsedSeconds(0);
-      }
-      setCallFeedback({
-        type: 'ok',
-        text:
-          res.result?.detail ||
-          `Ligação ${isVideo ? 'de vídeo' : 'de voz'} via Uazapi iniciada para ${phoneInput.trim()}.`,
-      });
-      await loadCallData();
-      if (onCallLogged) await onCallLogged();
-    } catch (err) {
-      setCallFeedback({
-        type: 'err',
-        text: err instanceof Error ? err.message : 'Falha ao iniciar ligação via Uazapi.',
-      });
-      await loadCallData();
-    } finally {
-      setDialing(false);
-    }
-  };
-
-  const handleTerminateCall = async () => {
-    if (!activeCall) return;
-    setTerminating(true);
-    setCallFeedback(null);
-    try {
-      const res = await apiFetch<{ ok: boolean; call?: WhatsappCallLogItem }>(
-        `/api/whatsapp/uazapi/calls/${activeCall.id}/terminate`,
-        { method: 'POST' }
-      );
-      setActiveCall(null);
-      setElapsedSeconds(0);
-      setCallFeedback({
-        type: 'ok',
-        text: `Ligação encerrada (${formatCallDurationClock(res.call?.durationSeconds || elapsedSeconds)}).`,
-      });
-      await loadCallData();
-    } catch (err) {
-      setCallFeedback({
-        type: 'err',
-        text: err instanceof Error ? err.message : 'Erro ao encerrar ligação via Uazapi.',
-      });
-    } finally {
-      setTerminating(false);
-    }
-  };
-
+}> = ({ client, thread, allowVideo = true, onCallLogged }) => {
   return (
-    <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-3 space-y-2.5 dark:border-slate-700 dark:bg-slate-800/60">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2">
-          <PhoneCall className="w-4 h-4 text-emerald-700 shrink-0 dark:text-emerald-300" />
-          <span className="font-display text-xs font-bold text-slate-900 dark:text-slate-100">
-            Ligação via Uazapi (WhatsApp Voz/Vídeo)
-          </span>
-        </div>
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={() => setHistoryExpanded((v) => !v)}
-            className="text-[11px] font-semibold text-slate-600 hover:text-slate-900 underline dark:text-slate-300 dark:hover:text-white"
-          >
-            {historyExpanded ? 'Ocultar histórico' : `Histórico (${calls.length})`}
-          </button>
-          <button
-            type="button"
-            onClick={() => void loadCallData()}
-            title="Atualizar chamadas Uazapi"
-            className="p-1 rounded border border-slate-200 bg-white text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800"
-          >
-            <RefreshCw className={`w-3 h-3 ${loadingCalls ? 'animate-spin' : ''}`} />
-          </button>
-        </div>
-      </div>
-
-      {activeCall && activeCall.status === 'initiated' ? (
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-300 bg-emerald-50 px-3 py-2 dark:border-emerald-800/70 dark:bg-emerald-950/50">
-          <div className="flex items-center gap-2 min-w-0">
-            <span className="inline-block w-2.5 h-2.5 rounded-full bg-emerald-600 animate-pulse shrink-0" />
-            <div className="min-w-0">
-              <div className="text-xs font-bold text-emerald-950 truncate dark:text-emerald-300">
-                Chamada {activeCall.callType === 'video' ? 'de Vídeo' : 'de Voz'} ativa ·{' '}
-                <span className="font-mono">{activeCall.toNumber}</span>
-              </div>
-              <div className="text-[10px] font-mono text-emerald-800 dark:text-emerald-300">
-                Duração: {formatCallDurationClock(elapsedSeconds)} · Operador:{' '}
-                {activeCall.initiatedByName || 'Coordenação'}
-              </div>
-            </div>
-          </div>
-          <button
-            type="button"
-            disabled={terminating}
-            onClick={() => void handleTerminateCall()}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-red-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-red-700 disabled:opacity-50"
-          >
-            <PhoneOff className="w-3.5 h-3.5" />
-            {terminating ? 'Encerrando...' : 'Encerrar Ligação'}
-          </button>
-        </div>
-      ) : (
-        <div className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-center">
-          <div className="sm:col-span-4">
-            <input
-              type="text"
-              value={phoneInput}
-              onChange={(e) => setPhoneInput(e.target.value)}
-              placeholder="DDD + Telefone (ex: 5511999999999)"
-              className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-mono text-slate-900 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
-            />
-          </div>
-          <div className="sm:col-span-4">
-            <select
-              value={selectedInstanceId}
-              onChange={(e) => setSelectedInstanceId(e.target.value)}
-              aria-label="Instância Uazapi para ligação"
-              className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-800 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
-            >
-              {instances.length === 0 ? (
-                <option value="">
-                  {envConfigured ? 'Instância Uazapi padrão (.env)' : 'Instância padrão Uazapi'}
-                </option>
-              ) : (
-                instances.map((inst) => (
-                  <option key={inst.uazapiInstanceId || inst.id} value={inst.uazapiInstanceId}>
-                    {inst.label || inst.uazapiInstanceId} ({inst.isConnected ? 'Conectada' : 'Desconectada'})
-                  </option>
-                ))
-              )}
-            </select>
-          </div>
-          <div className="sm:col-span-4 flex items-center gap-1.5">
-            <button
-              type="button"
-              disabled={dialing || !phoneInput.trim()}
-              onClick={() => void handleStartCall(false)}
-              className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
-            >
-              <Phone className="w-3.5 h-3.5 shrink-0" />
-              {dialing ? 'Discando...' : 'Ligar Voz'}
-            </button>
-            <button
-              type="button"
-              disabled={dialing || !phoneInput.trim()}
-              onClick={() => void handleStartCall(true)}
-              className="inline-flex items-center justify-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-800 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-600 dark:bg-slate-900 dark:text-slate-100 dark:hover:bg-slate-800"
-              title="Iniciar chamada de vídeo via Uazapi"
-            >
-              <Video className="w-3.5 h-3.5 text-blue-700 shrink-0 dark:text-blue-300" />
-              Vídeo
-            </button>
-          </div>
-        </div>
-      )}
-
-      {callFeedback && (
-        <div
-          className={`rounded-lg px-2.5 py-1.5 text-[11px] font-medium border ${
-            callFeedback.type === 'ok'
-              ? 'border-emerald-200 bg-emerald-50 text-emerald-900 dark:border-emerald-800/70 dark:bg-emerald-950/50 dark:text-emerald-300'
-              : 'border-red-200 bg-red-50 text-red-800 dark:border-red-800/70 dark:bg-red-950/50 dark:text-red-300'
-          }`}
-        >
-          {callFeedback.text}
-        </div>
-      )}
-
-      {historyExpanded && (
-        <div className="border-t border-slate-200 pt-2 space-y-1.5 dark:border-slate-700">
-          {calls.length === 0 ? (
-            <div className="text-[11px] text-slate-500 py-1 dark:text-slate-400">
-              Nenhuma ligação Uazapi registrada para este cliente ainda.
-            </div>
-          ) : (
-            <div className="max-h-40 overflow-y-auto divide-y divide-slate-200 rounded-lg border border-slate-200 bg-white dark:divide-slate-700 dark:border-slate-700 dark:bg-slate-900">
-              {calls.map((c) => (
-                <div key={c.id} className="px-2.5 py-1.5 flex items-center justify-between gap-2 text-[11px]">
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-1.5 font-semibold text-slate-900 dark:text-slate-100">
-                      {c.callType === 'video' ? (
-                        <Video className="w-3 h-3 text-blue-700 shrink-0 dark:text-blue-300" />
-                      ) : (
-                        <Phone className="w-3 h-3 text-emerald-700 shrink-0 dark:text-emerald-300" />
-                      )}
-                      <span className="font-mono">{c.toNumber}</span>
-                      <span
-                        className={`font-mono text-[10px] uppercase px-1.5 py-0.5 rounded ${
-                          c.status === 'failed'
-                            ? 'bg-red-50 text-red-700 border border-red-200 dark:bg-red-950/50 dark:text-red-300 dark:border-red-800/70'
-                            : c.status === 'ended'
-                            ? 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-200'
-                            : 'bg-emerald-50 text-emerald-800 border border-emerald-200 dark:bg-emerald-950/50 dark:text-emerald-300 dark:border-emerald-800/70'
-                        }`}
-                      >
-                        {c.status === 'initiated'
-                          ? 'Iniciada'
-                          : c.status === 'ended'
-                          ? 'Encerrada'
-                          : c.status === 'failed'
-                          ? 'Falha'
-                          : c.status}
-                      </span>
-                    </div>
-                    {c.errorDetail && (
-                      <div className="text-[10px] text-red-700 truncate dark:text-red-300">{c.errorDetail}</div>
-                    )}
-                  </div>
-                  <div className="text-right shrink-0 font-mono text-[10px] text-slate-500 dark:text-slate-400">
-                    <div>
-                      {Number(c.durationSeconds || 0) > 0
-                        ? formatCallDurationClock(Number(c.durationSeconds || 0))
-                        : '—'}{' '}
-                      · {c.initiatedByName || 'Operador'}
-                    </div>
-                    <div>{formatDateTimeBR(c.createdAt)}</div>
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
-      )}
-    </div>
+    <WhatsappVoiceCallIviBar
+      client={client}
+      thread={thread}
+      allowVideo={allowVideo}
+      onCallCompleted={onCallLogged}
+    />
   );
 };
 
@@ -2547,7 +2219,7 @@ export const AdmissionDetailModal: React.FC<{
                       <div className="font-semibold text-slate-900 truncate dark:text-slate-100">
                         {admActiveThread.contactName || clientResp?.fullName || `#${admission.clientId}`}{' '}
                         <span className="font-mono text-slate-500 dark:text-slate-400">
-                          ({admActiveThread.contactPhone})
+                          ({toPlus55UnmaskedPhone(admActiveThread.contactPhone) || admActiveThread.contactPhone})
                         </span>
                       </div>
                       <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
@@ -2588,11 +2260,12 @@ export const AdmissionDetailModal: React.FC<{
                               : 'bg-white border border-slate-200 text-slate-800 dark:bg-slate-900 dark:border-slate-700 dark:text-slate-100'
                           }`}
                         >
-                          <div className="text-[10px] opacity-75 font-mono mb-0.5 flex items-center justify-between gap-2">
-                            <span>
+                          <div className="text-[10px] opacity-85 font-mono mb-0.5 flex items-center justify-between gap-2">
+                            <span className="truncate">
                               {m.senderName || m.operatorName || (m.direction === 'outbound' ? 'Operador' : 'Cliente')}
+                              {m.operatorName && m.operatorName !== m.senderName ? ` · Op: ${m.operatorName}` : ''}
                             </span>
-                            <span>{formatDateTimeBR(m.createdAt)}</span>
+                            <span className="shrink-0">{formatDateTimeBR(m.createdAt)}</span>
                           </div>
                           {m.body && <div className="whitespace-pre-wrap">{m.body}</div>}
                           {m.iviAudioTranscript && (
@@ -2784,6 +2457,7 @@ interface ClientDetailResponse {
 export const ClientDetailModal: React.FC<{
   client: Client | null;
   initialTab?: 'dados' | 'whatsapp' | 'atendimentos';
+  focusBucket?: boolean;
   initialCollaboratorId?: number | null;
   initialAdmissionId?: number | null;
   admissions: Admission[];
@@ -2808,10 +2482,12 @@ export const ClientDetailModal: React.FC<{
   gotalkHsmTemplates: GotalkHsmTemplate[];
   onClose: () => void;
   onOpenAdmission: (adm: Admission) => void;
+  onOpenTitle?: (title: FinancialTitle) => void;
   onMessageSent: () => Promise<void>;
 }> = ({
   client,
   initialTab = 'dados',
+  focusBucket = false,
   initialCollaboratorId = null,
   initialAdmissionId = null,
   admissions,
@@ -2828,8 +2504,10 @@ export const ClientDetailModal: React.FC<{
   gotalkHsmTemplates,
   onClose,
   onOpenAdmission,
+  onOpenTitle,
   onMessageSent,
 }) => {
+  const { sidebarCollapsed } = useTheme();
   const [tab, setTab] = useState<'dados' | 'whatsapp' | 'atendimentos'>(initialTab);
   const [showBlockReason, setShowBlockReason] = useState(false);
   const [detailData, setDetailData] = useState<ClientDetailResponse | null>(null);
@@ -2844,9 +2522,11 @@ export const ClientDetailModal: React.FC<{
     initialCollaboratorId ? String(initialCollaboratorId) : ''
   );
 
-  // WhatsApp 3-Colunas: Anexos do Cliente (Bucket) + Resumo Ivi
+  // Anexos do Cliente (Bucket da Invicta) + Edição/Abertura de Título fallback + Resumo Ivi
   const [attachmentsOpen, setAttachmentsOpen] = useState(false);
+  const [bucketSearch, setBucketSearch] = useState('');
   const [previewBucketDoc, setPreviewBucketDoc] = useState<DocumentObject | null>(null);
+  const [fallbackEditingTitle, setFallbackEditingTitle] = useState<FinancialTitle | null>(null);
   const [iviSummaryCache, setIviSummaryCache] = useState<Record<string, IviWhatsappSummaryPayload>>({});
   const [iviSummaryLoading, setIviSummaryLoading] = useState(false);
   const [iviSummaryError, setIviSummaryError] = useState('');
@@ -2854,6 +2534,17 @@ export const ClientDetailModal: React.FC<{
   useEffect(() => {
     setTab(initialTab);
   }, [initialTab, client?.id]);
+
+  useEffect(() => {
+    if (!client?.id || !focusBucket || tab !== 'dados') return;
+    const timer = window.setTimeout(() => {
+      document.getElementById('client-bucket-docs-section')?.scrollIntoView({
+        behavior: 'smooth',
+        block: 'start',
+      });
+    }, 150);
+    return () => window.clearTimeout(timer);
+  }, [client?.id, focusBucket, tab]);
 
   useEffect(() => {
     setAttendanceCollabFilter(initialCollaboratorId ? String(initialCollaboratorId) : '');
@@ -2865,7 +2556,9 @@ export const ClientDetailModal: React.FC<{
     setMsgFeedback('');
     setSelectedThreadId(null);
     setAttachmentsOpen(false);
+    setBucketSearch('');
     setPreviewBucketDoc(null);
+    setFallbackEditingTitle(null);
     setIviSummaryError('');
     if (client.status === 'suspenso' || client.status === 'cancelado') {
       playBlockedClientAlertTone();
@@ -2896,18 +2589,28 @@ export const ClientDetailModal: React.FC<{
     return eligible || clientAdmissions[0];
   }, [clientAdmissions, initialAdmissionId]);
 
-  const clientBucketDocs = useMemo(() => {
-    if (!client) return [];
-    return documents
-      .filter((d) => !d.deletedAt && d.clientId === client.id)
-      .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
-  }, [documents, client]);
-
   const clientPortfolioTitles = useMemo(() => {
     if (!client) return [];
     const base = allReceberTitles && allReceberTitles.length > 0 ? allReceberTitles : portfolioTitles;
     return base.filter((t) => t.clientId === client.id && String(t.status || '').toUpperCase() !== 'CANCELADO');
   }, [portfolioTitles, allReceberTitles, client]);
+
+  const clientBucketDocs = useMemo(() => {
+    if (!client) return [];
+    const admIdSet = new Set(clientAdmissions.map((a) => a.id));
+    const receiptDocIdSet = new Set(
+      clientPortfolioTitles.map((t) => t.receiptDocId).filter((id): id is number => Boolean(id))
+    );
+    return documents
+      .filter(
+        (d) =>
+          !d.deletedAt &&
+          (d.clientId === client.id ||
+            (d.admissionId != null && admIdSet.has(d.admissionId)) ||
+            receiptDocIdSet.has(d.id))
+      )
+      .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+  }, [documents, client, clientAdmissions, clientPortfolioTitles]);
 
   const clientThreads = useMemo(() => {
     if (!client) return [];
@@ -3069,15 +2772,33 @@ export const ClientDetailModal: React.FC<{
     .filter((t) => String(t.status || '').toUpperCase() !== 'PAGO')
     .reduce((s, t) => s + Number(t.currentBalanceCents ?? t.amountCents ?? 0), 0);
 
+  const handleOpenTitleRow = (titleItem: FinancialTitle) => {
+    if (onOpenTitle) {
+      onOpenTitle(titleItem);
+    } else {
+      setFallbackEditingTitle(titleItem);
+    }
+  };
+
+  const filteredBucketDocs = clientBucketDocs.filter((d) => {
+    if (!bucketSearch.trim()) return true;
+    const q = bucketSearch.toLowerCase();
+    return (
+      d.fileName.toLowerCase().includes(q) ||
+      String(d.docCategory || '').toLowerCase().includes(q) ||
+      String(d.folderPath || '').toLowerCase().includes(q)
+    );
+  });
+
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4 dark:bg-slate-950/80"
+      className={`fixed top-14 bottom-0 right-0 left-0 ${
+        sidebarCollapsed ? 'lg:left-14' : 'lg:left-64'
+      } z-[48] flex bg-slate-900/45 p-2 sm:p-3 dark:bg-slate-950/75 transition-all`}
       onClick={onClose}
     >
       <div
-        className={`w-full ${
-          tab === 'whatsapp' ? 'max-w-6xl' : 'max-w-4xl'
-        } rounded-xl border border-slate-200 bg-white shadow-2xl overflow-hidden flex flex-col max-h-[92vh] transition-all dark:border-slate-700 dark:bg-slate-900`}
+        className="w-full h-full rounded-xl border border-slate-200 bg-white shadow-2xl overflow-hidden flex flex-col dark:border-slate-700 dark:bg-slate-900"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between gap-2 dark:border-slate-700">
@@ -3211,15 +2932,20 @@ export const ClientDetailModal: React.FC<{
 
               {/* Títulos do Cliente */}
               <div className="space-y-2.5">
-                <div className="flex items-center justify-between">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <h4 className="font-display text-xs font-bold uppercase tracking-wider text-slate-600 dark:text-slate-300">
                     Títulos do Cliente ({clientPortfolioTitles.length})
                   </h4>
-                  {loadingDetail && (
-                    <span className="text-[11px] text-slate-400 font-mono dark:text-slate-400">
-                      carregando fichas... / carregando aditivos...
+                  <div className="flex items-center gap-3">
+                    <span className="text-[11px] text-slate-400 dark:text-slate-400">
+                      Duplo clique ou clique em Abrir para visualizar o título
                     </span>
-                  )}
+                    {loadingDetail && (
+                      <span className="text-[11px] text-slate-400 font-mono dark:text-slate-400">
+                        carregando fichas... / carregando aditivos...
+                      </span>
+                    )}
+                  </div>
                 </div>
 
                 {(detailData?.admissionsDetail || [])
@@ -3249,7 +2975,9 @@ export const ClientDetailModal: React.FC<{
                           return (
                             <div
                               key={p.id}
-                              className="px-3.5 py-2 flex items-center justify-between gap-3"
+                              onDoubleClick={() => handleOpenTitleRow(p)}
+                              title="Duplo clique para abrir o título"
+                              className="px-3.5 py-2 flex items-center justify-between gap-3 cursor-pointer hover:bg-slate-50 transition-colors dark:hover:bg-slate-800/60"
                             >
                               <div className="min-w-0">
                                 <span className="font-mono font-semibold text-slate-900 dark:text-slate-100">
@@ -3274,6 +3002,17 @@ export const ClientDetailModal: React.FC<{
                                 <span className="font-bold text-slate-900 dark:text-slate-100">
                                   {formatBRL(stU === 'PAGO' ? 0 : p.currentBalanceCents ?? p.amountCents)}
                                 </span>
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    handleOpenTitleRow(p);
+                                  }}
+                                  className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2 py-1 font-sans text-[11px] font-semibold text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+                                >
+                                  <Eye className="w-3 h-3" />
+                                  Abrir
+                                </button>
                               </div>
                             </div>
                           );
@@ -3293,7 +3032,9 @@ export const ClientDetailModal: React.FC<{
                         return (
                           <div
                             key={p.id}
-                            className="px-3.5 py-2 flex items-center justify-between gap-3"
+                            onDoubleClick={() => handleOpenTitleRow(p)}
+                            title="Duplo clique para abrir o título"
+                            className="px-3.5 py-2 flex items-center justify-between gap-3 cursor-pointer hover:bg-slate-50 transition-colors dark:hover:bg-slate-800/60"
                           >
                             <div className="min-w-0">
                               <span className="font-mono font-semibold text-slate-900 dark:text-slate-100">
@@ -3318,6 +3059,17 @@ export const ClientDetailModal: React.FC<{
                               <span className="font-bold text-slate-900 dark:text-slate-100">
                                 {formatBRL(stU === 'PAGO' ? 0 : p.currentBalanceCents ?? p.amountCents)}
                               </span>
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  handleOpenTitleRow(p);
+                                }}
+                                className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2 py-1 font-sans text-[11px] font-semibold text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+                              >
+                                <Eye className="w-3 h-3" />
+                                Abrir
+                              </button>
                             </div>
                           </div>
                         );
@@ -3327,86 +3079,175 @@ export const ClientDetailModal: React.FC<{
                 )}
               </div>
 
-              {/* Admissões / Contratos */}
-              <div className="space-y-2.5">
-                <h4 className="font-display text-xs font-bold uppercase tracking-wider text-slate-600 dark:text-slate-300">
-                  Admissões / Contratos ({clientAdmissions.length})
-                </h4>
-                {clientAdmissions.length === 0 ? (
-                  <div className="rounded-lg border border-dashed border-slate-200 p-4 text-center text-slate-500 dark:border-slate-700 dark:text-slate-400">
-                    Nenhuma ficha de admissão vinculada a este cliente.
+              {/* Admissões / Contratos (Esquerda) + Documentos no Bucket da Invicta (Direita) */}
+              <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
+                <div className="lg:col-span-6 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <h4 className="font-display text-xs font-bold uppercase tracking-wider text-slate-600 dark:text-slate-300">
+                      Admissões / Contratos ({clientAdmissions.length})
+                    </h4>
+                    <span className="text-[11px] text-slate-400 dark:text-slate-400">
+                      Duplo clique no contrato para abrir
+                    </span>
                   </div>
-                ) : (
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                    {clientAdmissions.map((adm) => {
-                      const admDetail = detailData?.admissionsDetail.find(
-                        (d) => d.admissionId === adm.id
-                      );
-                      const admStatusUpper = String(adm.status || '').toUpperCase();
-                      const statusColor = ['APROVADA', 'FINALIZADA', 'CONCLUIDO', 'AUDITADA'].includes(
-                        admStatusUpper
-                      )
-                        ? 'text-emerald-700 dark:text-emerald-300'
-                        : admStatusUpper === 'REPROVADA'
-                        ? 'text-red-700 dark:text-red-300'
-                        : 'text-amber-700';
-                      return (
-                        <div
-                          key={adm.id}
-                          className="rounded-lg border border-slate-200 p-3.5 space-y-2 bg-white dark:border-slate-700 dark:bg-slate-900"
-                        >
-                          <div className="flex items-start justify-between gap-2">
-                            <div>
-                              <div className="font-semibold text-slate-900 dark:text-slate-100">
-                                Contrato{' '}
-                                <span className="font-mono">{adm.contractNumber || adm.protocolCode}</span>
+                  {clientAdmissions.length === 0 ? (
+                    <div className="rounded-lg border border-dashed border-slate-200 p-4 text-center text-slate-500 dark:border-slate-700 dark:text-slate-400">
+                      Nenhuma ficha de admissão vinculada a este cliente.
+                    </div>
+                  ) : (
+                    <div className="grid grid-cols-1 gap-3">
+                      {clientAdmissions.map((adm) => {
+                        const admDetail = detailData?.admissionsDetail.find(
+                          (d) => d.admissionId === adm.id
+                        );
+                        const admStatusUpper = String(adm.status || '').toUpperCase();
+                        const statusColor = ['APROVADA', 'FINALIZADA', 'CONCLUIDO', 'AUDITADA'].includes(
+                          admStatusUpper
+                        )
+                          ? 'text-emerald-700 dark:text-emerald-300'
+                          : admStatusUpper === 'REPROVADA'
+                          ? 'text-red-700 dark:text-red-300'
+                          : 'text-amber-700 dark:text-amber-300';
+                        return (
+                          <div
+                            key={adm.id}
+                            onDoubleClick={() => onOpenAdmission(adm)}
+                            title="Duplo clique para abrir a Ficha de Admissão / Contrato"
+                            className="rounded-lg border border-slate-200 p-3.5 space-y-2 bg-white cursor-pointer hover:border-slate-300 hover:bg-slate-50/70 transition-colors dark:border-slate-700 dark:bg-slate-900 dark:hover:border-slate-600 dark:hover:bg-slate-800/60"
+                          >
+                            <div className="flex items-start justify-between gap-2">
+                              <div>
+                                <div className="font-semibold text-slate-900 dark:text-slate-100">
+                                  Contrato{' '}
+                                  <span className="font-mono">{adm.contractNumber || adm.protocolCode}</span>
+                                </div>
+                                <div className={`font-mono text-[11px] font-bold uppercase ${statusColor}`}>
+                                  {adm.status}
+                                </div>
                               </div>
-                              <div className={`font-mono text-[11px] font-bold uppercase ${statusColor}`}>
-                                {adm.status}
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  onOpenAdmission(adm);
+                                }}
+                                className="inline-flex items-center gap-1 rounded border border-slate-200 px-2.5 py-1 text-[11px] font-semibold text-slate-800 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-100 dark:hover:bg-slate-800"
+                              >
+                                <Eye className="w-3 h-3" />
+                                Ver Ficha
+                              </button>
+                            </div>
+                            {admDetail?.hasAddendum && (
+                              <div className="text-[11px] font-semibold text-red-700 dark:text-red-300">
+                                Aditivo Contratual ({admDetail.addendumsCount}) ·{' '}
+                                {formatDateBR(admDetail.latestAddendumDate)}
+                              </div>
+                            )}
+                            <div className="grid grid-cols-3 gap-2 text-[11px] text-slate-600 pt-1 border-t border-slate-100 dark:text-slate-300 dark:border-slate-800">
+                              <div>
+                                <span className="block text-slate-400 dark:text-slate-400">Parcelas</span>
+                                <span className="font-mono font-semibold text-slate-800 dark:text-slate-100">
+                                  {adm.debtPaidInstallments ?? 0}/{adm.debtTotalInstallments ?? 0}
+                                </span>
+                              </div>
+                              <div>
+                                <span className="block text-slate-400 dark:text-slate-400">Negociado</span>
+                                <span className="font-mono font-semibold text-slate-800 tabular-nums dark:text-slate-100">
+                                  {formatBRL(
+                                    adm.serviceFeeCents || adm.financedAmountCents || adm.debtAmountCents
+                                  )}
+                                </span>
+                              </div>
+                              <div>
+                                <span className="block text-slate-400 dark:text-slate-400">Venc.</span>
+                                <span className="font-mono font-semibold text-slate-800 dark:text-slate-100">
+                                  Dia {adm.debtDueDay ?? '—'}
+                                </span>
                               </div>
                             </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+
+                {/* Documentos Associados ao Cliente no bucketdainvicta */}
+                <div
+                  id="client-bucket-docs-section"
+                  className={`lg:col-span-6 space-y-2.5 ${
+                    focusBucket ? 'rounded-xl ring-2 ring-blue-500/40 p-2 bg-blue-50/20 dark:bg-blue-950/10' : ''
+                  }`}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h4 className="font-display text-xs font-bold uppercase tracking-wider text-slate-600 flex items-center gap-1.5 dark:text-slate-300">
+                      <FolderOpen className="w-3.5 h-3.5 text-blue-700 dark:text-blue-300" />
+                      Documentos no Bucket da Invicta ({clientBucketDocs.length})
+                    </h4>
+                    {clientBucketDocs.length > 0 && (
+                      <input
+                        type="text"
+                        value={bucketSearch}
+                        onChange={(e) => setBucketSearch(e.target.value)}
+                        placeholder="Filtrar arquivo ou pasta..."
+                        className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] text-slate-800 focus:border-slate-900 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                      />
+                    )}
+                  </div>
+
+                  {filteredBucketDocs.length === 0 ? (
+                    <div className="rounded-lg border border-dashed border-slate-200 p-4 text-center text-slate-500 dark:border-slate-700 dark:text-slate-400">
+                      {clientBucketDocs.length === 0
+                        ? 'Nenhum documento armazenado no bucketdainvicta para este cliente.'
+                        : 'Nenhum documento encontrado para o filtro informado.'}
+                    </div>
+                  ) : (
+                    <div className="rounded-lg border border-slate-200 bg-white divide-y divide-slate-100 max-h-80 overflow-y-auto dark:border-slate-700 dark:bg-slate-900 dark:divide-slate-800">
+                      {filteredBucketDocs.map((doc) => (
+                        <div
+                          key={doc.id}
+                          onDoubleClick={() => setPreviewBucketDoc(doc)}
+                          title="Duplo clique para visualizar o documento no bucketdainvicta"
+                          className="px-3.5 py-2.5 flex items-center justify-between gap-3 cursor-pointer hover:bg-slate-50 transition-colors dark:hover:bg-slate-800/60"
+                        >
+                          <div className="min-w-0">
+                            <div className="font-semibold text-slate-900 truncate dark:text-slate-100">
+                              {doc.fileName}
+                            </div>
+                            <div className="text-[11px] font-mono text-slate-500 truncate dark:text-slate-400">
+                              {doc.docCategory || 'documento'} · {doc.folderPath || 'bucketdainvicta'} ·{' '}
+                              {formatBytes(doc.sizeBytes)} · {formatDateBR(doc.createdAt)}
+                            </div>
+                          </div>
+                          <div className="flex items-center gap-1.5 shrink-0">
                             <button
                               type="button"
-                              onClick={() => onOpenAdmission(adm)}
-                              className="inline-flex items-center gap-1 rounded border border-slate-200 px-2.5 py-1 text-[11px] font-semibold text-slate-800 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-100 dark:hover:bg-slate-800"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setPreviewBucketDoc(doc);
+                              }}
+                              className="inline-flex items-center gap-1 rounded border border-slate-200 bg-slate-50 px-2.5 py-1 text-[11px] font-semibold text-blue-700 hover:bg-blue-50 dark:border-slate-700 dark:bg-slate-800 dark:text-blue-300 dark:hover:bg-slate-700"
                             >
                               <Eye className="w-3 h-3" />
-                              Ver Ficha
+                              Visualizar
+                            </button>
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void downloadAuthenticatedDocument(doc);
+                              }}
+                              className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+                            >
+                              <Download className="w-3 h-3" />
+                              Baixar
                             </button>
                           </div>
-                          {admDetail?.hasAddendum && (
-                            <div className="text-[11px] font-semibold text-red-700 dark:text-red-300">
-                              Aditivo Contratual ({admDetail.addendumsCount}) ·{' '}
-                              {formatDateBR(admDetail.latestAddendumDate)}
-                            </div>
-                          )}
-                          <div className="grid grid-cols-3 gap-2 text-[11px] text-slate-600 pt-1 border-t border-slate-100 dark:text-slate-300 dark:border-slate-800">
-                            <div>
-                              <span className="block text-slate-400 dark:text-slate-400">Parcelas</span>
-                              <span className="font-mono font-semibold text-slate-800 dark:text-slate-100">
-                                {adm.debtPaidInstallments ?? 0}/{adm.debtTotalInstallments ?? 0}
-                              </span>
-                            </div>
-                            <div>
-                              <span className="block text-slate-400 dark:text-slate-400">Negociado</span>
-                              <span className="font-mono font-semibold text-slate-800 tabular-nums dark:text-slate-100">
-                                {formatBRL(
-                                  adm.serviceFeeCents || adm.financedAmountCents || adm.debtAmountCents
-                                )}
-                              </span>
-                            </div>
-                            <div>
-                              <span className="block text-slate-400 dark:text-slate-400">Venc.</span>
-                              <span className="font-mono font-semibold text-slate-800 dark:text-slate-100">
-                                Dia {adm.debtDueDay ?? '—'}
-                              </span>
-                            </div>
-                          </div>
                         </div>
-                      );
-                    })}
-                  </div>
-                )}
+                      ))}
+                    </div>
+                  )}
+                </div>
               </div>
             </>
           )}
@@ -3541,13 +3382,6 @@ export const ClientDetailModal: React.FC<{
 
                 {/* CONTAINER CENTRAL MAIOR: Ligações Uazapi + Conversas ocorridas via GoTalk e/ou Uazapi */}
                 <div className="lg:col-span-6 rounded-xl border border-slate-200 bg-white p-3.5 space-y-3 dark:border-slate-700 dark:bg-slate-900">
-                  {previewBucketDoc && (
-                    <AuthenticatedBucketViewer
-                      doc={previewBucketDoc}
-                      heightClass="h-60"
-                      onClose={() => setPreviewBucketDoc(null)}
-                    />
-                  )}
 
                   <UazapiCallPanel
                     client={client}
@@ -3566,11 +3400,12 @@ export const ClientDetailModal: React.FC<{
                           <div className="font-semibold text-slate-900 truncate dark:text-slate-100">
                             {activeThread.contactName || client.fullName}{' '}
                             <span className="font-mono text-slate-500 dark:text-slate-400">
-                              ({activeThread.contactPhone})
+                              ({toPlus55UnmaskedPhone(activeThread.contactPhone) || activeThread.contactPhone})
                             </span>
                           </div>
                           <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
                             Provedor ativo: <strong className="text-slate-800 dark:text-slate-100">{activeThread.provider.toUpperCase()}</strong>
+                            {activeThread.operatorName ? ` · Operador ${activeThread.operatorName}` : ''}
                             {activeThread.uazapiInstanceId ? ` · Instância ${activeThread.uazapiInstanceId}` : ''}
                             {activeThread.gotalkAttendanceId ? ` · Atend. ${activeThread.gotalkAttendanceId}` : ''}
                           </div>
@@ -3607,11 +3442,12 @@ export const ClientDetailModal: React.FC<{
                                   : 'bg-white border border-slate-200 text-slate-800 dark:bg-slate-900 dark:border-slate-700 dark:text-slate-100'
                               }`}
                             >
-                              <div className="text-[10px] opacity-75 font-mono mb-0.5 flex items-center justify-between gap-2">
-                                <span>
+                              <div className="text-[10px] opacity-85 font-mono mb-0.5 flex items-center justify-between gap-2">
+                                <span className="truncate">
                                   {m.senderName || m.operatorName || (m.direction === 'outbound' ? 'Operador' : 'Cliente')}
+                                  {m.operatorName && m.operatorName !== m.senderName ? ` · Op: ${m.operatorName}` : ''}
                                 </span>
-                                <span>{formatDateTimeBR(m.createdAt)}</span>
+                                <span className="shrink-0">{formatDateTimeBR(m.createdAt)}</span>
                               </div>
                               {m.body && <div className="whitespace-pre-wrap">{m.body}</div>}
                               {m.iviAudioTranscript && (
@@ -3821,6 +3657,12 @@ export const ClientDetailModal: React.FC<{
                 </select>
               </div>
 
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                  Duplo clique sobre qualquer atendimento para abrir a conversa completa.
+                </span>
+              </div>
+
               {filteredAttendances.length === 0 ? (
                 <div className="py-10 text-center text-slate-500 border border-dashed border-slate-200 rounded-lg dark:text-slate-400 dark:border-slate-700">
                   Nenhum atendimento encontrado para o filtro selecionado.
@@ -3830,7 +3672,12 @@ export const ClientDetailModal: React.FC<{
                   {filteredAttendances.map((th) => (
                     <div
                       key={th.id}
-                      className="px-3.5 py-2.5 flex items-center justify-between gap-3"
+                      onDoubleClick={() => {
+                        setSelectedThreadId(th.id);
+                        setTab('whatsapp');
+                      }}
+                      title="Duplo clique para abrir o atendimento selecionado"
+                      className="px-3.5 py-2.5 flex items-center justify-between gap-3 cursor-pointer hover:bg-slate-50 transition-colors dark:hover:bg-slate-800/70"
                     >
                       <div className="min-w-0">
                         <div className="font-semibold text-slate-900 dark:text-slate-100">
@@ -3844,9 +3691,23 @@ export const ClientDetailModal: React.FC<{
                           {th.lastMessagePreview || 'Sem mensagens'}
                         </div>
                       </div>
-                      <span className="font-mono text-[11px] text-slate-500 shrink-0 dark:text-slate-400">
-                        {formatDateTimeBR(th.updatedAt)}
-                      </span>
+                      <div className="flex items-center gap-3 shrink-0">
+                        <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                          {formatDateTimeBR(th.updatedAt)}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setSelectedThreadId(th.id);
+                            setTab('whatsapp');
+                          }}
+                          className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+                        >
+                          <MessageSquare className="w-3 h-3 text-emerald-600 dark:text-emerald-400" />
+                          Abrir
+                        </button>
+                      </div>
                     </div>
                   ))}
                 </div>
@@ -3865,6 +3726,27 @@ export const ClientDetailModal: React.FC<{
           </button>
         </div>
       </div>
+
+      {previewBucketDoc && (
+        <AuthenticatedBucketViewer
+          doc={previewBucketDoc}
+          onClose={() => setPreviewBucketDoc(null)}
+        />
+      )}
+
+      {!onOpenTitle && fallbackEditingTitle && (
+        <EditTitleModal
+          title={fallbackEditingTitle}
+          client={client}
+          collaborators={collaborators}
+          documents={documents}
+          onClose={() => setFallbackEditingTitle(null)}
+          onSaved={async () => {
+            setFallbackEditingTitle(null);
+            await onMessageSent();
+          }}
+        />
+      )}
     </div>
   );
 };

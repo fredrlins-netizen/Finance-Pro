@@ -129,6 +129,23 @@ export function toGotalkPhone(raw: string | null | undefined): string {
 }
 
 /**
+ * Canonical stored/display phone with leading "+55" and zero mask characters.
+ * Example: "(81) 99999-0000" -> "+5581999990000"
+ */
+export function toPlus55UnmaskedPhone(raw: string | null | undefined): string {
+  if (!raw) return '';
+  let digits = String(raw).replace(/\D/g, '').replace(/^0+/, '');
+  if (!digits || digits.length < 8) return '';
+  while (digits.startsWith('5555') && digits.length >= 14) {
+    digits = digits.slice(2);
+  }
+  if (digits.startsWith('55') && digits.length >= 12) {
+    return `+${digits}`;
+  }
+  return `+55${digits}`;
+}
+
+/**
  * Canonical BR phone key: DDD + 8 digits (strips 55 and optional 9th mobile digit)
  * Prevents cross-DDD collisions while unifying 10-digit & 11-digit numbers.
  */
@@ -212,18 +229,28 @@ export function parseAckValue(raw: unknown): number | null {
 // ---------------------------------------------------------------------------
 // Authentication & Resilient HTTP Client
 // ---------------------------------------------------------------------------
-export async function authenticate(): Promise<{ token: string; channelId: string | number | undefined }> {
-  const login = getGotalkLoginValue();
-  const password = getGotalkPasswordValue();
-  const baseUrl = getGotalkBaseUrl();
+let _authInFlight: Promise<{ token: string; channelId: string | number | undefined }> | null = null;
 
-  if (!login || !password) {
-    const errMsg = '[Gotalk] Credenciais GoTalk (login e senha) não configuradas.';
-    _lastError = errMsg;
-    throw new Error(errMsg);
+export async function authenticate(forceRefresh = false): Promise<{ token: string; channelId: string | number | undefined }> {
+  if (!forceRefresh && _token && Date.now() < _tokenExpiresAt - 60000) {
+    return { token: _token, channelId: _channelId ?? undefined };
+  }
+  if (_authInFlight) {
+    return _authInFlight;
   }
 
-  console.log('[Gotalk] Autenticando...');
+  _authInFlight = (async () => {
+    const login = getGotalkLoginValue();
+    const password = getGotalkPasswordValue();
+    const baseUrl = getGotalkBaseUrl();
+
+    if (!login || !password) {
+      const errMsg = '[Gotalk] Credenciais GoTalk (login e senha) não configuradas.';
+      _lastError = errMsg;
+      throw new Error(errMsg);
+    }
+
+    console.log('[Gotalk] Autenticando...');
 
   let response: Response;
   try {
@@ -281,12 +308,19 @@ export async function authenticate(): Promise<{ token: string; channelId: string
 
   console.log(`[Gotalk] Autenticado com sucesso.`);
 
-  if (_refreshTimer) clearTimeout(_refreshTimer);
-  _refreshTimer = setTimeout(() => {
-    authenticate().catch((err) => console.error('[Gotalk] Erro ao renovar token:', err.message));
-  }, TOKEN_LIFETIME_MS);
+    if (_refreshTimer) clearTimeout(_refreshTimer);
+    _refreshTimer = setTimeout(() => {
+      authenticate(true).catch((err) => console.error('[Gotalk] Erro ao renovar token:', err.message));
+    }, TOKEN_LIFETIME_MS);
 
-  return { token, channelId };
+    return { token, channelId };
+  })();
+
+  try {
+    return await _authInFlight;
+  } finally {
+    _authInFlight = null;
+  }
 }
 
 export async function getToken(): Promise<string> {
@@ -337,8 +371,7 @@ export async function gotalkFetch(path: string, options: RequestInit = {}): Prom
     }
 
     if (response.status === 401) {
-      _token = null;
-      _tokenExpiresAt = 0;
+      await authenticate(true);
       const retryHeaders = await getAuthHeaders({ isFormData, useBearer: false });
       response = await fetch(url, {
         ...options,
@@ -417,9 +450,10 @@ export async function sendGotalkMessage(
     }
 
     // 2. Rota oficial de envio de texto: POST /message/send_message (Postman: contactNumber, message)
-    const textPayload = {
+    const textPayload: Record<string, unknown> = {
       contactNumber: phoneForGoTalk,
       message: text,
+      ...(opts?.channelId ? { channelId: String(opts.channelId) } : {}),
     };
 
     const resp = await gotalkFetch('/message/send_message', {
@@ -596,6 +630,7 @@ export async function sendGotalkFile(params: {
   fileName: string;
   mimeType: string;
   caption?: string;
+  channelId?: string | number | null;
 }): Promise<GotalkSendResult> {
   if (!isGotalkConfigured()) {
     return {
@@ -611,6 +646,9 @@ export async function sendGotalkFile(params: {
   form.append('file', blob, params.fileName || 'arquivo');
   if (params.caption) {
     form.append('caption', params.caption);
+  }
+  if (params.channelId) {
+    form.append('channelId', String(params.channelId));
   }
 
   const resp = await gotalkFetch(`/message/send_file/${contactNumber}`, {
@@ -730,11 +768,13 @@ export async function fetchGotalkOperators(channelId: string): Promise<
     .map((op) => {
       const gotalkOperatorId = String(op._id || op.id || '').trim();
       if (!gotalkOperatorId) return null;
+      const rawPhone = String(op.phone || op.telefone || op.number || '').trim();
+      const normalizedOpPhone = rawPhone ? toPlus55UnmaskedPhone(rawPhone) || normalizePhone(rawPhone) || null : null;
       return {
         gotalkOperatorId,
-        name: (op.name || op.nome || op.nickname || null) as string | null,
-        email: (op.email || null) as string | null,
-        phone: normalizePhone((op.phone || op.telefone || op.number || null) as string | null) || null,
+        name: ((op.name || op.nome || op.nickname || null) as string | null)?.trim() || null,
+        email: ((op.email || null) as string | null)?.trim() || null,
+        phone: normalizedOpPhone,
         active: op.deleted === true ? false : op.active !== false,
       };
     })
@@ -812,7 +852,8 @@ export async function fetchGotalkContactsPage(
     return list
       .map((c) => {
         const gotalkContactId = String(c._id || c.id || '').trim();
-        const phone = normalizePhone(String(c.number || c.phone || c.telefone || ''));
+        const rawPhone = String(c.number || c.phone || c.telefone || '').trim();
+        const phone = toPlus55UnmaskedPhone(rawPhone) || normalizePhone(rawPhone);
         if (!gotalkContactId || !phone) return null;
         return {
           gotalkContactId,
@@ -824,6 +865,306 @@ export async function fetchGotalkContactsPage(
   } catch {
     return [];
   }
+}
+
+export function extractGotalkOperatorInfo(
+  ...sources: Array<Record<string, unknown> | null | undefined>
+): { operatorId: string | null; operatorName: string | null } {
+  let operatorId: string | null = null;
+  let operatorName: string | null = null;
+
+  for (const src of sources) {
+    if (!src || typeof src !== 'object') continue;
+    if (!operatorId) {
+      const rawId = src.operatorId || src.operator_id || src.userId || src.agentId;
+      if (typeof rawId === 'string' && rawId.trim()) operatorId = rawId.trim();
+    }
+    if (!operatorName) {
+      const rawName = src.operatorName || src.operator_name || src.attendantName || src.agentName;
+      if (typeof rawName === 'string' && rawName.trim() && rawName.trim() !== '[object Object]') {
+        operatorName = rawName.trim();
+      }
+    }
+    for (const key of ['operator', 'user', 'attendant', 'agent', 'assignedTo']) {
+      const nested = src[key];
+      if (!nested) continue;
+      if (typeof nested === 'string') {
+        const s = nested.trim();
+        if (s && s !== '[object Object]') {
+          if (/^[a-f0-9]{24}$/i.test(s) && !operatorId) {
+            operatorId = s;
+          } else if (!operatorName) {
+            operatorName = s;
+          }
+        }
+      } else if (typeof nested === 'object') {
+        const obj = nested as Record<string, unknown>;
+        if (!operatorId) {
+          const nid = String(obj._id || obj.id || '').trim();
+          if (nid) operatorId = nid;
+        }
+        if (!operatorName) {
+          const nname = String(obj.name || obj.nome || obj.nickname || obj.email || '').trim();
+          if (nname && nname !== '[object Object]') operatorName = nname;
+        }
+      }
+    }
+  }
+
+  return { operatorId, operatorName };
+}
+
+export interface GotalkAttendanceRecord {
+  attendanceId: string;
+  contactId: string | null;
+  contactName: string;
+  contactPhone: string;
+  operatorId: string | null;
+  operatorName: string | null;
+  department: string | null;
+  lastMessagePreview: string | null;
+  updatedAtMs: number;
+  messages: Array<{
+    id: string;
+    fromMe: boolean;
+    body: string;
+    contentType: 'text' | 'audio' | 'image' | 'document';
+    mediaUrl: string | null;
+    fileName: string | null;
+    mimeType: string | null;
+    operatorId: string | null;
+    operatorName: string | null;
+    timestampMs: number;
+  }>;
+}
+
+function normalizeGotalkRawMessage(
+  raw: Record<string, unknown>,
+  fallbackAttendanceId?: string
+): GotalkAttendanceRecord['messages'][number] | null {
+  const id = String(raw._id || raw.id || raw.messageId || '').trim();
+  const rawBody = raw.body ?? raw.text ?? raw.caption ?? raw.message ?? '';
+  const body =
+    typeof rawBody === 'string'
+      ? rawBody.trim()
+      : rawBody && typeof rawBody === 'object'
+      ? String((rawBody as Record<string, unknown>).text || (rawBody as Record<string, unknown>).body || '').trim()
+      : '';
+  const mediaUrl = typeof (raw.mediaUrl || raw.url) === 'string' ? String(raw.mediaUrl || raw.url).trim() : null;
+  const fileName = typeof (raw.fileName || raw.filename) === 'string' ? String(raw.fileName || raw.filename).trim() : null;
+  const mimeType = typeof (raw.mimetype || raw.mimeType) === 'string' ? String(raw.mimetype || raw.mimeType).trim() : null;
+  if (!body && !mediaUrl && !fileName) return null;
+  const waType = String(raw.type || raw.contentType || 'chat').toLowerCase();
+  const contentType: 'text' | 'audio' | 'image' | 'document' =
+    waType === 'audio' || waType === 'ptt'
+      ? 'audio'
+      : waType === 'image'
+      ? 'image'
+      : waType === 'document'
+      ? 'document'
+      : 'text';
+  const fromMe = raw.fromMe === true || raw.direction === 'OUT' || raw.direction === 'outbound';
+  const op = extractGotalkOperatorInfo(raw);
+  const tsRaw = raw.createdAt || raw.timestamp || raw.updatedAt;
+  const tsParsed = tsRaw ? new Date(String(tsRaw)).getTime() : Date.now();
+  const timestampMs = Number.isFinite(tsParsed) ? tsParsed : Date.now();
+  return {
+    id: id || `gt_${fallbackAttendanceId || 'att'}_${timestampMs}_${Math.random().toString(36).slice(2, 7)}`,
+    fromMe,
+    body: body || fileName || `[${contentType.toUpperCase()}]`,
+    contentType,
+    mediaUrl,
+    fileName,
+    mimeType,
+    operatorId: op.operatorId,
+    operatorName: op.operatorName,
+    timestampMs,
+  };
+}
+
+export async function fetchGotalkAttendances(channelId: string): Promise<GotalkAttendanceRecord[]> {
+  try {
+    const res = await gotalkFetch(`/attendance/follow/channelId/${channelId}`, {
+      method: 'POST',
+      body: JSON.stringify({ filters: { type: 'keyword', keyword: '' } }),
+      signal: AbortSignal.timeout(15000),
+    });
+    if (!res.ok) return [];
+    const data = (await res.json().catch(() => null)) as unknown;
+    const list = Array.isArray(data)
+      ? data
+      : ((data as Record<string, unknown>)?.attendances ||
+          (data as Record<string, unknown>)?.data ||
+          (data as Record<string, unknown>)?.result ||
+          (data as Record<string, unknown>)?.items ||
+          []) as Array<Record<string, unknown>>;
+    if (!Array.isArray(list)) return [];
+
+    const out: GotalkAttendanceRecord[] = [];
+    for (const att of list) {
+      const attendanceId = String(att._id || att.id || att.attendanceId || '').trim();
+      const rawContact = (att.contact && typeof att.contact === 'object' ? att.contact : null) as Record<string, unknown> | null;
+      const rawDept = (att.department && typeof att.department === 'object' ? att.department : null) as Record<string, unknown> | null;
+      const rawPhone = String(
+        rawContact?.number ||
+          rawContact?.phone ||
+          att.clientNumber ||
+          att.clientPhone ||
+          att.phone ||
+          att.number ||
+          ''
+      ).trim();
+      const contactPhone = toPlus55UnmaskedPhone(rawPhone) || normalizePhone(rawPhone);
+      if (!attendanceId || !contactPhone) continue;
+
+      const contactId = String(rawContact?._id || rawContact?.id || att.contactId || '').trim() || null;
+      const contactName = String(
+        rawContact?.name || rawContact?.pushname || att.contactName || att.clientName || contactPhone
+      ).trim();
+      const op = extractGotalkOperatorInfo(att);
+      const department =
+        String(att.departmentName || rawDept?.name || (typeof att.department === 'string' ? att.department : '') || '').trim() ||
+        null;
+
+      const isIsoTimestampLike = (s: string) => /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/.test(s.trim());
+      const rawMsgs = Array.isArray(att.messages) ? (att.messages as Array<Record<string, unknown>>) : [];
+      const messages = rawMsgs
+        .map((m) => normalizeGotalkRawMessage(m, attendanceId))
+        .filter((m): m is NonNullable<typeof m> => Boolean(m));
+
+      const lastMsgContactObj =
+        att.lastMessageContact && typeof att.lastMessageContact === 'object'
+          ? (att.lastMessageContact as Record<string, unknown>)
+          : null;
+      const lastMsgObj =
+        att.lastMessage && typeof att.lastMessage === 'object'
+          ? (att.lastMessage as Record<string, unknown>)
+          : null;
+
+      const lastMsgContactStr =
+        typeof att.lastMessageContact === 'string' && att.lastMessageContact.trim() ? att.lastMessageContact.trim() : null;
+      const lastMsgStr =
+        typeof att.lastMessage === 'string' && att.lastMessage.trim() ? att.lastMessage.trim() : null;
+
+      const fallbackTsStr =
+        (lastMsgStr && isIsoTimestampLike(lastMsgStr) ? lastMsgStr : null) ||
+        (lastMsgContactStr && isIsoTimestampLike(lastMsgContactStr) ? lastMsgContactStr : null);
+      const updatedRaw = att.updatedAt || att.lastMessageAt || fallbackTsStr || att.createdAt;
+      const updatedMs = updatedRaw ? new Date(String(updatedRaw)).getTime() : Date.now();
+      const safeUpdatedMs = Number.isFinite(updatedMs) ? updatedMs : Date.now();
+
+      if (messages.length === 0) {
+        if (lastMsgContactObj) {
+          const parsedContact = normalizeGotalkRawMessage(
+            { fromMe: false, ...lastMsgContactObj },
+            `${attendanceId}_c`
+          );
+          if (parsedContact && !isIsoTimestampLike(parsedContact.body)) messages.push(parsedContact);
+        } else if (lastMsgContactStr && !isIsoTimestampLike(lastMsgContactStr)) {
+          messages.push({
+            id: `gt_${attendanceId}_last_contact`,
+            fromMe: false,
+            body: lastMsgContactStr,
+            contentType: 'text',
+            mediaUrl: null,
+            fileName: null,
+            mimeType: null,
+            operatorId: null,
+            operatorName: null,
+            timestampMs: safeUpdatedMs,
+          });
+        }
+
+        if (lastMsgObj) {
+          const parsedLast = normalizeGotalkRawMessage(
+            {
+              ...(lastMsgObj.fromMe === undefined && op.operatorName ? { fromMe: true } : {}),
+              ...lastMsgObj,
+            },
+            `${attendanceId}_l`
+          );
+          if (
+            parsedLast &&
+            !isIsoTimestampLike(parsedLast.body) &&
+            !messages.some((m) => m.id === parsedLast.id || (m.body === parsedLast.body && m.fromMe === parsedLast.fromMe))
+          ) {
+            messages.push(parsedLast);
+          }
+        } else if (lastMsgStr && !isIsoTimestampLike(lastMsgStr)) {
+          if (!messages.some((m) => m.body === lastMsgStr)) {
+            messages.push({
+              id: `gt_${attendanceId}_last`,
+              fromMe: Boolean(op.operatorName),
+              body: lastMsgStr,
+              contentType: 'text',
+              mediaUrl: null,
+              fileName: null,
+              mimeType: null,
+              operatorId: op.operatorId,
+              operatorName: op.operatorName,
+              timestampMs: safeUpdatedMs,
+            });
+          }
+        }
+      }
+
+      const lastMessagePreview =
+        (lastMsgStr && !isIsoTimestampLike(lastMsgStr) ? lastMsgStr : null) ||
+        (lastMsgObj ? String(lastMsgObj.body || lastMsgObj.text || '').trim() || null : null) ||
+        messages[messages.length - 1]?.body ||
+        (att.protocol ? `Atendimento GoTalk #${String(att.protocol)}` : null);
+
+      out.push({
+        attendanceId,
+        contactId,
+        contactName: contactName && contactName !== '[object Object]' ? contactName : contactPhone,
+        contactPhone,
+        operatorId: op.operatorId,
+        operatorName: op.operatorName,
+        department,
+        lastMessagePreview: lastMessagePreview ? lastMessagePreview.slice(0, 70) : null,
+        updatedAtMs: safeUpdatedMs,
+        messages,
+      });
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+export async function fetchGotalkAttendanceMessages(
+  attendanceId: string,
+  contactNumber?: string
+): Promise<GotalkAttendanceRecord['messages']> {
+  const candidates = [
+    `/message/attendance/${attendanceId}`,
+    `/message/attendanceId/${attendanceId}`,
+    `/attendance/${attendanceId}/messages`,
+    `/attendance/messages/${attendanceId}`,
+    ...(contactNumber ? [`/message/contact/${toGotalkPhone(contactNumber)}`] : []),
+  ];
+  const results = await Promise.allSettled(
+    candidates.map(async (endpoint) => {
+      const res = await gotalkFetch(endpoint, { signal: AbortSignal.timeout(4500) });
+      if (!res.ok) return [];
+      const data = (await res.json().catch(() => null)) as unknown;
+      const list = Array.isArray(data)
+        ? data
+        : ((data as Record<string, unknown>)?.messages ||
+            (data as Record<string, unknown>)?.data ||
+            (data as Record<string, unknown>)?.result ||
+            []) as Array<Record<string, unknown>>;
+      if (!Array.isArray(list) || list.length === 0) return [];
+      return list
+        .map((m) => normalizeGotalkRawMessage(m, attendanceId))
+        .filter((m): m is NonNullable<typeof m> => Boolean(m));
+    })
+  );
+  for (const r of results) {
+    if (r.status === 'fulfilled' && r.value.length > 0) return r.value;
+  }
+  return [];
 }
 
 export async function transferGotalkAttendance(operatorId: string, attendanceId: string): Promise<boolean> {
@@ -922,7 +1263,7 @@ export async function fetchGotalkTabulations(channelId: string): Promise<Array<{
 }
 
 export async function runGotalkPostmanParityProbe(): Promise<
-  Array<{ endpoint: string; method: string; status: number; ok: boolean; count?: number }>
+  Array<{ endpoint: string; method: string; status: number; ok: boolean; count?: number; detail?: string }>
 > {
   const { channelId } = await authenticate();
   const ch = String(channelId || '');
@@ -945,7 +1286,9 @@ export async function runGotalkPostmanParityProbe(): Promise<
     },
   ];
 
-  const results: Array<{ endpoint: string; method: string; status: number; ok: boolean; count?: number }> = [];
+  const results: Array<{ endpoint: string; method: string; status: number; ok: boolean; count?: number; detail?: string }> = [];
+  let sampleAttId = '';
+  let samplePhone = '';
   for (const p of probes) {
     try {
       const res = await gotalkFetch(p.endpoint, {
@@ -954,23 +1297,62 @@ export async function runGotalkPostmanParityProbe(): Promise<
         signal: AbortSignal.timeout(12000),
       });
       let itemCount: number | undefined;
+      let detail: string | undefined;
       if (res.ok) {
         const json = (await res.json().catch(() => null)) as unknown;
-        if (Array.isArray(json)) itemCount = json.length;
-        else if (json && typeof json === 'object') {
+        let list: Array<Record<string, unknown>> | null = null;
+        if (Array.isArray(json)) {
+          itemCount = json.length;
+          list = json as Array<Record<string, unknown>>;
+        } else if (json && typeof json === 'object') {
           const obj = json as Record<string, unknown>;
           for (const k of ['data', 'channels', 'operators', 'templates', 'departments', 'tags', 'tabulations', 'contacts', 'attendances', 'result', 'content', 'items']) {
             if (Array.isArray(obj[k])) {
               itemCount = (obj[k] as unknown[]).length;
+              list = obj[k] as Array<Record<string, unknown>>;
               break;
             }
           }
         }
+        if (p.displayPath.includes('attendance/follow') && list && list[0]) {
+          const first = list[0];
+          sampleAttId = String(first._id || first.id || first.attendanceId || '').trim();
+          const rc = (first.contact && typeof first.contact === 'object' ? first.contact : null) as Record<string, unknown> | null;
+          samplePhone = toGotalkPhone(String(rc?.number || rc?.phone || first.clientNumber || first.phone || ''));
+          detail = `keys=[${Object.keys(first).join(',')}] msgsLen=${Array.isArray(first.messages) ? first.messages.length : 'none'}`;
+        }
       }
-      results.push({ endpoint: p.displayPath, method: p.method, status: res.status, ok: res.ok, count: itemCount });
+      results.push({ endpoint: p.displayPath, method: p.method, status: res.status, ok: res.ok, count: itemCount, ...(detail ? { detail } : {}) });
     } catch {
       results.push({ endpoint: p.displayPath, method: p.method, status: 0, ok: false });
     }
+  }
+
+  if (sampleAttId) {
+    const msgCandidates: Array<{ endpoint: string; displayPath: string; method: 'GET' | 'POST'; body?: string }> = [
+      { endpoint: `/attendance/${sampleAttId}`, displayPath: '/attendance/:attendanceId', method: 'GET' },
+      { endpoint: `/attendance/id/${sampleAttId}`, displayPath: '/attendance/id/:attendanceId', method: 'GET' },
+      { endpoint: `/message/attendance/${sampleAttId}`, displayPath: '/message/attendance/:attendanceId', method: 'GET' },
+      { endpoint: `/message/attendanceId/${sampleAttId}`, displayPath: '/message/attendanceId/:attendanceId', method: 'GET' },
+      { endpoint: `/message/follow/attendanceId/${sampleAttId}`, displayPath: '/message/follow/attendanceId/:attendanceId', method: 'GET' },
+      ...(samplePhone ? [{ endpoint: `/message/contact/${samplePhone}`, displayPath: '/message/contact/:phone', method: 'GET' as const }] : []),
+    ];
+    const msgProbes = await Promise.all(
+      msgCandidates.map(async (c) => {
+        try {
+          const res = await gotalkFetch(c.endpoint, { method: c.method, signal: AbortSignal.timeout(5000) });
+          let detail: string | undefined;
+          if (res.ok) {
+            const j = (await res.json().catch(() => null)) as unknown;
+            detail = Array.isArray(j) ? `array(${j.length})` : j && typeof j === 'object' ? `keys=[${Object.keys(j as Record<string, unknown>).slice(0, 8).join(',')}]` : typeof j;
+          }
+          return { endpoint: c.displayPath, method: c.method, status: res.status, ok: res.ok, ...(detail ? { detail } : {}) };
+        } catch {
+          return { endpoint: c.displayPath, method: c.method, status: 0, ok: false };
+        }
+      })
+    );
+    results.push(...msgProbes);
   }
   return results;
 }

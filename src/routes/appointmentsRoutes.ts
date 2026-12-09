@@ -20,7 +20,7 @@ import {
 import { ensureCommonCadastrosSeed, ensureInitialSeed } from '../db/seed.ts';
 import { AuthRequest, getAllowedUnitIds, isUnitPermitted, requireAuth, requireModule } from '../middleware/auth.ts';
 import { parsePositiveIntId, sanitizeErrorMessage } from '../utils/validation.ts';
-import { normalizePhone, phonesMatchBR, sendGotalkMessage } from '../services/gotalk.ts';
+import { normalizePhone, phonesMatchBR, sendGotalkMessage, toPlus55UnmaskedPhone } from '../services/gotalk.ts';
 import { dispatchIviSectorNotification } from '../services/internalMessaging.ts';
 import { sendUazapiText, UazapiCredentials } from '../services/uazapi.ts';
 import type { ScheduleConfig, ScheduleStatusColors } from '../types.ts';
@@ -560,9 +560,15 @@ export function registerAppointmentsRoutes(
         }
       }
 
-      // Register in internal WhatsApp history thread
+      // Register in internal WhatsApp history thread with unmasked +55 phone
+      const unmaskedPhone = toPlus55UnmaskedPhone(opts.clientPhone || phone) || phone;
+      const opName = opts.req.authUser?.name || 'Agenda FinancePro';
       const threads = await db.select().from(whatsappThreads);
-      let thread = threads.find((t) => phonesMatchBR(t.contactPhone, phone));
+      let thread = threads.find(
+        (t) =>
+          t.provider === providerUsed &&
+          ((opts.clientId && t.clientId === opts.clientId) || phonesMatchBR(t.contactPhone, phone))
+      );
       if (!thread) {
         const [createdTh] = await db
           .insert(whatsappThreads)
@@ -570,8 +576,10 @@ export function registerAppointmentsRoutes(
             clientId: opts.clientId,
             unitId: opts.unitId,
             contactName: opts.clientName,
-            contactPhone: phone,
+            contactPhone: unmaskedPhone,
             provider: providerUsed,
+            operatorName: opName,
+            assignedOperatorId: opts.req.authUser?.id ?? null,
             lastMessagePreview: messageText.slice(0, 120),
             updatedAt: new Date(),
           })
@@ -580,7 +588,14 @@ export function registerAppointmentsRoutes(
       } else {
         await db
           .update(whatsappThreads)
-          .set({ lastMessagePreview: messageText.slice(0, 120), updatedAt: new Date() })
+          .set({
+            contactPhone: unmaskedPhone || thread.contactPhone,
+            clientId: thread.clientId ?? opts.clientId,
+            operatorName: opName,
+            assignedOperatorId: opts.req.authUser?.id ?? thread.assignedOperatorId ?? null,
+            lastMessagePreview: messageText.slice(0, 120),
+            updatedAt: new Date(),
+          })
           .where(eq(whatsappThreads.id, thread.id));
       }
 
@@ -590,6 +605,8 @@ export function registerAppointmentsRoutes(
         contentType: 'text',
         body: messageText,
         ackStatus: delivered ? 1 : 0,
+        deliveryProvider: providerUsed,
+        deliveryStatus: delivered ? 'sent' : 'queued',
         operatorName: opts.req.authUser?.name || 'Agenda FinancePro',
         department: 'Agendamentos',
         senderName: opts.req.authUser?.name || 'Agenda FinancePro',

@@ -47,6 +47,7 @@ import {
   sendGotalkFile,
   sendGotalkMessage,
   sendGotalkTemplateByName,
+  toPlus55UnmaskedPhone,
 } from '../services/gotalk.js';
 import {
   sendUazapiMedia,
@@ -757,13 +758,14 @@ export function registerNegotiationsRoutes(app: Express, deps: NegotiationsRoute
     );
 
     if (clientThreads.length === 0 && clientRow) {
+      const unmaskedClientPhone = toPlus55UnmaskedPhone(clientRow.whatsapp || clientRow.phone || '') || clientRow.whatsapp || clientRow.phone || '';
       const [newClientThread] = await db
         .insert(whatsappThreads)
         .values({
           clientId: clientRow.id,
           unitId: neg.unitId || 1,
           contactName: clientRow.fullName,
-          contactPhone: clientRow.whatsapp || clientRow.phone || '',
+          contactPhone: unmaskedClientPhone,
           provider: 'gotalk',
           operatorName: neg.collaboratorName || req.authUser?.name || 'Negociador',
           department: 'Negociação Bancária',
@@ -1870,6 +1872,7 @@ export function registerNegotiationsRoutes(app: Express, deps: NegotiationsRoute
         .returning();
 
       const contactPhone = created.mobile || created.phone || '';
+      const unmaskedContactPhone = toPlus55UnmaskedPhone(contactPhone || '11990000000') || '+5511990000000';
       const [thread] = await db
         .insert(whatsappThreads)
         .values({
@@ -1878,7 +1881,7 @@ export function registerNegotiationsRoutes(app: Express, deps: NegotiationsRoute
           bankContactId: created.id,
           unitId: req.activeUnitId || 1,
           contactName: `${created.name} (${bankRow.name} · ${created.sector})`,
-          contactPhone: contactPhone || '(11) 99000-0000',
+          contactPhone: unmaskedContactPhone,
           provider: 'gotalk',
           operatorName: req.authUser!.name,
           department: 'Negociação Bancária',
@@ -1973,14 +1976,28 @@ export function registerNegotiationsRoutes(app: Express, deps: NegotiationsRoute
       const targetPhone = bc?.mobile || bc?.phone || '';
 
       if (!thread && bc) {
-        const [byBc] = await db.select().from(whatsappThreads).where(eq(whatsappThreads.bankContactId, bc.id)).limit(1);
+        const [byBc] = await db
+          .select()
+          .from(whatsappThreads)
+          .where(and(eq(whatsappThreads.bankContactId, bc.id), eq(whatsappThreads.provider, provider)))
+          .limit(1);
         if (byBc) thread = byBc;
       }
       if (!thread && matchedBank) {
-        const [byBank] = await db.select().from(whatsappThreads).where(eq(whatsappThreads.bankId, matchedBank.id)).limit(1);
+        const [byBank] = await db
+          .select()
+          .from(whatsappThreads)
+          .where(and(eq(whatsappThreads.bankId, matchedBank.id), eq(whatsappThreads.provider, provider)))
+          .limit(1);
         if (byBank) thread = byBank;
       }
+      if (!thread && targetPhone) {
+        const providerThreads = await db.select().from(whatsappThreads).where(eq(whatsappThreads.provider, provider));
+        const byPhone = providerThreads.find((t) => phonesMatchBR(t.contactPhone, targetPhone));
+        if (byPhone) thread = byPhone;
+      }
 
+      const unmaskedTargetPhone = toPlus55UnmaskedPhone(targetPhone) || targetPhone;
       if (!thread) {
         const [createdThread] = await db
           .insert(whatsappThreads)
@@ -1990,7 +2007,7 @@ export function registerNegotiationsRoutes(app: Express, deps: NegotiationsRoute
             bankContactId: bc?.id || null,
             unitId: neg.unitId || 1,
             contactName: `${bc?.name || 'Mesa'} (${neg.bankName})`,
-            contactPhone: targetPhone,
+            contactPhone: unmaskedTargetPhone,
             provider,
             uazapiInstanceId: provider === 'uazapi' ? uazapiInstanceId || null : null,
             channelDbId: provider === 'gotalk' ? channelDbId || null : null,
@@ -2002,14 +2019,24 @@ export function registerNegotiationsRoutes(app: Express, deps: NegotiationsRoute
           .returning();
         thread = createdThread;
       }
-      return { thread, bankContactName, targetPhone: thread.contactPhone || targetPhone };
+      return { thread, bankContactName, targetPhone: toPlus55UnmaskedPhone(thread.contactPhone || unmaskedTargetPhone) || unmaskedTargetPhone };
     }
 
     const [clientRow] = await db.select().from(clients).where(eq(clients.id, neg.clientId)).limit(1);
     const clientPhone = clientRow?.whatsapp || clientRow?.phone || '';
+    const unmaskedClientPhone = toPlus55UnmaskedPhone(clientPhone) || clientPhone;
     if (!thread) {
-      const [byClient] = await db.select().from(whatsappThreads).where(eq(whatsappThreads.clientId, neg.clientId)).limit(1);
+      const [byClient] = await db
+        .select()
+        .from(whatsappThreads)
+        .where(and(eq(whatsappThreads.clientId, neg.clientId), eq(whatsappThreads.provider, provider)))
+        .limit(1);
       if (byClient) thread = byClient;
+    }
+    if (!thread && unmaskedClientPhone) {
+      const providerThreads = await db.select().from(whatsappThreads).where(eq(whatsappThreads.provider, provider));
+      const byPhone = providerThreads.find((t) => phonesMatchBR(t.contactPhone, unmaskedClientPhone));
+      if (byPhone) thread = byPhone;
     }
 
     if (!thread) {
@@ -2019,7 +2046,7 @@ export function registerNegotiationsRoutes(app: Express, deps: NegotiationsRoute
           clientId: neg.clientId,
           unitId: neg.unitId || 1,
           contactName: clientRow?.fullName || neg.clientName || `Cliente #${neg.clientId}`,
-          contactPhone: clientPhone,
+          contactPhone: unmaskedClientPhone,
           provider,
           uazapiInstanceId: provider === 'uazapi' ? uazapiInstanceId || null : null,
           channelDbId: provider === 'gotalk' ? channelDbId || null : null,
@@ -2031,7 +2058,7 @@ export function registerNegotiationsRoutes(app: Express, deps: NegotiationsRoute
         .returning();
       thread = createdThread;
     }
-    return { thread, bankContactName: '', targetPhone: thread.contactPhone || clientPhone };
+    return { thread, bankContactName: '', targetPhone: toPlus55UnmaskedPhone(thread.contactPhone || unmaskedClientPhone) || unmaskedClientPhone };
   }
 
   async function resolveGotalkChannelExternalId(channelDbId?: number | null): Promise<string | null> {
@@ -2118,6 +2145,12 @@ export function registerNegotiationsRoutes(app: Express, deps: NegotiationsRoute
         });
       }
 
+      const deliveryStatus = delivery?.dispatched
+        ? 'sent'
+        : delivery?.provider?.includes('error')
+        ? 'failed'
+        : 'queued';
+
       const [outboundMsg] = await db
         .insert(whatsappMessages)
         .values({
@@ -2126,6 +2159,9 @@ export function registerNegotiationsRoutes(app: Express, deps: NegotiationsRoute
           direction: 'outbound',
           contentType: 'text',
           body: messageText,
+          deliveryProvider: delivery?.provider || provider,
+          deliveryStatus,
+          deliveryDetail: delivery?.detail || null,
           operatorName: senderName,
           department: 'Negociação Bancária',
           senderName,
@@ -2136,11 +2172,13 @@ export function registerNegotiationsRoutes(app: Express, deps: NegotiationsRoute
       await db
         .update(whatsappThreads)
         .set({
+          contactPhone: toPlus55UnmaskedPhone(targetPhone) || thread.contactPhone,
           provider,
           uazapiInstanceId: provider === 'uazapi' ? uazapiInstanceId || thread.uazapiInstanceId : thread.uazapiInstanceId,
           channelDbId: provider === 'gotalk' ? channelDbId || thread.channelDbId : thread.channelDbId,
           lastMessagePreview: messageText.slice(0, 120),
           operatorName: senderName,
+          assignedOperatorId: req.authUser!.id,
           updatedAt: new Date(),
         })
         .where(eq(whatsappThreads.id, thread.id));
@@ -2320,14 +2358,24 @@ export function registerNegotiationsRoutes(app: Express, deps: NegotiationsRoute
             });
           }
         } else {
+          const resolvedChannelId = await resolveGotalkChannelExternalId(
+            (req.body?.gotalkChannelDbId ? Number(req.body.gotalkChannelDbId) : null) || thread.channelDbId
+          );
           delivery = await sendGotalkFile({
             phone: targetPhone,
             fileBuffer: file.buffer,
             fileName: safeFileName,
             mimeType: file.mimetype,
             caption: caption || undefined,
+            channelId: resolvedChannelId,
           });
         }
+
+        const fileDeliveryStatus = delivery?.dispatched
+          ? 'sent'
+          : delivery?.provider?.includes('error')
+          ? 'failed'
+          : 'queued';
 
         const [outboundMsg] = await db
           .insert(whatsappMessages)
@@ -2344,6 +2392,9 @@ export function registerNegotiationsRoutes(app: Express, deps: NegotiationsRoute
             mediaStorageUri: bucketStored.storageUri,
             iviAudioTranscript: iviTranscript,
             ackStatus: delivery?.dispatched ? 1 : null,
+            deliveryProvider: delivery?.provider || provider,
+            deliveryStatus: fileDeliveryStatus,
+            deliveryDetail: delivery?.detail || null,
             operatorName: senderName,
             department: 'Negociação Bancária',
             senderName,
@@ -2356,7 +2407,7 @@ export function registerNegotiationsRoutes(app: Express, deps: NegotiationsRoute
           provider,
           archiveType: contentType === 'audio' ? 'audio_message' : 'conversation_snapshot',
           contactName: thread.contactName,
-          contactPhone: targetPhone,
+          contactPhone: toPlus55UnmaskedPhone(targetPhone) || targetPhone,
           fileName: safeFileName,
           mimeType: file.mimetype || 'application/octet-stream',
           sizeBytes: bucketStored.sizeBytes,
@@ -2369,9 +2420,11 @@ export function registerNegotiationsRoutes(app: Express, deps: NegotiationsRoute
         await db
           .update(whatsappThreads)
           .set({
+            contactPhone: toPlus55UnmaskedPhone(targetPhone) || thread.contactPhone,
             provider,
             lastMessagePreview: (caption || safeFileName).slice(0, 120),
             operatorName: senderName,
+            assignedOperatorId: req.authUser!.id,
             updatedAt: new Date(),
           })
           .where(eq(whatsappThreads.id, thread.id));
@@ -2484,6 +2537,12 @@ export function registerNegotiationsRoutes(app: Express, deps: NegotiationsRoute
             channelId: await resolveGotalkChannelExternalId(body.gotalkChannelDbId ? Number(body.gotalkChannelDbId) : thread.channelDbId),
           });
 
+      const hsmDeliveryStatus = delivery.dispatched
+        ? 'sent'
+        : delivery.provider?.includes('error')
+        ? 'failed'
+        : 'queued';
+
       const [outboundMsg] = await db
         .insert(whatsappMessages)
         .values({
@@ -2492,6 +2551,10 @@ export function registerNegotiationsRoutes(app: Express, deps: NegotiationsRoute
           direction: 'outbound',
           contentType: 'text',
           body: `[HSM ${tplRow?.templateName || 'Notificação Ativa'}]: ${renderedText}`,
+          attachmentName: tplRow?.templateName || null,
+          deliveryProvider: delivery.provider || 'gotalk',
+          deliveryStatus: hsmDeliveryStatus,
+          deliveryDetail: delivery.detail || null,
           operatorName: senderName,
           department: 'Negociação Bancária',
           senderName,
@@ -2501,8 +2564,31 @@ export function registerNegotiationsRoutes(app: Express, deps: NegotiationsRoute
 
       await db
         .update(whatsappThreads)
-        .set({ lastMessagePreview: renderedText.slice(0, 120), operatorName: senderName, updatedAt: new Date() })
+        .set({
+          contactPhone: toPlus55UnmaskedPhone(targetPhone) || thread.contactPhone,
+          lastMessagePreview: renderedText.slice(0, 120),
+          operatorName: senderName,
+          assignedOperatorId: req.authUser!.id,
+          updatedAt: new Date(),
+        })
         .where(eq(whatsappThreads.id, thread.id));
+
+      if (deps.mirrorCommunicationToProspection) {
+        await deps.mirrorCommunicationToProspection({
+          unitId: neg.unitId || thread.unitId || 1,
+          phone: targetPhone,
+          contactName: thread.contactName,
+          channel: 'whatsapp_gotalk',
+          provider: 'gotalk',
+          threadId: thread.id,
+          direction: 'outbound',
+          contentType: 'text',
+          body: `[HSM ${tplRow?.templateName || 'Notificação Ativa'}]: ${renderedText}`,
+          authorName: senderName,
+          externalMessageId: delivery.externalMessageId || `neg-hsm-${outboundMsg.id}`,
+          triggerIviAutoSummarize: false,
+        });
+      }
 
       const updatedNeg = await serializeNegotiationById(id);
       broadcast('whatsapp:message', outboundMsg);
@@ -2536,18 +2622,24 @@ export function registerNegotiationsRoutes(app: Express, deps: NegotiationsRoute
       : [[], []];
 
     const bankContactIds = contacts.map((c) => c.id);
-    const threadFilters = [eq(whatsappThreads.clientId, neg.clientId)];
-    if (matchedBank) threadFilters.push(eq(whatsappThreads.bankId, matchedBank.id));
-    if (bankContactIds.length > 0) threadFilters.push(inArray(whatsappThreads.bankContactId, bankContactIds));
-
-    const scopedThreads = await db.select().from(whatsappThreads).where(or(...threadFilters));
-    const clientThreadIds = new Set(scopedThreads.filter((t) => t.clientId === neg.clientId).map((t) => t.id));
     const bankContactIdSet = new Set(bankContactIds);
-    const bankThreadIds = new Set(
-      scopedThreads
-        .filter((t) => (matchedBank && t.bankId === matchedBank.id) || (t.bankContactId && bankContactIdSet.has(t.bankContactId)))
-        .map((t) => t.id)
+    const allThreads = await db.select().from(whatsappThreads).orderBy(desc(whatsappThreads.updatedAt));
+
+    const clientThreads = allThreads.filter(
+      (t) =>
+        t.clientId === neg.clientId ||
+        phonesMatchBR(t.contactPhone, clientRow?.whatsapp) ||
+        phonesMatchBR(t.contactPhone, clientRow?.phone)
     );
+    const bankThreads = allThreads.filter(
+      (t) =>
+        (matchedBank && t.bankId === matchedBank.id) ||
+        (t.bankContactId && bankContactIdSet.has(t.bankContactId)) ||
+        contacts.some((bc) => phonesMatchBR(t.contactPhone, bc.mobile) || phonesMatchBR(t.contactPhone, bc.phone))
+    );
+
+    const clientThreadIds = new Set(clientThreads.map((t) => t.id));
+    const bankThreadIds = new Set(bankThreads.map((t) => t.id));
 
     const combinedIds = Array.from(new Set([...clientThreadIds, ...bankThreadIds]));
     const relevantMsgs =
