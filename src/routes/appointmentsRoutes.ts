@@ -22,7 +22,7 @@ import { AuthRequest, getAllowedUnitIds, isUnitPermitted, requireAuth, requireMo
 import { parsePositiveIntId, sanitizeErrorMessage } from '../utils/validation.ts';
 import { normalizePhone, phonesMatchBR, sendGotalkMessage, toPlus55UnmaskedPhone } from '../services/gotalk.ts';
 import { dispatchIviSectorNotification } from '../services/internalMessaging.ts';
-import { sendUazapiText, UazapiCredentials } from '../services/uazapi.ts';
+import { sendUazapiText, UazapiCredentials, type UazapiSendResult } from '../services/uazapi.ts';
 import type { ScheduleConfig, ScheduleStatusColors } from '../types.ts';
 
 const DEFAULT_STATUS_COLORS: ScheduleStatusColors = {
@@ -162,6 +162,16 @@ export function registerAppointmentsRoutes(
       groupId?: number | null;
       moduleId?: string | null;
     }) => Promise<(UazapiCredentials & { dbId?: number }) | null>;
+    sendUazapiTextWithFallback?: (
+      opts: {
+        instanceId?: string | null;
+        unitId?: number | null;
+        groupId?: number | null;
+        moduleId?: string | null;
+      },
+      phone: string,
+      text: string
+    ) => Promise<UazapiSendResult>;
   }
 ) {
   // ---------------------------------------------------------------------------
@@ -533,19 +543,31 @@ export function registerAppointmentsRoutes(
     let detail = '';
 
     try {
-      const creds = await deps.resolveUazapiCredentials({
+      const uazapiOpts = {
         unitId: opts.unitId,
         groupId: opts.req.authUser?.groupId ?? null,
         moduleId: 'appointments',
-      });
-      if (creds) {
-        const res = await sendUazapiText(creds, phone, messageText);
+      };
+      if (deps.sendUazapiTextWithFallback) {
+        const res = await deps.sendUazapiTextWithFallback(uazapiOpts, phone, messageText);
         if (res.dispatched) {
           delivered = true;
           providerUsed = 'uazapi';
-          detail = 'Confirmação enviada automaticamente via WhatsApp (UaZapi).';
+          detail = `Confirmação enviada automaticamente via WhatsApp (${res.instanceIdUsed || 'UaZapi'}).`;
         } else {
           detail = res.detail || 'Falha UaZapi';
+        }
+      } else {
+        const creds = await deps.resolveUazapiCredentials(uazapiOpts);
+        if (creds) {
+          const res = await sendUazapiText(creds, phone, messageText);
+          if (res.dispatched) {
+            delivered = true;
+            providerUsed = 'uazapi';
+            detail = 'Confirmação enviada automaticamente via WhatsApp (UaZapi).';
+          } else {
+            detail = res.detail || 'Falha UaZapi';
+          }
         }
       }
 

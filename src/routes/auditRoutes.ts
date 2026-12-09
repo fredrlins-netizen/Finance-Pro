@@ -38,6 +38,11 @@ import {
   iviTranslateLegalDispatch,
 } from '../services/ivi.ts';
 import { emitSantanderBoletoForTitle } from '../services/santander.ts';
+import {
+  consultSenatranPossuidorDetalhes,
+  sanitizeRenavam,
+  sanitizeVehiclePlate,
+} from '../services/infosimples.ts';
 
 function formatBrlServer(cents: number): string {
   return (cents / 100).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
@@ -717,6 +722,7 @@ export function registerAuditRoutes(
 
         const txExistingProcs = await tx.select().from(legalProcesses).where(eq(legalProcesses.admissionId, adm.id));
         let legalProc = txExistingProcs[0];
+        const effectiveSearchSeizure = Boolean(hasSearchSeizure || adm.senatranRenajudActive);
         if (!legalProc) {
           const processNumber = `00${Math.floor(10000 + Math.random() * 89999)}-${Math.floor(10 + Math.random() * 89)}.2026.8.17.2001`;
           const [insertedProc] = await tx
@@ -726,22 +732,34 @@ export function registerAuditRoutes(
               clientId: adm.clientId,
               admissionId: adm.id,
               unitId: adm.unitId,
-              courtName: hasSearchSeizure ? 'TJPE - Vara Cível (Varredura Escavador)' : 'Acompanhamento Preventivo Escavador + Detran',
-              actionType: hasSearchSeizure ? 'busca_apreensao' : 'revisional',
-              hasSearchSeizure: Boolean(hasSearchSeizure),
+              courtName: effectiveSearchSeizure
+                ? 'TJPE - Vara Cível (Varredura Escavador / SENATRAN)'
+                : 'Acompanhamento Preventivo Escavador + Detran',
+              actionType: effectiveSearchSeizure ? 'busca_apreensao' : 'revisional',
+              hasSearchSeizure: effectiveSearchSeizure,
               vehicleSeized: false,
-              status: hasSearchSeizure ? 'alerta_movimentacao' : 'em_acompanhamento',
-              hasUnreadMovement: Boolean(hasSearchSeizure),
+              status: effectiveSearchSeizure ? 'alerta_movimentacao' : 'em_acompanhamento',
+              hasUnreadMovement: effectiveSearchSeizure,
+              renajudRestrictionActive: Boolean(adm.senatranRenajudActive),
+              renajudStatusLabel: adm.senatranRenajudStatus || 'nao_verificado',
+              renajudLastCheckedAt: adm.senatranLastCheckedAt || null,
+              renajudDetailsJson: adm.senatranResultJson || null,
             })
             .returning();
           legalProc = insertedProc;
 
-          if (hasSearchSeizure) {
+          if (effectiveSearchSeizure) {
             await tx.insert(legalMovements).values({
               processId: legalProc.id,
-              source: 'detran_scan',
-              originalDispatch: 'Varredura Escavador/Detran identificou distribuição de ação de busca e apreensão com restrição RENAJUD ativa.',
-              iviTranslationPtBr: searchSeizureDispatchText,
+              source: adm.senatranRenajudActive ? 'senatran_renajud' : 'detran_scan',
+              originalDispatch: adm.senatranRenajudActive
+                ? adm.senatranResultJson?.iviAnnotationPtBr ||
+                  'Consulta SENATRAN/Possuidor identificou existe_restricao_judicial_renajud ativa.'
+                : 'Varredura Escavador/Detran identificou distribuição de ação de busca e apreensão com restrição RENAJUD ativa.',
+              iviTranslationPtBr:
+                adm.senatranResultJson?.iviAnnotationPtBr ||
+                searchSeizureDispatchText ||
+                'Restrição judicial RENAJUD ativa identificada pela Ivi.',
             });
           }
         }
@@ -1871,6 +1889,305 @@ export function registerAuditRoutes(
     } catch (error) {
       console.error('GET /api/audit/cache-stats error:', error);
       res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao consultar cache de decisões da Ivi.') });
+    }
+  });
+
+  // 15. Consulta Ivi via API InfoSimples — SENATRAN / Meus Veículos - Possuidor (Detalhes)
+  app.post('/api/audit/:admissionId/senatran-check', requireAuth, requireModule('audit'), async (req: AuthRequest, res) => {
+    try {
+      const admissionId = parsePositiveIntId(req.params.admissionId);
+      if (!admissionId) return res.status(400).json({ error: 'ID de admissão inválido.' });
+
+      const [adm] = await db.select().from(admissions).where(eq(admissions.id, admissionId)).limit(1);
+      if (!adm) return res.status(404).json({ error: 'Admissão não encontrada.' });
+      if (!isUnitPermitted(req, adm.unitId)) {
+        return res.status(403).json({ error: 'Sem permissão para consultar veículos desta unidade.' });
+      }
+
+      const body = (req.body || {}) as {
+        placa?: string;
+        renavam?: string;
+        cnpj?: string;
+        queryType?: 'possuidor' | 'completa';
+        loginCpf?: string;
+        loginSenha?: string;
+      };
+
+      const nextPlate = sanitizeVehiclePlate(body.placa ?? adm.vehiclePlate);
+      const nextRenavam = sanitizeRenavam(body.renavam ?? adm.vehicleRenavam);
+      const queryType =
+        body.queryType === 'completa' || body.queryType === 'possuidor' ? body.queryType : undefined;
+
+      const snapshot = await consultSenatranPossuidorDetalhes({
+        placa: nextPlate,
+        renavam: nextRenavam,
+        cnpj: body.cnpj,
+        queryType,
+        loginCpf: body.loginCpf,
+        loginSenha: body.loginSenha,
+      });
+
+      const now = new Date();
+      const [updatedAdm] = await db
+        .update(admissions)
+        .set({
+          vehiclePlate: nextPlate || adm.vehiclePlate,
+          vehicleRenavam: nextRenavam || adm.vehicleRenavam,
+          senatranRenajudActive: snapshot.existe_restricao_judicial_renajud,
+          senatranRenajudStatus: snapshot.status,
+          senatranLastCheckedAt: now,
+          senatranResultJson: snapshot,
+          escavadorAlert: snapshot.existe_restricao_judicial_renajud ? true : adm.escavadorAlert,
+        })
+        .where(eq(admissions.id, admissionId))
+        .returning();
+
+      const linkedProcs = await db
+        .select()
+        .from(legalProcesses)
+        .where(eq(legalProcesses.admissionId, admissionId));
+
+      let linkedLegalUpdated = 0;
+      for (const proc of linkedProcs) {
+        await db
+          .update(legalProcesses)
+          .set({
+            renajudRestrictionActive: snapshot.existe_restricao_judicial_renajud,
+            renajudStatusLabel: snapshot.status,
+            renajudLastCheckedAt: now,
+            renajudDetailsJson: snapshot,
+            hasSearchSeizure: snapshot.existe_restricao_judicial_renajud ? true : proc.hasSearchSeizure,
+          })
+          .where(eq(legalProcesses.id, proc.id));
+        linkedLegalUpdated++;
+      }
+
+      await db.insert(auditLogs).values({
+        userId: req.authUser?.id ?? null,
+        userName: req.authUser?.name || 'Ivi IA · SENATRAN',
+        action: 'AUDIT_SENATRAN_RENAJUD_CHECK',
+        entityType: 'admission',
+        entityId: String(adm.id),
+        details: {
+          placa: nextPlate,
+          renavam: nextRenavam,
+          status: snapshot.status,
+          existe_restricao_judicial_renajud: snapshot.existe_restricao_judicial_renajud,
+          apiMessage: snapshot.apiMessage || '',
+        },
+        unitId: adm.unitId,
+      });
+
+      broadcast('audit:update', {
+        admissionId: adm.id,
+        senatranRenajudActive: snapshot.existe_restricao_judicial_renajud,
+        senatranRenajudStatus: snapshot.status,
+      });
+      if (linkedLegalUpdated > 0) {
+        broadcast('legal:update', { admissionId: adm.id, renajudRestrictionActive: snapshot.existe_restricao_judicial_renajud });
+      }
+
+      res.json({
+        ok: true,
+        admission: updatedAdm,
+        snapshot,
+        linkedLegalUpdated,
+      });
+    } catch (error) {
+      console.error('POST /api/audit/:admissionId/senatran-check error:', error);
+      res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao consultar SENATRAN / RENAJUD na InfoSimples.') });
+    }
+  });
+
+  // 16. Botão Manual do Auditor: Transferir Dados do Cliente + Anotações Ivi + RENAJUD para Jurídico & Escavador
+  app.post('/api/audit/:admissionId/transfer-to-legal', requireAuth, requireModule('audit'), async (req: AuthRequest, res) => {
+    try {
+      const admissionId = parsePositiveIntId(req.params.admissionId);
+      if (!admissionId) return res.status(400).json({ error: 'ID de admissão inválido.' });
+
+      const [adm] = await db.select().from(admissions).where(eq(admissions.id, admissionId)).limit(1);
+      if (!adm) return res.status(404).json({ error: 'Ficha de admissão não encontrada.' });
+      if (!isUnitPermitted(req, adm.unitId)) {
+        return res.status(403).json({ error: 'Sem permissão para transferir ficha desta unidade.' });
+      }
+
+      const [clientRows, titularRows, existingProcs] = await Promise.all([
+        db.select().from(clients).where(eq(clients.id, adm.clientId)).limit(1),
+        adm.assetOwnerId
+          ? db.select().from(clients).where(eq(clients.id, adm.assetOwnerId)).limit(1)
+          : Promise.resolve([]),
+        db.select().from(legalProcesses).where(eq(legalProcesses.admissionId, adm.id)).orderBy(desc(legalProcesses.id)),
+      ]);
+      const client = clientRows[0];
+      const titular = titularRows[0];
+
+      const body = (req.body || {}) as { customNote?: string };
+      const customNote = String(body.customNote || '').trim();
+      const actorName = req.authUser?.name || req.authUser?.email || 'Auditor';
+      const now = new Date();
+
+      const consList = Array.isArray(adm.auditConsiderationsJson) ? adm.auditConsiderationsJson : [];
+      const latestConsText =
+        consList.length > 0
+          ? consList[consList.length - 1]?.text
+          : (adm.auditManualNotes || '').trim();
+
+      const iviSummary = adm.iviAuditAnalysisJson?.executiveSummary || '';
+      const senatranSnap = adm.senatranResultJson;
+      const renajudActive = Boolean(
+        adm.senatranRenajudActive || senatranSnap?.existe_restricao_judicial_renajud
+      );
+
+      const vehicleDesc =
+        [adm.vehicleBrand, adm.vehicleModel, adm.vehicleYear, adm.vehicleColor]
+          .filter(Boolean)
+          .join(' ') ||
+        adm.vehicleInfo ||
+        'Veículo não detalhado';
+
+      const compiledNotes = [
+        `[Transferência Auditoria -> Jurídico em ${now.toLocaleString('pt-BR')} por ${actorName}]`,
+        `Cliente: ${client?.fullName || `#${adm.clientId}`} | CPF/CNPJ: ${client?.cpfCnpj || 'N/D'} | Tel: ${client?.whatsapp || client?.phone || 'N/D'}`,
+        titular ? `Titular do Bem: ${titular.fullName} (${titular.cpfCnpj})` : '',
+        `Contrato: ${adm.protocolCode} · ${adm.bankName} · #${adm.contractNumber}`,
+        `Veículo: ${vehicleDesc} · Placa: ${adm.vehiclePlate || 'N/D'} · RENAVAM: ${adm.vehicleRenavam || 'N/D'}`,
+        `Tag RENAJUD (existe_restricao_judicial_renajud): ${renajudActive ? 'ATIVA (SIM)' : adm.senatranRenajudStatus === 'sem_restricao' ? 'NÃO (Sem restrição)' : adm.senatranRenajudStatus || 'Não verificado'}`,
+        senatranSnap?.iviAnnotationPtBr ? `Ivi SENATRAN: ${senatranSnap.iviAnnotationPtBr}` : '',
+        iviSummary ? `Ivi Checklist Auditoria: ${iviSummary}` : '',
+        latestConsText ? `Consideração do Auditor: ${latestConsText}` : '',
+        customNote ? `Observação da Transferência: ${customNote}` : '',
+      ]
+        .filter(Boolean)
+        .join('\n');
+
+      const txRes = await db.transaction(async (tx) => {
+        let proc = existingProcs[0];
+        if (proc) {
+          const [updatedProc] = await tx
+            .update(legalProcesses)
+            .set({
+              hasSearchSeizure: renajudActive ? true : proc.hasSearchSeizure,
+              status: renajudActive && proc.status === 'em_acompanhamento' ? 'alerta_movimentacao' : proc.status,
+              hasUnreadMovement: true,
+              lastMovementAt: now,
+              renajudRestrictionActive: renajudActive,
+              renajudStatusLabel: adm.senatranRenajudStatus || (renajudActive ? 'restricao_ativa' : 'nao_verificado'),
+              renajudLastCheckedAt: adm.senatranLastCheckedAt || now,
+              renajudDetailsJson: senatranSnap || null,
+              auditTransferNotes: compiledNotes,
+              auditTransferredAt: now,
+              auditTransferredBy: actorName,
+            })
+            .where(eq(legalProcesses.id, proc.id))
+            .returning();
+          proc = updatedProc;
+        } else {
+          const processNumber = `00${Math.floor(10000 + Math.random() * 89999)}-${Math.floor(10 + Math.random() * 89)}.2026.8.17.2001`;
+          const [createdProc] = await tx
+            .insert(legalProcesses)
+            .values({
+              processNumber,
+              clientId: adm.clientId,
+              admissionId: adm.id,
+              unitId: adm.unitId,
+              courtName: renajudActive
+                ? 'Jurídico & Escavador · Alerta RENAJUD (Auditoria)'
+                : 'Jurídico & Escavador · Encaminhamento Auditoria',
+              actionType: renajudActive ? 'busca_apreensao' : 'revisional',
+              hasSearchSeizure: Boolean(renajudActive || adm.escavadorAlert),
+              vehicleSeized: false,
+              status: renajudActive ? 'alerta_movimentacao' : 'em_acompanhamento',
+              hasUnreadMovement: true,
+              lastMovementAt: now,
+              renajudRestrictionActive: renajudActive,
+              renajudStatusLabel: adm.senatranRenajudStatus || (renajudActive ? 'restricao_ativa' : 'nao_verificado'),
+              renajudLastCheckedAt: adm.senatranLastCheckedAt || now,
+              renajudDetailsJson: senatranSnap || null,
+              auditTransferNotes: compiledNotes,
+              auditTransferredAt: now,
+              auditTransferredBy: actorName,
+            })
+            .returning();
+          proc = createdProc;
+        }
+
+        const [movement] = await tx
+          .insert(legalMovements)
+          .values({
+            processId: proc.id,
+            source: 'senatran_renajud',
+            originalDispatch: compiledNotes,
+            iviTranslationPtBr:
+              senatranSnap?.iviAnnotationPtBr ||
+              (renajudActive
+                ? `Ivi sinalizou existe_restricao_judicial_renajud = ATIVA na ficha ${adm.protocolCode}. Cliente ${client?.fullName || ''} transferido manualmente da Auditoria para atuação imediata do Jurídico.`
+                : `Dados e anotações da auditoria (${adm.protocolCode} · ${client?.fullName || ''}) transferidos manualmente para acompanhamento no Jurídico & Escavador.`),
+            lawyerId: req.authUser?.id ?? null,
+          })
+          .returning();
+
+        const [updatedAdm] = await tx
+          .update(admissions)
+          .set({
+            legalTransferredAt: now,
+            legalTransferredBy: actorName,
+            escavadorAlert: renajudActive ? true : adm.escavadorAlert,
+          })
+          .where(eq(admissions.id, adm.id))
+          .returning();
+
+        await tx.insert(auditLogs).values({
+          userId: req.authUser?.id ?? null,
+          userName: actorName,
+          action: 'AUDIT_TRANSFERRED_TO_LEGAL',
+          entityType: 'admission',
+          entityId: String(adm.id),
+          details: {
+            legalProcessId: proc.id,
+            processNumber: proc.processNumber,
+            renajudActive,
+            customNote: customNote || null,
+          },
+          unitId: adm.unitId,
+        });
+
+        const msg = await dispatchIviSectorNotification(
+          {
+            targetSector: 'juridico',
+            targetUnitId: adm.unitId,
+            relatedEntityType: 'legal_process',
+            relatedEntityId: proc.id,
+            senderName: `Ivi IA · Auditoria (${actorName})`,
+            subject: `${renajudActive ? '[RENAJUD ATIVA] ' : ''}Transferência Manual da Auditoria · ${adm.protocolCode}`,
+            body: `Cliente ${client?.fullName || `#${adm.clientId}`} (Placa ${adm.vehiclePlate || 'N/D'}) transferido da Auditoria para Jurídico & Escavador por ${actorName}. ${renajudActive ? 'Tag existe_restricao_judicial_renajud ATIVA.' : ''}`,
+          },
+          tx
+        );
+
+        return { proc, movement, updatedAdm, msg };
+      });
+
+      broadcast('internal:message', txRes.msg);
+      broadcast('legal:update', {
+        processId: txRes.proc.id,
+        processNumber: txRes.proc.processNumber,
+        renajudRestrictionActive: renajudActive,
+      });
+      broadcast('audit:update', {
+        admissionId: adm.id,
+        legalTransferredAt: now.toISOString(),
+        legalTransferredBy: actorName,
+      });
+
+      res.json({
+        ok: true,
+        admission: txRes.updatedAdm,
+        legalProcess: txRes.proc,
+        movement: txRes.movement,
+      });
+    } catch (error) {
+      console.error('POST /api/audit/:admissionId/transfer-to-legal error:', error);
+      res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao transferir ficha para Jurídico & Escavador.') });
     }
   });
 }

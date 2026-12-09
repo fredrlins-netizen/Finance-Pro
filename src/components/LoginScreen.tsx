@@ -219,7 +219,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
               </h2>
               <p className="text-xs fp-login-right-muted mt-0.5">
                 {forgotMode
-                  ? 'Enviaremos uma senha temporária para seu e-mail e notificaremos o administrador.'
+                  ? 'Enviaremos via Maton uma senha temporária válida por 1 hora para seu e-mail cadastrado, com troca obrigatória no próximo acesso.'
                   : 'Informe suas credenciais e resolva os dois desafios de verificação.'}
               </p>
             </div>
@@ -300,7 +300,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                 disabled={loading}
                 className="w-full rounded-lg fp-primary-btn py-2.5 px-4 text-sm font-semibold disabled:opacity-50 min-h-[44px] transition-colors"
               >
-                {loading ? 'Enviando...' : 'Gerar Senha Temporária e Notificar Admin'}
+                {loading ? 'Enviando...' : 'Enviar Senha Temporária (1h) por E-mail'}
               </button>
             </form>
           ) : (

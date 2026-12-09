@@ -2312,7 +2312,7 @@ export const AdmissionDetailModal: React.FC<{
                     </button>
                   </div>
 
-                  {gotalkHsmTemplates.length > 0 && (
+                  {gotalkHsmTemplates.length > 0 && admActiveThread?.provider === 'gotalk' && (
                     <div className="flex flex-col sm:flex-row items-center gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
                       <select
                         value={selectedHsmId}
@@ -3494,7 +3494,7 @@ export const ClientDetailModal: React.FC<{
                         </button>
                       </div>
 
-                      {gotalkHsmTemplates.length > 0 && (
+                      {gotalkHsmTemplates.length > 0 && activeThread?.provider === 'gotalk' && (
                         <div className="flex flex-col sm:flex-row items-center gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
                           <select
                             value={selectedHsmId}

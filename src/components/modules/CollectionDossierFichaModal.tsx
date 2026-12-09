@@ -642,8 +642,16 @@ export const CollectionDossierFichaModal: React.FC<CollectionDossierFichaModalPr
     }
   };
 
-  const ensureClientThread = async (): Promise<WhatsappThread> => {
-    if (activeThread) return activeThread;
+  const ensureClientThread = async (preferredProvider?: 'uazapi' | 'gotalk'): Promise<WhatsappThread> => {
+    const targetProvider = preferredProvider || waProvider;
+    if (activeThread && activeThread.provider === targetProvider) {
+      return activeThread;
+    }
+    const existingProviderThread = clientThreads.find((t) => t.provider === targetProvider);
+    if (existingProviderThread) {
+      setSelectedThreadId(existingProviderThread.id);
+      return existingProviderThread;
+    }
     const phone = clientPhonePlus55 || client.whatsapp || client.phone;
     if (!phone || phone.replace(/\D/g, '').length < 8) {
       throw new Error('Cliente sem telefone/WhatsApp válido cadastrado para iniciar conversa.');
@@ -654,7 +662,7 @@ export const CollectionDossierFichaModal: React.FC<CollectionDossierFichaModalPr
         clientId: client.id,
         contactName: client.fullName,
         contactPhone: phone,
-        provider: waProvider,
+        provider: targetProvider,
         unitId: title.unitId || client.unitId,
       }),
     });
@@ -745,7 +753,7 @@ export const CollectionDossierFichaModal: React.FC<CollectionDossierFichaModalPr
     setModalError('');
     setModalFeedback('');
     try {
-      const targetThread = await ensureClientThread();
+      const targetThread = await ensureClientThread('gotalk');
       await apiFetch(`/api/whatsapp/threads/${targetThread.id}/send-hsm`, {
         method: 'POST',
         body: JSON.stringify({
@@ -1316,16 +1324,20 @@ export const CollectionDossierFichaModal: React.FC<CollectionDossierFichaModalPr
                     <span className="font-mono text-[11px] text-slate-600 dark:text-slate-300">
                       {clientPhonePlus55 || 'Sem telefone'}
                     </span>
-                    {!activeThread && (
-                      <select
-                        value={waProvider}
-                        onChange={(e) => setWaProvider(e.target.value === 'gotalk' ? 'gotalk' : 'uazapi')}
-                        className="rounded border border-slate-200 bg-white px-1.5 py-0.5 text-[10px] font-mono dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
-                      >
-                        <option value="uazapi">UaZapi</option>
-                        <option value="gotalk">GoTalk</option>
-                      </select>
-                    )}
+                    <select
+                      value={waProvider}
+                      onChange={(e) => {
+                        const nextProv = e.target.value === 'gotalk' ? 'gotalk' : 'uazapi';
+                        setWaProvider(nextProv);
+                        const match = clientThreads.find((t) => t.provider === nextProv);
+                        if (match) setSelectedThreadId(match.id);
+                      }}
+                      title="Selecionar canal isolado (UaZapi ou GoTalk)"
+                      className="rounded border border-slate-200 bg-white px-1.5 py-0.5 text-[10px] font-mono dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                    >
+                      <option value="uazapi">UaZapi</option>
+                      <option value="gotalk">GoTalk</option>
+                    </select>
                   </div>
                 </div>
 
@@ -1354,14 +1366,14 @@ export const CollectionDossierFichaModal: React.FC<CollectionDossierFichaModalPr
                   </button>
                 </div>
 
-                {gotalkHsmTemplates.length > 0 && (
+                {gotalkHsmTemplates.length > 0 && waProvider === 'gotalk' && (
                   <div className="flex items-center gap-1.5">
                     <select
                       value={selectedHsmId}
                       onChange={(e) => setSelectedHsmId(e.target.value)}
                       className="flex-1 rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
                     >
-                      <option value="">Template HSM (GoTalk)...</option>
+                      <option value="">Template HSM (GoTalk Oficial)...</option>
                       {gotalkHsmTemplates.map((t) => (
                         <option key={t.id} value={String(t.id)}>
                           {t.templateName}

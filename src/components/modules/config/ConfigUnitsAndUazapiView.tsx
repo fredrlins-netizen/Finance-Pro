@@ -366,10 +366,92 @@ export const ConfigUnitsView: React.FC<{
   const [phone, setPhone] = useState('');
   const [whatsappNumber, setWhatsappNumber] = useState('');
   const [minCostBrl, setMinCostBrl] = useState('1500.00');
+  const [renajudIntervalHours, setRenajudIntervalHours] = useState('24');
   const [active, setActive] = useState(true);
   const [cepLoading, setCepLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [formErr, setFormErr] = useState('');
+
+  // Admin InfoSimples SENATRAN credentials panel
+  const [infoStatus, setInfoStatus] = useState<{
+    configured: boolean;
+    hasToken: boolean;
+    hasGovBrLogin: boolean;
+    hasPkcs12: boolean;
+    queryType?: 'possuidor' | 'completa';
+    endpointUrl: string;
+    possuidorEndpointUrl?: string;
+    completaEndpointUrl?: string;
+    loginCpfMasked: string;
+    source: string;
+    updatedAt: string | null;
+    updatedBy: string | null;
+  } | null>(null);
+  const [infoQueryType, setInfoQueryType] = useState<'possuidor' | 'completa'>('possuidor');
+  const [infoEndpoint, setInfoEndpoint] = useState(
+    'https://api.infosimples.com/api/v2/consultas/senatran/meus-veiculos-possuidor'
+  );
+  const [infoToken, setInfoToken] = useState('');
+  const [infoLoginCpf, setInfoLoginCpf] = useState('');
+  const [infoLoginSenha, setInfoLoginSenha] = useState('');
+  const [infoSaving, setInfoSaving] = useState(false);
+
+  const loadInfosimplesStatus = useCallback(async () => {
+    if (!isAdmin) return;
+    try {
+      const st = await apiFetch<{
+        configured: boolean;
+        hasToken: boolean;
+        hasGovBrLogin: boolean;
+        hasPkcs12: boolean;
+        queryType?: 'possuidor' | 'completa';
+        endpointUrl: string;
+        possuidorEndpointUrl?: string;
+        completaEndpointUrl?: string;
+        loginCpfMasked: string;
+        source: string;
+        updatedAt: string | null;
+        updatedBy: string | null;
+      }>('/api/config/infosimples');
+      setInfoStatus(st);
+      if (st.queryType === 'completa' || st.queryType === 'possuidor') {
+        setInfoQueryType(st.queryType);
+      }
+      if (st.endpointUrl) setInfoEndpoint(st.endpointUrl);
+    } catch {
+      // ignore if non-admin or initial load
+    }
+  }, [isAdmin]);
+
+  useEffect(() => {
+    loadInfosimplesStatus();
+  }, [loadInfosimplesStatus]);
+
+  const handleSaveInfosimples = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setInfoSaving(true);
+    try {
+      const res = await apiFetch<{ ok: boolean; config: typeof infoStatus }>('/api/config/infosimples', {
+        method: 'PUT',
+        body: JSON.stringify({
+          queryType: infoQueryType,
+          endpointUrl: infoEndpoint.trim(),
+          ...(infoToken.trim() ? { apiToken: infoToken.trim() } : {}),
+          ...(infoLoginCpf.trim() ? { loginCpf: infoLoginCpf.trim() } : {}),
+          ...(infoLoginSenha.trim() ? { loginSenha: infoLoginSenha.trim() } : {}),
+        }),
+      });
+      if (res.config) setInfoStatus(res.config);
+      setInfoToken('');
+      setInfoLoginCpf('');
+      setInfoLoginSenha('');
+      onToast('Credenciais InfoSimples (SENATRAN / Meus Veículos) salvas com criptografia no servidor.');
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Erro ao salvar credenciais InfoSimples.');
+    } finally {
+      setInfoSaving(false);
+    }
+  };
 
   // Delete & Audit Modals
   const [deleteTarget, setDeleteTarget] = useState<Unit | null>(null);
@@ -414,6 +496,7 @@ export const ConfigUnitsView: React.FC<{
     setPhone('');
     setWhatsappNumber('');
     setMinCostBrl('1500.00');
+    setRenajudIntervalHours('24');
     setActive(true);
     setFormErr('');
     setModalOpen(true);
@@ -436,6 +519,7 @@ export const ConfigUnitsView: React.FC<{
     setPhone(u.phone || '');
     setWhatsappNumber(u.whatsappNumber || '');
     setMinCostBrl(((u.minAdmissionCostCents || 0) / 100).toFixed(2));
+    setRenajudIntervalHours(String(u.renajudCheckIntervalHours ?? 24));
     setActive(u.active !== false);
     setFormErr('');
     setModalOpen(true);
@@ -478,6 +562,7 @@ export const ConfigUnitsView: React.FC<{
     setSaving(true);
     try {
       const minAdmissionCostCents = Math.max(0, Math.round(Number(minCostBrl.replace(',', '.') || 0) * 100));
+      const renajudCheckIntervalHours = Math.max(0, Math.min(720, Math.round(Number(renajudIntervalHours || 0))));
       await apiFetch('/api/config/units/save', {
         method: 'POST',
         body: JSON.stringify({
@@ -497,6 +582,7 @@ export const ConfigUnitsView: React.FC<{
           phone: phone.trim(),
           whatsappNumber: whatsappNumber.trim(),
           minAdmissionCostCents,
+          renajudCheckIntervalHours,
           active,
         }),
       });
@@ -641,8 +727,16 @@ export const ConfigUnitsView: React.FC<{
                           {u.email || 'Sem e-mail'}
                         </div>
                       </td>
-                      <td className="px-4 py-2.5 text-right font-mono font-bold text-slate-900 tabular-nums whitespace-nowrap dark:text-slate-100">
-                        {formatBRL(u.minAdmissionCostCents)}
+                      <td className="px-4 py-2.5 text-right font-mono tabular-nums whitespace-nowrap">
+                        <div className="font-bold text-slate-900 dark:text-slate-100">
+                          {formatBRL(u.minAdmissionCostCents)}
+                        </div>
+                        <div className="text-[10px] text-slate-500 dark:text-slate-400">
+                          RENAJUD (Ivi):{' '}
+                          {(u.renajudCheckIntervalHours ?? 24) > 0
+                            ? `a cada ${u.renajudCheckIntervalHours ?? 24}h`
+                            : 'Manual'}
+                        </div>
                       </td>
                       <td className="px-4 py-2.5 whitespace-nowrap">
                         <div className="flex items-center gap-2">
@@ -753,6 +847,130 @@ export const ConfigUnitsView: React.FC<{
           </div>
         )}
       </div>
+
+      {isAdmin && (
+        <form
+          onSubmit={handleSaveInfosimples}
+          className="rounded-xl border border-slate-200 bg-white p-4 space-y-3 text-xs dark:border-slate-700 dark:bg-slate-900"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-2.5 dark:border-slate-800">
+            <div className="flex items-center gap-2">
+              <KeyRound className="w-4 h-4 text-slate-700 dark:text-slate-200" />
+              <div>
+                <h3 className="font-bold text-slate-900 dark:text-slate-100">
+                  API InfoSimples · SENATRAN / Meus Veículos (Possuidor &amp; Completa · RENAJUD Ivi)
+                </h3>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                  Permite consultar Possuidor (Detalhes) e Completa com credenciais armazenadas via criptografia AES-256-GCM.
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center gap-2 font-mono text-[11px]">
+              <span
+                className={`font-semibold ${
+                  infoStatus?.configured
+                    ? 'text-emerald-700 dark:text-emerald-300'
+                    : 'text-amber-700 dark:text-amber-300'
+                }`}
+              >
+                {infoStatus?.configured
+                  ? `Ativa (${infoStatus.loginCpfMasked || 'PKCS12'})`
+                  : infoStatus?.hasToken
+                  ? 'Token OK · Falta gov.br'
+                  : 'Não configurada'}
+              </span>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-12 gap-3">
+            <div className="sm:col-span-3">
+              <label className="block font-semibold text-slate-700 mb-1 dark:text-slate-200">
+                Serviço Padrão SENATRAN
+              </label>
+              <select
+                value={infoQueryType}
+                onChange={(e) => {
+                  const nextType = e.target.value === 'completa' ? 'completa' : 'possuidor';
+                  setInfoQueryType(nextType);
+                  setInfoEndpoint(
+                    nextType === 'completa'
+                      ? infoStatus?.completaEndpointUrl ||
+                          'https://api.infosimples.com/api/v2/consultas/senatran/meus-veiculos-completa'
+                      : infoStatus?.possuidorEndpointUrl ||
+                          'https://api.infosimples.com/api/v2/consultas/senatran/meus-veiculos-possuidor'
+                  );
+                }}
+                className="w-full rounded-lg border border-slate-200 px-3 py-2 text-[11px] font-semibold dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+              >
+                <option value="possuidor">Meus Veículos - Possuidor (Detalhes)</option>
+                <option value="completa">Meus Veículos - Completa</option>
+              </select>
+            </div>
+            <div className="sm:col-span-3">
+              <label className="block font-semibold text-slate-700 mb-1 dark:text-slate-200">
+                Endpoint API v2 InfoSimples
+              </label>
+              <input
+                type="url"
+                value={infoEndpoint}
+                onChange={(e) => setInfoEndpoint(e.target.value)}
+                placeholder="https://api.infosimples.com/api/v2/consultas/senatran/meus-veiculos-possuidor"
+                className="w-full rounded-lg border border-slate-200 px-3 py-2 font-mono text-[11px] dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+              />
+            </div>
+            <div className="sm:col-span-2">
+              <label className="block font-semibold text-slate-700 mb-1 dark:text-slate-200">
+                Token API {infoStatus?.hasToken ? '(Configurado)' : ''}
+              </label>
+              <input
+                type="password"
+                value={infoToken}
+                onChange={(e) => setInfoToken(e.target.value)}
+                placeholder={infoStatus?.hasToken ? '•••••••• (manter)' : 'INFOSIMPLES_API_TOKEN'}
+                className="w-full rounded-lg border border-slate-200 px-3 py-2 font-mono dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+              />
+            </div>
+            <div className="sm:col-span-2">
+              <label className="block font-semibold text-slate-700 mb-1 dark:text-slate-200">
+                login_cpf (gov.br)
+              </label>
+              <input
+                type="text"
+                value={infoLoginCpf}
+                onChange={(e) => setInfoLoginCpf(e.target.value)}
+                placeholder={infoStatus?.loginCpfMasked || '000.000.000-00'}
+                className="w-full rounded-lg border border-slate-200 px-3 py-2 font-mono dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+              />
+            </div>
+            <div className="sm:col-span-2">
+              <label className="block font-semibold text-slate-700 mb-1 dark:text-slate-200">
+                login_senha (gov.br)
+              </label>
+              <input
+                type="password"
+                value={infoLoginSenha}
+                onChange={(e) => setInfoLoginSenha(e.target.value)}
+                placeholder={infoStatus?.hasGovBrLogin ? '•••••• (manter)' : 'Senha gov.br'}
+                className="w-full rounded-lg border border-slate-200 px-3 py-2 font-mono dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+              />
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+            <span className="text-[11px] text-slate-500 dark:text-slate-400">
+              Tag monitorada: <code className="font-mono font-semibold text-slate-700 dark:text-slate-200">situacao_veiculo.existe_restricao_judicial_renajud</code>
+            </span>
+            <button
+              type="submit"
+              disabled={infoSaving}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3.5 py-2 font-semibold text-white hover:bg-slate-800 disabled:opacity-50 dark:bg-emerald-600 dark:hover:bg-emerald-500"
+            >
+              <Check className="w-3.5 h-3.5" />
+              {infoSaving ? 'Salvando...' : 'Salvar InfoSimples'}
+            </button>
+          </div>
+        </form>
+      )}
 
       {/* Modal Criar / Editar / Duplicar Unidade */}
       {modalOpen && (
@@ -955,7 +1173,24 @@ export const ConfigUnitsView: React.FC<{
                   className="w-full rounded-lg border border-slate-200 px-3 py-2 font-mono tabular-nums dark:border-slate-700"
                 />
               </div>
-              <div className="sm:col-span-4 flex items-end pb-1">
+              <div className="sm:col-span-4">
+                <label className="block font-semibold text-slate-700 mb-1 dark:text-slate-200">
+                  Periodicidade Verificação RENAJUD Ivi (horas)
+                </label>
+                <input
+                  type="number"
+                  min="0"
+                  max="720"
+                  step="1"
+                  value={renajudIntervalHours}
+                  onChange={(e) => setRenajudIntervalHours(e.target.value)}
+                  className="w-full rounded-lg border border-slate-200 px-3 py-2 font-mono font-semibold tabular-nums dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                />
+                <p className="mt-1 text-[10px] text-slate-500 dark:text-slate-400">
+                  Intervalo automático no Jurídico (0 = somente manual · padrão 24h).
+                </p>
+              </div>
+              <div className="sm:col-span-8 flex items-end pb-1">
                 <label className="flex items-center gap-2 cursor-pointer font-semibold text-slate-800 dark:text-slate-100">
                   <input
                     type="checkbox"
@@ -1447,8 +1682,49 @@ export const ConfigUazapiView: React.FC<{
           </div>
         </div>
         <p className="text-slate-600 leading-relaxed dark:text-slate-300">
-          Para evitar acoplar credenciais sensíveis apenas ao cadastro fiscal de Unidades ou expor tokens nas telas operacionais, cada linha WhatsApp é provisionada com criptografia <strong>AES-256-GCM</strong> nesta grade e associada simultaneamente a <strong>Unidade</strong>, múltiplos <strong>Grupos de Usuários</strong>, <strong>Módulos</strong> (Prospecção, Admissão, Cobrança, Jurídico) e <strong>Colaborador Titular</strong> opcional.
+          Cada linha <strong>UaZapi V2</strong> é provisionada com criptografia <strong>AES-256-GCM</strong> e opera com{' '}
+          <strong>Watchdog Anti-Idle + Fallback Automático de Mensagens</strong> em fila isolada do{' '}
+          <strong>GoTalk Oficial (HSM)</strong>, garantindo zero perda de comunicação mesmo sem tráfego temporário de webhook.
         </p>
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50/70 px-3 py-2 text-[11px] dark:border-slate-700 dark:bg-slate-800/60">
+          <div className="flex flex-wrap items-center gap-3 text-slate-600 dark:text-slate-300">
+            <span className="inline-flex items-center gap-1.5 font-semibold text-emerald-700 dark:text-emerald-300">
+              <CheckCircle2 className="w-3.5 h-3.5" />
+              Watchdog Anti-Idle: {uazapiConfig?.watchdogActive !== false ? 'Ativo (ciclo 3min)' : 'Standby'}
+            </span>
+            <span>
+              Último ciclo:{' '}
+              <strong className="font-mono text-slate-800 dark:text-slate-100">
+                {uazapiConfig?.lastWatchdogCycleAt ? formatDateTimeBR(uazapiConfig.lastWatchdogCycleAt) : 'Aguardando'}
+              </strong>
+            </span>
+            <span>
+              Reconexões: <strong className="font-mono">{uazapiConfig?.watchdogRecoveries ?? 0}</strong> · Fallback sync:{' '}
+              <strong className="font-mono">{uazapiConfig?.fallbackSyncMessages ?? 0} msg(s)</strong>
+            </span>
+            <span className="text-slate-500 dark:text-slate-400">
+              GoTalk Oficial: canal independente sem conflito
+            </span>
+          </div>
+          {isAdmin && (
+            <button
+              type="button"
+              disabled={busyAction === 'watchdog'}
+              onClick={() =>
+                runInstanceAction(
+                  'watchdog',
+                  '/api/integrations/uazapi/watchdog-run',
+                  { forceFallbackSync: true },
+                  'Watchdog UaZapi e sincronização fallback executados com sucesso.'
+                )
+              }
+              className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 bg-white px-2.5 py-1 font-semibold text-slate-700 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-600 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+            >
+              <RefreshCw className={`w-3 h-3 ${busyAction === 'watchdog' ? 'animate-spin' : ''}`} />
+              Executar Watchdog &amp; Fallback
+            </button>
+          )}
+        </div>
         {isAdmin && (
           <div className="pt-1 flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 dark:border-slate-800">
             <div className="text-[11px] text-slate-500 dark:text-slate-400">
@@ -1650,6 +1926,28 @@ export const ConfigUazapiView: React.FC<{
                   </button>
                   <button
                     type="button"
+                    disabled={busyAction === 'create-remote'}
+                    onClick={async () => {
+                      const code = window.prompt('Nome/ID da nova instância no servidor UaZapi (ex: inst_matriz_01):');
+                      if (!code || !code.trim()) return;
+                      await runInstanceAction(
+                        'create-remote',
+                        '/api/integrations/uazapi/instances/create',
+                        {
+                          name: code.trim(),
+                          label: code.trim(),
+                          unitId: unitFilter !== 'all' ? Number(unitFilter) : units[0]?.id || 1,
+                        },
+                        `Instância "${code.trim()}" criada no servidor UaZapi V2 e pronta para pareamento.`
+                      );
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-blue-300 bg-blue-50 px-3 py-1.5 font-semibold text-blue-800 hover:bg-blue-100 whitespace-nowrap shrink-0 dark:border-blue-800 dark:bg-blue-950/60 dark:text-blue-300 dark:hover:bg-blue-900/60"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    Criar no Servidor
+                  </button>
+                  <button
+                    type="button"
                     onClick={openNewInstance}
                     className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3.5 py-1.5 font-semibold text-white hover:bg-slate-800 whitespace-nowrap shrink-0 dark:bg-emerald-600 dark:hover:bg-emerald-500"
                   >
@@ -1837,6 +2135,22 @@ export const ConfigUazapiView: React.FC<{
                                     className="rounded-md p-1.5 text-slate-500 hover:bg-slate-100 hover:text-blue-700 dark:text-slate-400 dark:hover:bg-slate-800"
                                   >
                                     <Link2 className="w-3.5 h-3.5" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={busyAction === `restart-${inst.id}`}
+                                    onClick={() =>
+                                      runInstanceAction(
+                                        `restart-${inst.id}`,
+                                        '/api/integrations/uazapi/restart',
+                                        { instanceId: inst.uazapiInstanceId },
+                                        `Reinício remoto UaZapi solicitado para ${inst.label}.`
+                                      )
+                                    }
+                                    title="Reiniciar Instância Remota (Keep-Alive)"
+                                    className="rounded-md p-1.5 text-slate-500 hover:bg-slate-100 hover:text-emerald-700 dark:text-slate-400 dark:hover:bg-slate-800"
+                                  >
+                                    <Play className="w-3.5 h-3.5" />
                                   </button>
                                   <button
                                     type="button"

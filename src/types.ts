@@ -78,7 +78,28 @@ export interface Unit {
   complement?: string;
   neighborhood?: string;
   minAdmissionCostCents: number;
+  renajudCheckIntervalHours?: number;
+  renajudLastAutoSweepAt?: string | null;
   active: boolean;
+}
+
+export interface SenatranPossuidorSnapshot {
+  checkedAt: string;
+  source: string;
+  endpointUsed?: string;
+  status: 'restricao_ativa' | 'sem_restricao' | 'erro_consulta' | 'nao_configurado';
+  existe_restricao_judicial_renajud: boolean;
+  renajudRawValue?: string | boolean | null;
+  placa: string;
+  renavam: string;
+  dados_veiculo?: Record<string, unknown> | null;
+  situacao_veiculo?: Record<string, unknown> | null;
+  restrictionsList?: string[];
+  iviAnnotationPtBr: string;
+  httpCode?: number;
+  apiCode?: number;
+  apiMessage?: string;
+  siteReceipts?: string[];
 }
 
 export interface DocumentActionPermissionSet {
@@ -396,6 +417,12 @@ export interface Admission {
   submittedToAuditAt?: string | null;
   slaMinutes: number | null;
   escavadorAlert: boolean;
+  senatranRenajudActive?: boolean;
+  senatranRenajudStatus?: string;
+  senatranLastCheckedAt?: string | null;
+  senatranResultJson?: SenatranPossuidorSnapshot | null;
+  legalTransferredAt?: string | null;
+  legalTransferredBy?: string;
   createdAt: string;
 }
 
@@ -673,6 +700,13 @@ export interface LegalProcess {
   hasUnreadMovement: boolean;
   lastMovementAt: string | null;
   assignedLawyerId: number | null;
+  renajudRestrictionActive?: boolean;
+  renajudStatusLabel?: string;
+  renajudLastCheckedAt?: string | null;
+  renajudDetailsJson?: SenatranPossuidorSnapshot | null;
+  auditTransferNotes?: string;
+  auditTransferredAt?: string | null;
+  auditTransferredBy?: string;
   createdAt?: string;
 }
 
@@ -1156,6 +1190,11 @@ export interface UazapiStatus {
   lastWebhookAt?: string | null;
   lastCheckAt?: string | null;
   lastError?: string | null;
+  watchdogActive?: boolean;
+  lastWatchdogCycleAt?: string | null;
+  watchdogRecoveries?: number;
+  fallbackSyncMessages?: number;
+  supportedCapabilities?: string[];
 }
 
 export interface AuditChecklistItem {

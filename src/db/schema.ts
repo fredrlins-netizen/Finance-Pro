@@ -28,6 +28,8 @@ export const units = pgTable('units', {
   complement: text('complement').notNull().default(''),
   neighborhood: text('neighborhood').notNull().default(''),
   minAdmissionCostCents: integer('min_admission_cost_cents').notNull().default(150000),
+  renajudCheckIntervalHours: integer('renajud_check_interval_hours').notNull().default(24),
+  renajudLastAutoSweepAt: timestamp('renajud_last_auto_sweep_at', { withTimezone: true }),
   active: boolean('active').notNull().default(true),
   createdAt: timestamp('created_at').defaultNow().notNull(),
 });
@@ -91,6 +93,7 @@ export const users = pgTable('users', {
     .default({}),
   passwordHash: text('password_hash').notNull().default(''),
   tempPassword: text('temp_password'),
+  tempPasswordExpiresAt: timestamp('temp_password_expires_at'),
   mustChangePassword: boolean('must_change_password').notNull().default(false),
   whatsappPhone: text('whatsapp_phone').notNull().default(''),
   themePreference: text('theme_preference').notNull().default('dark'),
@@ -242,6 +245,25 @@ export interface IviAuditAnalysisSnapshot {
   cacheKeyHash?: string;
 }
 
+export interface SenatranPossuidorSnapshot {
+  checkedAt: string;
+  source: string;
+  endpointUsed?: string;
+  status: 'restricao_ativa' | 'sem_restricao' | 'erro_consulta' | 'nao_configurado';
+  existe_restricao_judicial_renajud: boolean;
+  renajudRawValue?: string | boolean | null;
+  placa: string;
+  renavam: string;
+  dados_veiculo?: Record<string, unknown> | null;
+  situacao_veiculo?: Record<string, unknown> | null;
+  restrictionsList?: string[];
+  iviAnnotationPtBr: string;
+  httpCode?: number;
+  apiCode?: number;
+  apiMessage?: string;
+  siteReceipts?: string[];
+}
+
 export const admissions = pgTable('admissions', {
   id: serial('id').primaryKey(),
   protocolCode: text('protocol_code').notNull().unique(),
@@ -304,6 +326,12 @@ export const admissions = pgTable('admissions', {
   auditedAt: timestamp('audited_at'),
   slaMinutes: integer('sla_minutes'),
   escavadorAlert: boolean('escavador_alert').notNull().default(false),
+  senatranRenajudActive: boolean('senatran_renajud_active').notNull().default(false),
+  senatranRenajudStatus: text('senatran_renajud_status').notNull().default('nao_verificado'),
+  senatranLastCheckedAt: timestamp('senatran_last_checked_at', { withTimezone: true }),
+  senatranResultJson: jsonb('senatran_result_json').$type<SenatranPossuidorSnapshot | null>().default(null),
+  legalTransferredAt: timestamp('legal_transferred_at', { withTimezone: true }),
+  legalTransferredBy: text('legal_transferred_by').notNull().default(''),
   integrativeCode: text('integrative_code'),
   legacyProtocolCode: text('legacy_protocol_code').notNull().default(''),
   legacySourcePath: text('legacy_source_path').notNull().default(''),
@@ -485,6 +513,13 @@ export const legalProcesses = pgTable('legal_processes', {
   hasUnreadMovement: boolean('has_unread_movement').notNull().default(false),
   lastMovementAt: timestamp('last_movement_at').defaultNow(),
   assignedLawyerId: integer('assigned_lawyer_id').references(() => users.id),
+  renajudRestrictionActive: boolean('renajud_restriction_active').notNull().default(false),
+  renajudStatusLabel: text('renajud_status_label').notNull().default('nao_verificado'),
+  renajudLastCheckedAt: timestamp('renajud_last_checked_at', { withTimezone: true }),
+  renajudDetailsJson: jsonb('renajud_details_json').$type<SenatranPossuidorSnapshot | null>().default(null),
+  auditTransferNotes: text('audit_transfer_notes').notNull().default(''),
+  auditTransferredAt: timestamp('audit_transferred_at', { withTimezone: true }),
+  auditTransferredBy: text('audit_transferred_by').notNull().default(''),
   createdAt: timestamp('created_at').defaultNow().notNull(),
 });
 

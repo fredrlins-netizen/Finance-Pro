@@ -187,6 +187,7 @@ export async function probeDatabaseHealth(timeoutMs = 3500): Promise<boolean> {
     database: process.env.SQL_DB_NAME,
     connectionTimeoutMillis: timeoutMs,
   });
+  client.on('error', () => {});
   let timer: NodeJS.Timeout | undefined;
   try {
     await Promise.race([
@@ -215,7 +216,7 @@ export function isTransientSqlError(err: unknown): boolean {
     const rec = cur as { message?: unknown; code?: unknown; cause?: unknown };
     const text = `${String(rec.message || '')} ${String(rec.code || '')}`;
     if (
-      /connection terminated|timeout expired|econnrefused|enoent|etimedout|epipe|57p01|terminating connection|socket hang up/i.test(
+      /connection terminated|connection reset|econnreset|timeout expired|econnrefused|enoent|etimedout|epipe|57p01|terminating connection|socket hang up/i.test(
         text
       )
     ) {

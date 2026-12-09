@@ -863,10 +863,16 @@ export default function App() {
     setPasswordChangeErr('');
     setPasswordSaving(true);
     try {
-      await apiFetch('/api/auth/change-password', {
+      const res = await apiFetch<{ ok?: boolean; token?: string }>('/api/auth/change-password', {
         method: 'POST',
         body: JSON.stringify({ newPassword: newPasswordInput }),
       });
+      if (res?.token) {
+        if (res.token.startsWith('corp.')) {
+          sessionStorage.setItem('fp_corp_token', res.token);
+        }
+        setAuthToken(res.token);
+      }
       setNewPasswordInput('');
       await loadProfile();
     } catch (err) {

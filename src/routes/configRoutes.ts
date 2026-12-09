@@ -65,6 +65,7 @@ import {
   saveGotalkPersistedCredentials,
   saveUazapiGlobalPersistedConfig,
 } from '../services/messagingConfigPersistence.ts';
+import { getInfosimplesSafeStatus, saveInfosimplesConfig } from '../services/infosimples.ts';
 import type { PortalBrandingConfig } from '../types.ts';
 import {
   activateProductionModeAndPurge,
@@ -449,6 +450,7 @@ export function registerConfigRoutes(
         phone?: string;
         whatsappNumber?: string;
         minAdmissionCostCents?: number;
+        renajudCheckIntervalHours?: number;
         active?: boolean;
       };
 
@@ -473,6 +475,10 @@ export function registerConfigRoutes(
       }
 
       const minCost = Math.max(0, Math.round(Number(body.minAdmissionCostCents ?? 150000)));
+      const rawInterval = Number(body.renajudCheckIntervalHours ?? 24);
+      const renajudCheckIntervalHours = Number.isFinite(rawInterval)
+        ? Math.max(0, Math.min(720, Math.round(rawInterval)))
+        : 24;
       const payload = {
         code,
         name,
@@ -489,6 +495,7 @@ export function registerConfigRoutes(
         phone: String(body.phone || '').trim(),
         whatsappNumber: String(body.whatsappNumber || '').trim(),
         minAdmissionCostCents: minCost,
+        renajudCheckIntervalHours,
         active: body.active !== false,
       };
 
@@ -505,6 +512,7 @@ export function registerConfigRoutes(
           code: updated.code,
           name: updated.name,
           minAdmissionCostCents: updated.minAdmissionCostCents,
+          renajudCheckIntervalHours: updated.renajudCheckIntervalHours,
         }, updated.id);
         return res.json({ ok: true, unit: updated });
       } else {
@@ -516,6 +524,7 @@ export function registerConfigRoutes(
         await logConfigAudit(req, 'UNIT_CREATED', 'unit', created.id, {
           code: created.code,
           name: created.name,
+          renajudCheckIntervalHours: created.renajudCheckIntervalHours,
         }, created.id);
         return res.json({ ok: true, unit: created });
       }
@@ -1022,6 +1031,49 @@ export function registerConfigRoutes(
       res.json({ ok: true, credentials: saved });
     } catch (error) {
       res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao salvar credenciais GoTalk.') });
+    }
+  });
+
+  app.get('/api/config/infosimples', requireAuth, requireAdmin, async (_req: AuthRequest, res) => {
+    try {
+      const status = await getInfosimplesSafeStatus();
+      res.json(status);
+    } catch (error) {
+      res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao consultar configuração InfoSimples.') });
+    }
+  });
+
+  app.put('/api/config/infosimples', requireAuth, requireAdmin, async (req: AuthRequest, res) => {
+    try {
+      const { queryType, endpointUrl, apiToken, loginCpf, loginSenha, clearCredentials } = (req.body || {}) as {
+        queryType?: 'possuidor' | 'completa';
+        endpointUrl?: string;
+        apiToken?: string;
+        loginCpf?: string;
+        loginSenha?: string;
+        clearCredentials?: boolean;
+      };
+      const normalizedType =
+        queryType === 'completa' || queryType === 'possuidor' ? queryType : undefined;
+      const saved = await saveInfosimplesConfig({
+        queryType: normalizedType,
+        endpointUrl,
+        apiToken,
+        loginCpf,
+        loginSenha,
+        clearCredentials: Boolean(clearCredentials),
+        updatedBy: req.authUser?.name || req.authUser?.email || 'Administrador',
+      });
+      await logConfigAudit(req, 'INFOSIMPLES_CONFIG_SAVED', 'integration', 'infosimples_senatran', {
+        configured: saved.configured,
+        queryType: saved.queryType,
+        hasToken: saved.hasToken,
+        hasGovBrLogin: saved.hasGovBrLogin,
+        endpointUrl: saved.endpointUrl,
+      });
+      res.json({ ok: true, config: saved });
+    } catch (error) {
+      res.status(400).json({ error: sanitizeErrorMessage(error, 'Erro ao salvar configuração InfoSimples.') });
     }
   });
 

@@ -63,6 +63,7 @@ export const ReguaCobrancaIviView: React.FC<ReguaCobrancaIviViewProps> = ({ onRe
   const [includeAlreadySent, setIncludeAlreadySent] = useState(false);
   const [selectedIds, setSelectedIds] = useState<number[]>([]);
   const [useAiPersonalization, setUseAiPersonalization] = useState(true);
+  const [deliveryChannel, setDeliveryChannel] = useState<'auto' | 'uazapi' | 'gotalk'>('auto');
   const [editingMsgId, setEditingMsgId] = useState<number | null>(null);
   const [messageOverrides, setMessageOverrides] = useState<Record<string, string>>({});
   const [confirmModalOpen, setConfirmModalOpen] = useState(false);
@@ -71,7 +72,14 @@ export const ReguaCobrancaIviView: React.FC<ReguaCobrancaIviViewProps> = ({ onRe
   const [errorMsg, setErrorMsg] = useState('');
   const [auditOpen, setAuditOpen] = useState(false);
   const [lastDispatchReport, setLastDispatchReport] = useState<
-    Array<{ titleId: number; titleCode: string; clientName: string; provider: string; message: string }>
+    Array<{
+      titleId: number;
+      titleCode: string;
+      clientName: string;
+      provider: string;
+      whatsappDetail?: string;
+      message: string;
+    }>
   >([]);
 
   // Varredura 07h / Folha de Rosto state
@@ -158,7 +166,14 @@ export const ReguaCobrancaIviView: React.FC<ReguaCobrancaIviViewProps> = ({ onRe
       const res = await apiFetch<{
         dispatchedCount: number;
         stageTag: string;
-        dispatched: Array<{ titleId: number; titleCode: string; clientName: string; provider: string; message: string }>;
+        dispatched: Array<{
+          titleId: number;
+          titleCode: string;
+          clientName: string;
+          provider: string;
+          whatsappDetail?: string;
+          message: string;
+        }>;
       }>('/api/finance/regua/confirm-batch', {
         method: 'POST',
         body: JSON.stringify({
@@ -166,6 +181,7 @@ export const ReguaCobrancaIviView: React.FC<ReguaCobrancaIviViewProps> = ({ onRe
           titleIds: selectedCandidates.map((c) => c.titleId),
           useAiPersonalization,
           messageOverrides,
+          deliveryChannel,
         }),
       });
       setLastDispatchReport(res.dispatched || []);
@@ -391,6 +407,21 @@ export const ReguaCobrancaIviView: React.FC<ReguaCobrancaIviViewProps> = ({ onRe
               <span>Personalizar texto com IA Ivi</span>
             </label>
 
+            <select
+              value={deliveryChannel}
+              onChange={(e) =>
+                setDeliveryChannel(
+                  e.target.value === 'uazapi' || e.target.value === 'gotalk' ? e.target.value : 'auto'
+                )
+              }
+              title="Selecionar motor de disparo WhatsApp"
+              className="rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-xs font-medium text-slate-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+            >
+              <option value="auto">Canal: Automático (UaZapi → GoTalk)</option>
+              <option value="uazapi">Somente UaZapi (com Fallback)</option>
+              <option value="gotalk">Somente GoTalk Oficial</option>
+            </select>
+
             <button
               type="button"
               disabled={selectedCandidates.length === 0 || dispatching}
@@ -578,6 +609,9 @@ export const ReguaCobrancaIviView: React.FC<ReguaCobrancaIviViewProps> = ({ onRe
                   <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400">Motor: {item.provider}</span>
                 </div>
                 <p className="text-slate-700 leading-relaxed dark:text-slate-200">{item.message}</p>
+                {item.whatsappDetail && (
+                  <p className="font-mono text-[10px] text-slate-500 dark:text-slate-400">{item.whatsappDetail}</p>
+                )}
               </div>
             ))}
           </div>

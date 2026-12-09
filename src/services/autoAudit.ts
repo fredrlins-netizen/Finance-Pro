@@ -72,7 +72,8 @@ export async function ensureSecuritySchemaAndAutoAudit(): Promise<void> {
           ADD COLUMN IF NOT EXISTS suspended_reason text NOT NULL DEFAULT '',
           ADD COLUMN IF NOT EXISTS suspended_at timestamp without time zone,
           ADD COLUMN IF NOT EXISTS suspended_by text NOT NULL DEFAULT '',
-          ADD COLUMN IF NOT EXISTS theme_preference text NOT NULL DEFAULT 'dark';
+          ADD COLUMN IF NOT EXISTS theme_preference text NOT NULL DEFAULT 'dark',
+          ADD COLUMN IF NOT EXISTS temp_password_expires_at timestamp without time zone;
 
         ALTER TABLE public.work_schedules
           ADD COLUMN IF NOT EXISTS unit_id integer,

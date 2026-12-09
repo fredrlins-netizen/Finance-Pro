@@ -88,6 +88,12 @@ import { dispatchIviSectorNotification } from './src/services/internalMessaging.
 import { autoAuditRequestMiddleware, ensureSecuritySchemaAndAutoAudit } from './src/services/autoAudit.ts';
 import { getEntityTypeAliases, normalizeAuditLogRecord } from './src/utils/auditDiff.ts';
 import { startBackupScheduler } from './src/services/backupScheduler.ts';
+import {
+  consultSenatranPossuidorDetalhes,
+  getInfosimplesSafeStatus,
+  sanitizeRenavam,
+  sanitizeVehiclePlate,
+} from './src/services/infosimples.ts';
 import { syncClientLegalAndEscavadorStatus } from './src/services/legalSync.ts';
 import { createIviLiveWebSocketServer } from './src/services/iviLiveBridge.ts';
 import {
@@ -152,7 +158,9 @@ import {
   toPlus55UnmaskedPhone,
 } from './src/services/gotalk.ts';
 import {
+  checkUazapiWhatsappNumbers,
   connectUazapiInstance,
+  createUazapiInstance,
   DEFAULT_UAZAPI_SERVER_URL,
   decryptUazapiToken,
   disconnectUazapiInstance,
@@ -162,19 +170,28 @@ import {
   findUazapiMessages,
   getDefaultUazapiServerUrl,
   getEnvUazapiCredentials,
+  getLastUazapiWebhookMs,
   getUazapiAdminToken,
   getUazapiGlobalRuntimeState,
   getUazapiInstanceStatus,
   getUazapiWebhookConfig,
   getUazapiWebhookSecret,
+  isUazapiFailoverEligible,
   makeUazapiCall,
   markUazapiWebhookReceived,
+  recordUazapiWatchdogCycle,
   registerUazapiWebhook,
+  restartUazapiInstance,
   sendUazapiMedia,
+  sendUazapiMenu,
+  sendUazapiPresence,
   sendUazapiText,
+  setUazapiWatchdogRunning,
   terminateUazapiCall,
   UazapiCredentials,
+  type UazapiSendResult,
 } from './src/services/uazapi.ts';
+import { isMatonConfigured, sendPasswordResetEmailViaMaton } from './src/services/matonEmail.ts';
 import { hydrateMessagingConfigsFromDb } from './src/services/messagingConfigPersistence.ts';
 import {
   canPreviewInline,
@@ -684,6 +701,20 @@ async function startServer() {
           };
         }
 
+        if (
+          user.tempPasswordExpiresAt &&
+          new Date(user.tempPasswordExpiresAt).getTime() <= Date.now() &&
+          (matchesTemp || user.mustChangePassword)
+        ) {
+          return {
+            status: 401 as const,
+            body: {
+              error:
+                'Sua senha temporária de 1 hora expirou. Clique em "Esqueci a senha" para receber uma nova senha temporária por e-mail.',
+            },
+          };
+        }
+
         const scheduleCheck = await checkUserScheduleWindow(user, user.defaultUnitId || 1);
         if (!scheduleCheck.allowed) {
           return { status: 403 as const, body: { error: scheduleCheck.message } };
@@ -763,14 +794,15 @@ async function startServer() {
     res.json({ ok: true });
   });
 
-  // Public Forgot Password (generates temp password internally and notifies admin, zero credential/PII leak in HTTP response)
+  // Public Forgot Password (replaces current password with a 1-hour temporary password and emails the requester via Maton)
   app.post('/api/auth/forgot-password', async (req, res) => {
     try {
+      await ensureSecuritySchemaAndAutoAudit();
       await ensureInitialSeed();
       const { email } = req.body as { email: string };
       const cleanEmail = (email || '').trim().toLowerCase();
       const genericMsg =
-        'Se o e-mail estiver cadastrado, o administrador foi notificado pelos canais internos para liberação segura da senha temporária.';
+        'Se o e-mail estiver cadastrado e ativo, substituímos a senha atual por uma senha temporária válida por 1 hora e enviamos as instruções para sua caixa de entrada. No próximo acesso será obrigatório definir uma nova senha.';
       if (!cleanEmail) {
         return res.status(400).json({ error: 'Informe o e-mail corporativo.' });
       }
@@ -781,15 +813,36 @@ async function startServer() {
       }
 
       const tempPassword = `FP-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+      const expiresAt = new Date(Date.now() + 60 * 60 * 1000);
       await db
         .update(users)
-        .set({ tempPassword, mustChangePassword: true })
+        .set({
+          passwordHash: hashPassword(tempPassword),
+          tempPassword,
+          tempPasswordExpiresAt: expiresAt,
+          mustChangePassword: true,
+          failedLoginAttempts: 0,
+          lockedUntil: null,
+          sessionVersion: sql`${users.sessionVersion} + 1`,
+        })
         .where(eq(users.id, targetUser.id));
 
-      // Notify Admin via Internal Message + WhatsApp Thread log (no secret returned to caller)
+      const publicOrigin = resolvePublicBaseUrl(req);
+      const matonRes = await sendPasswordResetEmailViaMaton({
+        toEmail: targetUser.email,
+        userName: targetUser.name,
+        tempPassword,
+        expiresAt,
+        loginUrl: publicOrigin && !publicOrigin.includes('127.0.0.1') ? publicOrigin : null,
+      });
+
+      // Notify Admin via Internal Message + WhatsApp Thread log (zero secret/password exposed in logs)
       const admins = await db.select().from(users).where(eq(users.role, 'admin'));
       const adminTarget = admins[0];
-      const alertText = `[ALERTA SEGURANÇA] Colaborador ${targetUser.name} solicitou redefinição de senha em ${new Date().toLocaleString('pt-BR')}.`;
+      const deliveryTag = matonRes.sent
+        ? 'E-mail (1h) enviado via Maton'
+        : `Alerta Maton: ${matonRes.detail}`;
+      const alertText = `[ALERTA SEGURANÇA] Colaborador ${targetUser.name} (${targetUser.email}) solicitou redefinição de senha em ${new Date().toLocaleString('pt-BR')}. Senha temporária (01h) gerada. Status e-mail: ${deliveryTag}.`;
 
       if (adminTarget) {
         await db.insert(internalMessages).values({
@@ -797,7 +850,7 @@ async function startServer() {
           senderName: 'Segurança FinancePro',
           recipientId: adminTarget.id,
           targetSector: 'administracao',
-          subject: 'Solicitação de Esqueci a Senha',
+          subject: 'Solicitação de Esqueci a Senha (01h)',
           body: alertText,
         });
       }
@@ -819,12 +872,18 @@ async function startServer() {
         action: 'FORGOT_PASSWORD_REQUEST',
         entityType: 'user',
         entityId: String(targetUser.id),
-        details: { requestRecorded: true },
+        details: {
+          requestRecorded: true,
+          expiresAt: expiresAt.toISOString(),
+          matonConfigured: matonRes.configured,
+          emailSent: matonRes.sent,
+          emailProvider: matonRes.provider,
+        },
         unitId: targetUser.defaultUnitId,
       });
 
       broadcast('internal:message', {
-        subject: 'Solicitação de Esqueci a Senha',
+        subject: 'Solicitação de Esqueci a Senha (01h)',
         targetUnitId: adminTarget?.defaultUnitId || 1,
       });
 
@@ -842,16 +901,31 @@ async function startServer() {
       if (!newPassword || newPassword.length < 6) {
         return res.status(400).json({ error: 'A nova senha deve ter pelo menos 6 caracteres.' });
       }
-      await db
+      const [updated] = await db
         .update(users)
         .set({
           passwordHash: hashPassword(newPassword),
           tempPassword: null,
+          tempPasswordExpiresAt: null,
           mustChangePassword: false,
           sessionVersion: sql`${users.sessionVersion} + 1`,
         })
-        .where(eq(users.id, req.authUser!.id));
-      res.json({ ok: true });
+        .where(eq(users.id, req.authUser!.id))
+        .returning();
+
+      const refreshedToken = updated
+        ? signCorporateToken({
+            userId: updated.id,
+            uid: updated.uid,
+            email: updated.email,
+            role: updated.role,
+            sessionVersion: updated.sessionVersion || 1,
+          })
+        : null;
+      if (refreshedToken) {
+        recordSessionActivity(refreshedToken);
+      }
+      res.json({ ok: true, token: refreshedToken });
     } catch (error) {
       console.error('Change password error:', error);
       res.status(500).json({ error: 'Erro ao atualizar senha.' });
@@ -4962,13 +5036,14 @@ async function startServer() {
   app.get('/api/legal', requireAuth, async (req: AuthRequest, res) => {
     try {
       await ensureInitialSeed();
-      const [procs, movs, allClients, allUsers, allCases, allReceivables] = await Promise.all([
+      const [procs, movs, allClients, allUsers, allCases, allReceivables, infosimplesStatus] = await Promise.all([
         db.select().from(legalProcesses).orderBy(desc(legalProcesses.lastMovementAt)),
         db.select().from(legalMovements).orderBy(desc(legalMovements.createdAt)),
         db.select().from(clients),
         db.select({ id: users.id, name: users.name, role: users.role }).from(users),
         db.select().from(collectionCases).orderBy(desc(collectionCases.updatedAt)),
         db.select().from(financialTitles).where(eq(financialTitles.scope, 'RECEBER')),
+        getInfosimplesSafeStatus(),
       ]);
       const allowedUnits = getAllowedUnitIds(req);
       const unitAllowed = (uId: number | null | undefined) =>
@@ -4982,10 +5057,314 @@ async function startServer() {
         lawyers: allUsers,
         collectionCases: allCases.filter((c) => unitAllowed(c.unitId)),
         financialTitles: allReceivables.filter((t) => unitAllowed(t.unitId)),
+        infosimplesConfigured: infosimplesStatus.configured,
       });
     } catch (error) {
       console.error('Legal get error:', error);
       res.status(500).json({ error: 'Erro ao carregar setor jurídico.' });
+    }
+  });
+
+  async function resolveVehicleForLegalProcess(proc: typeof legalProcesses.$inferSelect) {
+    let placa = '';
+    let renavam = '';
+    let linkedAdm: typeof admissions.$inferSelect | null = null;
+    if (proc.admissionId) {
+      const [admRow] = await db.select().from(admissions).where(eq(admissions.id, proc.admissionId)).limit(1);
+      if (admRow) {
+        linkedAdm = admRow;
+        placa = sanitizeVehiclePlate(admRow.vehiclePlate);
+        renavam = sanitizeRenavam(admRow.vehicleRenavam);
+      }
+    }
+    if (!placa || !renavam) {
+      const [assetLink] = await db
+        .select()
+        .from(clientAssetLinks)
+        .where(eq(clientAssetLinks.titularClientId, proc.clientId))
+        .limit(1);
+      if (assetLink) {
+        if (!placa) placa = sanitizeVehiclePlate(assetLink.vehiclePlate);
+        if (!renavam) renavam = sanitizeRenavam(assetLink.renavam);
+      }
+    }
+    if (!placa || !renavam) {
+      const admByClient = await db
+        .select()
+        .from(admissions)
+        .where(eq(admissions.clientId, proc.clientId))
+        .orderBy(desc(admissions.id))
+        .limit(5);
+      for (const candidate of admByClient) {
+        if (!placa && candidate.vehiclePlate) placa = sanitizeVehiclePlate(candidate.vehiclePlate);
+        if (!renavam && candidate.vehicleRenavam) renavam = sanitizeRenavam(candidate.vehicleRenavam);
+        if (!linkedAdm) linkedAdm = candidate;
+        if (placa && renavam) break;
+      }
+    }
+    return { placa, renavam, linkedAdm };
+  }
+
+  async function executeRenajudCheckForProcess(params: {
+    proc: typeof legalProcesses.$inferSelect;
+    actorName: string;
+    actorUserId?: number | null;
+    placaOverride?: string;
+    renavamOverride?: string;
+    cnpjOverride?: string;
+    queryType?: 'possuidor' | 'completa';
+    loginCpf?: string;
+    loginSenha?: string;
+    isAutoSweep?: boolean;
+  }) {
+    const { proc, actorName, actorUserId = null, isAutoSweep = false } = params;
+    const resolved = await resolveVehicleForLegalProcess(proc);
+    const placa = sanitizeVehiclePlate(params.placaOverride ?? resolved.placa);
+    const renavam = sanitizeRenavam(params.renavamOverride ?? resolved.renavam);
+
+    const snapshot = await consultSenatranPossuidorDetalhes({
+      placa,
+      renavam,
+      cnpj: params.cnpjOverride,
+      queryType: params.queryType,
+      loginCpf: params.loginCpf,
+      loginSenha: params.loginSenha,
+    });
+
+    const now = new Date();
+    const prevActive = Boolean(proc.renajudRestrictionActive);
+    const nextActive = Boolean(snapshot.existe_restricao_judicial_renajud);
+    const activatedNow = nextActive && (!prevActive || !proc.renajudLastCheckedAt);
+
+    const [updatedProc] = await db
+      .update(legalProcesses)
+      .set({
+        renajudRestrictionActive: nextActive,
+        renajudStatusLabel: snapshot.status,
+        renajudLastCheckedAt: now,
+        renajudDetailsJson: snapshot,
+        hasSearchSeizure: nextActive ? true : proc.hasSearchSeizure,
+        status:
+          activatedNow && proc.status === 'em_acompanhamento'
+            ? 'alerta_movimentacao'
+            : proc.status,
+        hasUnreadMovement: activatedNow ? true : proc.hasUnreadMovement,
+        lastMovementAt: activatedNow ? now : proc.lastMovementAt,
+      })
+      .where(eq(legalProcesses.id, proc.id))
+      .returning();
+
+    if (resolved.linkedAdm) {
+      await db
+        .update(admissions)
+        .set({
+          senatranRenajudActive: nextActive,
+          senatranRenajudStatus: snapshot.status,
+          senatranLastCheckedAt: now,
+          senatranResultJson: snapshot,
+          escavadorAlert: nextActive ? true : resolved.linkedAdm.escavadorAlert,
+          ...(placa && !resolved.linkedAdm.vehiclePlate ? { vehiclePlate: placa } : {}),
+          ...(renavam && !resolved.linkedAdm.vehicleRenavam ? { vehicleRenavam: renavam } : {}),
+        })
+        .where(eq(admissions.id, resolved.linkedAdm.id));
+    }
+
+    let createdMovement = null;
+    if (activatedNow || (snapshot.status === 'sem_restricao' && prevActive)) {
+      const [mov] = await db
+        .insert(legalMovements)
+        .values({
+          processId: proc.id,
+          source: 'senatran_renajud',
+          originalDispatch: snapshot.iviAnnotationPtBr,
+          iviTranslationPtBr: nextActive
+            ? `Verificação ${isAutoSweep ? 'automática periódica' : 'manual'} SENATRAN/Possuidor identificou tag existe_restricao_judicial_renajud = ATIVA (${placa || 'sem placa'}).`
+            : `Verificação ${isAutoSweep ? 'automática periódica' : 'manual'} SENATRAN/Possuidor confirmou baixa/inexistência de restrição RENAJUD (${placa || 'sem placa'}).`,
+          lawyerId: actorUserId,
+        })
+        .returning();
+      createdMovement = mov;
+
+      if (activatedNow) {
+        const [clientRow] = await db.select().from(clients).where(eq(clients.id, proc.clientId)).limit(1);
+        await dispatchIviSectorNotification(
+          {
+            targetSector: 'juridico',
+            targetUnitId: proc.unitId,
+            relatedEntityType: 'legal_process',
+            relatedEntityId: proc.id,
+            senderName: `Ivi IA · SENATRAN (${actorName})`,
+            subject: `[RENAJUD ATIVA] Processo ${proc.processNumber}`,
+            body: `Tag existe_restricao_judicial_renajud detectada como ATIVA para ${clientRow?.fullName || `Cliente #${proc.clientId}`} (Placa ${placa || 'N/D'}).`,
+          },
+          db,
+          broadcast
+        );
+      }
+    }
+
+    return { updatedProc: updatedProc || proc, snapshot, createdMovement };
+  }
+
+  app.post('/api/legal/:processId/senatran-check', requireAuth, requireModule('legal'), async (req: AuthRequest, res) => {
+    try {
+      const processId = parsePositiveIntId(req.params.processId);
+      if (!processId) return res.status(400).json({ error: 'ID do processo inválido.' });
+
+      const [targetProc] = await db
+        .select()
+        .from(legalProcesses)
+        .where(eq(legalProcesses.id, processId))
+        .limit(1);
+      if (!targetProc) return res.status(404).json({ error: 'Processo jurídico não encontrado.' });
+      if (!isUnitPermitted(req, targetProc.unitId)) {
+        return res.status(403).json({ error: 'Unidade do processo não autorizada.' });
+      }
+
+      const body = (req.body || {}) as {
+        placa?: string;
+        renavam?: string;
+        cnpj?: string;
+        queryType?: 'possuidor' | 'completa';
+        loginCpf?: string;
+        loginSenha?: string;
+      };
+
+      const result = await executeRenajudCheckForProcess({
+        proc: targetProc,
+        actorName: req.authUser?.name || 'Jurídico',
+        actorUserId: req.authUser?.id ?? null,
+        placaOverride: body.placa,
+        renavamOverride: body.renavam,
+        cnpjOverride: body.cnpj,
+        queryType:
+          body.queryType === 'completa' || body.queryType === 'possuidor'
+            ? body.queryType
+            : undefined,
+        loginCpf: body.loginCpf,
+        loginSenha: body.loginSenha,
+        isAutoSweep: false,
+      });
+
+      broadcast('legal:update', {
+        processId: targetProc.id,
+        renajudRestrictionActive: result.snapshot.existe_restricao_judicial_renajud,
+      });
+      if (targetProc.admissionId) {
+        broadcast('audit:update', {
+          admissionId: targetProc.admissionId,
+          senatranRenajudActive: result.snapshot.existe_restricao_judicial_renajud,
+        });
+      }
+
+      res.json({
+        ok: true,
+        process: result.updatedProc,
+        snapshot: result.snapshot,
+        movement: result.createdMovement,
+      });
+    } catch (error) {
+      console.error('Legal senatran-check error:', error);
+      res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao verificar SENATRAN/RENAJUD no processo.') });
+    }
+  });
+
+  let renajudAutoSweepBusy = false;
+
+  async function runRenajudAutoSweepCycle(opts?: {
+    allowedUnitIds?: number[] | null;
+    forceAll?: boolean;
+    actorName?: string;
+  }) {
+    if (renajudAutoSweepBusy) {
+      return { skipped: true, reason: 'Varredura RENAJUD já em execução.', checkedCount: 0, activeFound: 0 };
+    }
+    renajudAutoSweepBusy = true;
+    let checkedCount = 0;
+    let activeFound = 0;
+    try {
+      const safeStatus = await getInfosimplesSafeStatus();
+      const allUnits = await db.select().from(units);
+      const unitMap = new Map(allUnits.map((u) => [u.id, u]));
+      const activeProcs = await db
+        .select()
+        .from(legalProcesses)
+        .orderBy(desc(legalProcesses.lastMovementAt));
+
+      const nowMs = Date.now();
+      const maxPerCycle = opts?.forceAll ? 30 : 15;
+      const touchedUnitIds = new Set<number>();
+
+      for (const proc of activeProcs) {
+        if (checkedCount >= maxPerCycle) break;
+        if (opts?.allowedUnitIds && !opts.allowedUnitIds.includes(proc.unitId)) continue;
+        if (proc.status === 'cancelado' || proc.escavadorMonitored === false) continue;
+
+        const unit = unitMap.get(proc.unitId);
+        const intervalHours = Math.max(0, Number(unit?.renajudCheckIntervalHours ?? 24));
+        if (!opts?.forceAll && intervalHours <= 0) continue;
+
+        if (!opts?.forceAll && proc.renajudLastCheckedAt) {
+          const elapsedMs = nowMs - new Date(proc.renajudLastCheckedAt).getTime();
+          if (elapsedMs < intervalHours * 3600_000) continue;
+        }
+
+        // Em varredura automática de fundo sem credenciais configuradas, não sobrescreve status útil sem necessidade
+        if (!opts?.forceAll && !safeStatus.configured && proc.renajudLastCheckedAt) {
+          continue;
+        }
+
+        const resolved = await resolveVehicleForLegalProcess(proc);
+        if (!resolved.placa || !resolved.renavam) continue;
+        if (!safeStatus.configured && !opts?.forceAll) continue;
+
+        const res = await executeRenajudCheckForProcess({
+          proc,
+          actorName: opts?.actorName || 'Ivi IA (Agendamento Unidade)',
+          isAutoSweep: !opts?.forceAll,
+        });
+        checkedCount++;
+        touchedUnitIds.add(proc.unitId);
+        if (res.snapshot.existe_restricao_judicial_renajud) activeFound++;
+      }
+
+      if (touchedUnitIds.size > 0) {
+        for (const uId of touchedUnitIds) {
+          await db
+            .update(units)
+            .set({ renajudLastAutoSweepAt: new Date() })
+            .where(eq(units.id, uId));
+        }
+        broadcast('legal:update', { renajudAutoSweep: true, checkedCount, activeFound });
+        broadcast('audit:update', { renajudAutoSweep: true, checkedCount, activeFound });
+      }
+
+      return {
+        skipped: false,
+        configured: safeStatus.configured,
+        checkedCount,
+        activeFound,
+      };
+    } catch (err) {
+      console.error('[SENATRAN/RENAJUD Poller] Erro no ciclo automático:', err);
+      return { skipped: false, error: 'Erro ao executar varredura RENAJUD.', checkedCount, activeFound };
+    } finally {
+      renajudAutoSweepBusy = false;
+    }
+  }
+
+  app.post('/api/legal/renajud-sweep', requireAuth, requireModule('legal'), async (req: AuthRequest, res) => {
+    try {
+      const allowedUnits = getAllowedUnitIds(req);
+      const forceAll = Boolean((req.body as { forceAll?: boolean } | undefined)?.forceAll ?? true);
+      const summary = await runRenajudAutoSweepCycle({
+        allowedUnitIds: allowedUnits,
+        forceAll,
+        actorName: req.authUser?.name || 'Jurídico',
+      });
+      res.json({ ok: true, ...summary });
+    } catch (error) {
+      res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao executar varredura RENAJUD.') });
     }
   });
 
@@ -5152,6 +5531,8 @@ async function startServer() {
   registerNegotiationsRoutes(app, {
     broadcast,
     resolveUazapiCredentials,
+    sendUazapiTextWithFallback,
+    sendUazapiMediaWithFallback,
     mirrorCommunicationToProspection,
   });
 
@@ -7463,12 +7844,15 @@ async function startServer() {
           type: contentType || 'text',
         });
       } else if ((direction || 'outbound') === 'outbound' && thread.provider === 'uazapi') {
-        const creds = await resolveUazapiCredentials({
-          instanceId: thread.uazapiInstanceId,
-          unitId: thread.unitId,
-          groupId: req.authUser?.groupId ?? null,
-        });
-        uazapiDelivery = await sendUazapiText(creds, thread.contactPhone, body);
+        uazapiDelivery = await sendUazapiTextWithFallback(
+          {
+            instanceId: thread.uazapiInstanceId,
+            unitId: thread.unitId,
+            groupId: req.authUser?.groupId ?? null,
+          },
+          thread.contactPhone,
+          body
+        );
       }
 
       const activeDelivery = gotalkDelivery || uazapiDelivery;
@@ -7617,19 +8001,21 @@ async function startServer() {
           caption: caption || undefined,
         });
       } else if (thread.provider === 'uazapi') {
-        const creds = await resolveUazapiCredentials({
-          instanceId: thread.uazapiInstanceId,
-          unitId: thread.unitId,
-          groupId: req.authUser?.groupId ?? null,
-        });
-        uazapiDelivery = await sendUazapiMedia(creds, {
-          phone: thread.contactPhone,
-          type: contentType,
-          file: dataUri,
-          caption: caption || undefined,
-          fileName: safeFileName,
-          mimeType: file.mimetype,
-        });
+        uazapiDelivery = await sendUazapiMediaWithFallback(
+          {
+            instanceId: thread.uazapiInstanceId,
+            unitId: thread.unitId,
+            groupId: req.authUser?.groupId ?? null,
+          },
+          {
+            phone: thread.contactPhone,
+            type: contentType,
+            file: dataUri,
+            caption: caption || undefined,
+            fileName: safeFileName,
+            mimeType: file.mimetype,
+          }
+        );
       }
 
       const activeDelivery = gotalkDelivery || uazapiDelivery;
@@ -7715,6 +8101,157 @@ async function startServer() {
     } catch (error) {
       console.error('WhatsApp send-file error:', error);
       res.status(500).json({ error: 'Erro ao enviar arquivo via WhatsApp/GoTalk.' });
+    }
+  });
+
+  app.post('/api/whatsapp/threads/:id/send-hsm', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const threadId = parsePositiveIntId(req.params.id);
+      if (!threadId) return res.status(400).json({ error: 'ID de conversa inválido.' });
+      const { templateId, templateName, variables, channelDbId } = (req.body || {}) as {
+        templateId?: number;
+        templateName?: string;
+        variables?: Record<string, string>;
+        channelDbId?: number;
+      };
+
+      const [thread] = await db.select().from(whatsappThreads).where(eq(whatsappThreads.id, threadId)).limit(1);
+      if (!thread) return res.status(404).json({ error: 'Conversa WhatsApp não encontrada.' });
+      if (!isUnitPermitted(req, thread.unitId)) {
+        return res.status(403).json({ error: 'Sem permissão para disparar HSM nesta unidade.' });
+      }
+      if (thread.provider !== 'gotalk') {
+        return res.status(400).json({
+          error:
+            'Templates HSM oficiais são exclusivos do provedor GoTalk. Para conversas UaZapi, envie mensagens livres ou menus interativos diretamente.',
+        });
+      }
+
+      const tplRows = templateId
+        ? await db.select().from(gotalkHsmTemplates).where(eq(gotalkHsmTemplates.id, Number(templateId))).limit(1)
+        : templateName
+        ? await db.select().from(gotalkHsmTemplates).where(eq(gotalkHsmTemplates.templateName, String(templateName))).limit(1)
+        : [];
+      const tpl = tplRows[0];
+      if (!tpl) return res.status(404).json({ error: 'Template HSM GoTalk não encontrado.' });
+
+      let resolvedChannelId: string | null = null;
+      const targetChDbId = channelDbId || tpl.channelDbId || thread.channelDbId;
+      if (targetChDbId) {
+        const ch = await db
+          .select({ channelId: gotalkChannels.channelId })
+          .from(gotalkChannels)
+          .where(eq(gotalkChannels.id, targetChDbId))
+          .limit(1);
+        resolvedChannelId = ch[0]?.channelId ?? null;
+      }
+
+      const renderedBody = (tpl.bodyText || tpl.templateName).replace(/\{\{(\d+)\}\}/g, (_, n) =>
+        variables?.[n] ? variables[n] : `{{${n}}}`
+      );
+
+      let gotalkDelivery = await sendGotalkActiveNotification({
+        phone: thread.contactPhone,
+        contactName: thread.contactName,
+        templateId: tpl.gotalkTemplateId || tpl.templateName,
+        text: renderedBody,
+        variables: variables || {},
+        channelId: resolvedChannelId,
+      });
+      if (!gotalkDelivery.dispatched && gotalkDelivery.provider === 'gotalk_api_error') {
+        const fallbackDelivery = await sendGotalkTemplateByName({
+          phone: thread.contactPhone,
+          templateName: tpl.templateName,
+          tag: { clientName: thread.contactName, ...(variables || {}) },
+        });
+        if (fallbackDelivery.dispatched) gotalkDelivery = fallbackDelivery;
+      }
+
+      const deliveryStatus = gotalkDelivery.dispatched
+        ? 'sent'
+        : gotalkDelivery.provider?.includes('error')
+        ? 'failed'
+        : 'queued';
+
+      const [msg] = await db
+        .insert(whatsappMessages)
+        .values({
+          threadId: thread.id,
+          externalMessageId: gotalkDelivery.externalMessageId || null,
+          direction: 'outbound',
+          contentType: 'text',
+          body: `[Template HSM GoTalk: ${tpl.templateName}]\n${renderedBody}`,
+          attachmentName: tpl.templateName,
+          ackStatus: gotalkDelivery.dispatched ? 1 : null,
+          deliveryProvider: gotalkDelivery.provider,
+          deliveryStatus,
+          deliveryDetail: gotalkDelivery.detail || null,
+          operatorName: req.authUser!.name,
+          senderName: req.authUser!.name,
+        })
+        .returning();
+
+      const unmaskedContactPhone = toPlus55UnmaskedPhone(thread.contactPhone) || thread.contactPhone;
+      await db
+        .update(whatsappThreads)
+        .set({
+          contactPhone: unmaskedContactPhone,
+          channelDbId: targetChDbId ?? thread.channelDbId,
+          operatorName: req.authUser!.name,
+          assignedOperatorId: req.authUser!.id,
+          lastMessagePreview: renderedBody.slice(0, 70),
+          updatedAt: new Date(),
+          unreadCount: 0,
+        })
+        .where(eq(whatsappThreads.id, thread.id));
+
+      await mirrorCommunicationToProspection({
+        unitId: thread.unitId,
+        phone: unmaskedContactPhone,
+        contactName: thread.contactName,
+        channel: 'whatsapp_gotalk',
+        provider: 'gotalk',
+        threadId: thread.id,
+        direction: 'outbound',
+        contentType: 'text',
+        body: `[Template HSM GoTalk: ${tpl.templateName}] ${renderedBody}`,
+        authorName: req.authUser!.name,
+        externalMessageId: gotalkDelivery.externalMessageId || `hsm-${msg.id}`,
+        triggerIviAutoSummarize: false,
+      });
+
+      broadcast('whatsapp:message', msg);
+      res.json({ ok: true, message: msg, delivery: gotalkDelivery });
+    } catch (error) {
+      console.error('WhatsApp thread send-hsm error:', error);
+      res.status(500).json({ error: 'Erro ao disparar template HSM GoTalk na conversa.' });
+    }
+  });
+
+  app.post('/api/whatsapp/threads/:id/presence', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const threadId = parsePositiveIntId(req.params.id);
+      if (!threadId) return res.status(400).json({ error: 'ID de conversa inválido.' });
+      const { presence, delayMs } = (req.body || {}) as {
+        presence?: 'composing' | 'recording' | 'paused';
+        delayMs?: number;
+      };
+      const [thread] = await db.select().from(whatsappThreads).where(eq(whatsappThreads.id, threadId)).limit(1);
+      if (!thread) return res.status(404).json({ error: 'Conversa não encontrada.' });
+      if (!isUnitPermitted(req, thread.unitId)) return res.status(403).json({ error: 'Unidade não autorizada.' });
+      if (thread.provider !== 'uazapi') {
+        return res.json({ ok: false, skipped: true, detail: 'Presence em tempo real disponível apenas para canal UaZapi.' });
+      }
+      const creds = await resolveUazapiCredentials({
+        instanceId: thread.uazapiInstanceId,
+        unitId: thread.unitId,
+        groupId: req.authUser?.groupId ?? null,
+      });
+      if (!creds) return res.json({ ok: false, detail: 'Instância UaZapi não configurada.' });
+      const result = await sendUazapiPresence(creds, thread.contactPhone, presence || 'composing', Number(delayMs || 1500));
+      res.json(result);
+    } catch (error) {
+      res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao enviar sinal de presença UaZapi.') });
     }
   });
 
@@ -9480,13 +10017,35 @@ async function startServer() {
   // ---------------------------------------------------------------------------
   // 7B. UaZapi V2 Official API, Multi-Instance Encryption, QR Connect & Webhook
   // ---------------------------------------------------------------------------
-  async function resolveUazapiCredentials(opts?: {
+  type ResolvedUazapiCreds = UazapiCredentials & { dbId?: number };
+
+  async function resolveUazapiCredentialsChain(opts?: {
     instanceId?: string | null;
     unitId?: number | null;
     groupId?: number | null;
     moduleId?: string | null;
-  }): Promise<(UazapiCredentials & { dbId?: number }) | null> {
+  }): Promise<ResolvedUazapiCreds[]> {
     const allRows = await db.select().from(unitWhatsappCredentials).orderBy(unitWhatsappCredentials.id);
+    const chain: ResolvedUazapiCreds[] = [];
+    const seenKeys = new Set<string>();
+
+    const pushRow = (r: (typeof allRows)[number] | undefined | null) => {
+      if (!r) return;
+      const token = decryptUazapiToken(r.uazapiTokenEncrypted);
+      if (!token) return;
+      const dedupKey = `${r.uazapiInstanceId}:${r.uazapiServerUrl || ''}`;
+      if (seenKeys.has(dedupKey)) return;
+      seenKeys.add(dedupKey);
+      chain.push({
+        dbId: r.id,
+        unitId: r.unitId,
+        instanceId: r.uazapiInstanceId,
+        label: r.label,
+        serverUrl: r.uazapiServerUrl || getDefaultUazapiServerUrl(),
+        token,
+      });
+    };
+
     if (allRows.length > 0) {
       const activeRows = allRows.filter((r) => r.active !== false);
       const poolRows = activeRows.length > 0 ? activeRows : allRows;
@@ -9503,52 +10062,165 @@ async function startServer() {
         r.allowedModules.length === 0 ||
         r.allowedModules.includes(opts.moduleId);
 
-      const matched =
-        (opts?.instanceId && allRows.find((r) => r.uazapiInstanceId === opts.instanceId)) ||
-        (opts?.groupId &&
-          opts?.unitId &&
-          poolRows.find(
-            (r) =>
-              r.isConnected &&
-              r.unitId === opts.unitId &&
-              Array.isArray(r.allowedGroupIds) &&
-              r.allowedGroupIds.includes(opts.groupId!) &&
-              matchesModule(r)
-          )) ||
-        (opts?.groupId &&
-          poolRows.find(
-            (r) =>
-              r.isConnected &&
-              Array.isArray(r.allowedGroupIds) &&
-              r.allowedGroupIds.includes(opts.groupId!) &&
-              matchesModule(r)
-          )) ||
-        (opts?.unitId &&
-          poolRows.find(
-            (r) => r.unitId === opts.unitId && r.isDefaultForUnit && r.isConnected && matchesGroup(r)
-          )) ||
-        (opts?.unitId && poolRows.find((r) => r.unitId === opts.unitId && r.isConnected && matchesGroup(r))) ||
-        (opts?.unitId && poolRows.find((r) => r.unitId === opts.unitId && r.isDefaultForUnit)) ||
-        (opts?.unitId && poolRows.find((r) => r.unitId === opts.unitId)) ||
-        poolRows.find((r) => r.isConnected && matchesGroup(r)) ||
-        poolRows.find((r) => r.isConnected) ||
-        poolRows[0];
-
-      if (matched) {
-        const token = decryptUazapiToken(matched.uazapiTokenEncrypted);
-        if (token) {
-          return {
-            dbId: matched.id,
-            unitId: matched.unitId,
-            instanceId: matched.uazapiInstanceId,
-            label: matched.label,
-            serverUrl: matched.uazapiServerUrl || getDefaultUazapiServerUrl(),
-            token,
-          };
+      // 1. Explicit instanceId requested (highest priority)
+      if (opts?.instanceId) {
+        pushRow(allRows.find((r) => r.uazapiInstanceId === opts.instanceId));
+      }
+      // 2. Exact unit + group + module + connected
+      if (opts?.groupId && opts?.unitId) {
+        for (const r of poolRows) {
+          if (
+            r.isConnected &&
+            r.unitId === opts.unitId &&
+            Array.isArray(r.allowedGroupIds) &&
+            r.allowedGroupIds.includes(opts.groupId) &&
+            matchesModule(r)
+          ) {
+            pushRow(r);
+          }
         }
       }
+      // 3. Group + module + connected across units
+      if (opts?.groupId) {
+        for (const r of poolRows) {
+          if (
+            r.isConnected &&
+            Array.isArray(r.allowedGroupIds) &&
+            r.allowedGroupIds.includes(opts.groupId) &&
+            matchesModule(r)
+          ) {
+            pushRow(r);
+          }
+        }
+      }
+      // 4. Unit + default + connected + group/module match
+      if (opts?.unitId) {
+        for (const r of poolRows) {
+          if (r.unitId === opts.unitId && r.isDefaultForUnit && r.isConnected && matchesGroup(r) && matchesModule(r)) {
+            pushRow(r);
+          }
+        }
+        // 5. Any connected instance in the unit matching group & module
+        for (const r of poolRows) {
+          if (r.unitId === opts.unitId && r.isConnected && matchesGroup(r) && matchesModule(r)) {
+            pushRow(r);
+          }
+        }
+        // 6. Any connected instance in the unit matching group (module fallback)
+        for (const r of poolRows) {
+          if (r.unitId === opts.unitId && r.isConnected && matchesGroup(r)) {
+            pushRow(r);
+          }
+        }
+        // 7. Unit default/active even if local flag stale
+        for (const r of poolRows) {
+          if (r.unitId === opts.unitId && r.isDefaultForUnit) pushRow(r);
+        }
+        for (const r of poolRows) {
+          if (r.unitId === opts.unitId) pushRow(r);
+        }
+      }
+      // 8. Global failover: connected instances in other units respecting module/group first, then any connected active
+      for (const r of poolRows) {
+        if (r.isConnected && matchesGroup(r) && matchesModule(r)) pushRow(r);
+      }
+      for (const r of poolRows) {
+        if (r.isConnected) pushRow(r);
+      }
+      for (const r of poolRows) {
+        pushRow(r);
+      }
     }
-    return getEnvUazapiCredentials();
+
+    const envCreds = getEnvUazapiCredentials();
+    if (envCreds && !seenKeys.has(`${envCreds.instanceId}:${envCreds.serverUrl}`)) {
+      chain.push(envCreds);
+    }
+    return chain;
+  }
+
+  async function resolveUazapiCredentials(opts?: {
+    instanceId?: string | null;
+    unitId?: number | null;
+    groupId?: number | null;
+    moduleId?: string | null;
+  }): Promise<ResolvedUazapiCreds | null> {
+    const chain = await resolveUazapiCredentialsChain(opts);
+    return chain[0] || null;
+  }
+
+  async function sendUazapiTextWithFallback(
+    opts: {
+      instanceId?: string | null;
+      unitId?: number | null;
+      groupId?: number | null;
+      moduleId?: string | null;
+    },
+    phone: string,
+    text: string
+  ): Promise<UazapiSendResult> {
+    const chain = await resolveUazapiCredentialsChain(opts);
+    if (chain.length === 0) {
+      return sendUazapiText(null, phone, text);
+    }
+    let lastRes: UazapiSendResult = {
+      dispatched: false,
+      provider: 'uazapi_local_queue',
+      detail: 'Nenhuma instância UaZapi ativa disponível.',
+    };
+    for (let i = 0; i < chain.length; i++) {
+      const creds = chain[i];
+      const res = await sendUazapiText(creds, phone, text);
+      if (res.dispatched) {
+        if (i > 0) {
+          res.detail = `${res.detail} (Fallback automático p/ instância ${creds.label || creds.instanceId})`;
+        }
+        return res;
+      }
+      lastRes = res;
+      if (!isUazapiFailoverEligible(res)) break;
+    }
+    return lastRes;
+  }
+
+  async function sendUazapiMediaWithFallback(
+    opts: {
+      instanceId?: string | null;
+      unitId?: number | null;
+      groupId?: number | null;
+      moduleId?: string | null;
+    },
+    params: {
+      phone: string;
+      type: 'image' | 'video' | 'document' | 'audio' | 'ptt' | 'sticker';
+      file: string;
+      caption?: string;
+      fileName?: string;
+      mimeType?: string;
+    }
+  ): Promise<UazapiSendResult> {
+    const chain = await resolveUazapiCredentialsChain(opts);
+    if (chain.length === 0) {
+      return sendUazapiMedia(null, params);
+    }
+    let lastRes: UazapiSendResult = {
+      dispatched: false,
+      provider: 'uazapi_local_queue',
+      detail: 'Nenhuma instância UaZapi ativa disponível para envio de mídia.',
+    };
+    for (let i = 0; i < chain.length; i++) {
+      const creds = chain[i];
+      const res = await sendUazapiMedia(creds, params);
+      if (res.dispatched) {
+        if (i > 0) {
+          res.detail = `${res.detail} (Fallback automático p/ instância ${creds.label || creds.instanceId})`;
+        }
+        return res;
+      }
+      lastRes = res;
+      if (!isUazapiFailoverEligible(res)) break;
+    }
+    return lastRes;
   }
 
   async function listSanitizedUazapiInstances() {
@@ -9880,6 +10552,59 @@ async function startServer() {
     }
   });
 
+  app.post('/api/integrations/uazapi/instances/create', requireAuth, requireAdmin, async (req: AuthRequest, res) => {
+    try {
+      const { name, unitId, serverUrl } = (req.body || {}) as {
+        name?: string;
+        unitId?: number;
+        serverUrl?: string;
+      };
+      const adminToken = getUazapiAdminToken();
+      if (!adminToken) {
+        return res.status(400).json({
+          ok: false,
+          error: 'Configure primeiro o AdminToken UaZapi em Configuração Global UaZapi para criar novas instâncias remotamente.',
+        });
+      }
+      const cleanName = String(name || '').trim();
+      if (!cleanName) {
+        return res.status(400).json({ ok: false, error: 'Informe o nome identificador da instância UaZapi.' });
+      }
+      const resolvedServerUrl = (serverUrl || getDefaultUazapiServerUrl()).trim().replace(/\/$/, '');
+      const created = await createUazapiInstance({
+        serverUrl: resolvedServerUrl,
+        adminToken,
+        name: cleanName,
+      });
+      if (!created.ok || !created.instance) {
+        return res.status(created.httpStatus >= 400 ? created.httpStatus : 502).json({
+          ok: false,
+          error: created.error || 'Falha ao criar instância no servidor UaZapi.',
+        });
+      }
+      const firstUnit = await db.select().from(units).orderBy(units.id).limit(1);
+      const [saved] = await upsertDiscoveredUazapiInstances({
+        serverUrl: resolvedServerUrl,
+        discovered: [created.instance],
+        fallbackUnitId: unitId || req.activeUnitId || firstUnit[0]?.id || 1,
+      });
+
+      await db.insert(auditLogs).values({
+        userId: req.authUser!.id,
+        userName: req.authUser!.name,
+        action: 'UAZAPI_INSTANCE_CREATED',
+        entityType: 'integration',
+        entityId: created.instance.id,
+        details: { name: cleanName, serverUrl: resolvedServerUrl },
+        unitId: req.activeUnitId,
+      });
+
+      res.status(201).json({ ok: true, instance: saved });
+    } catch (error) {
+      res.status(500).json({ ok: false, error: error instanceof Error ? error.message : 'Erro ao criar instância UaZapi.' });
+    }
+  });
+
   app.post('/api/integrations/uazapi/connect', requireAuth, requireAdmin, async (req: AuthRequest, res) => {
     try {
       const { instanceId, phone } = (req.body || {}) as { instanceId?: string; phone?: string };
@@ -9920,6 +10645,60 @@ async function startServer() {
       res.status(result.ok ? 200 : 400).json(result);
     } catch (error) {
       res.status(500).json({ ok: false, error: error instanceof Error ? error.message : 'Erro ao desconectar UaZapi.' });
+    }
+  });
+
+  app.post('/api/integrations/uazapi/restart', requireAuth, requireAdmin, async (req: AuthRequest, res) => {
+    try {
+      const { instanceId } = (req.body || {}) as { instanceId?: string };
+      const creds = await resolveUazapiCredentials({ instanceId: instanceId || null, unitId: req.activeUnitId });
+      if (!creds) return res.status(400).json({ ok: false, error: 'Credenciais UaZapi não configuradas.' });
+      const result = await restartUazapiInstance(creds);
+      res.status(result.ok ? 200 : 502).json(result);
+    } catch (error) {
+      res.status(500).json({ ok: false, error: error instanceof Error ? error.message : 'Erro ao reiniciar instância UaZapi.' });
+    }
+  });
+
+  app.post('/api/integrations/uazapi/check-numbers', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const { instanceId, phones } = (req.body || {}) as { instanceId?: string; phones?: string[] };
+      const creds = await resolveUazapiCredentials({
+        instanceId: instanceId || null,
+        unitId: req.activeUnitId,
+        groupId: req.authUser?.groupId ?? null,
+      });
+      if (!creds) return res.status(400).json({ ok: false, error: 'Nenhuma instância UaZapi configurada.' });
+      const checkRes = await checkUazapiWhatsappNumbers(creds, Array.isArray(phones) ? phones : []);
+      res.status(checkRes.ok ? 200 : 502).json(checkRes);
+    } catch (error) {
+      res.status(500).json({ ok: false, error: error instanceof Error ? error.message : 'Erro ao verificar números no UaZapi.' });
+    }
+  });
+
+  app.post('/api/integrations/uazapi/send-menu', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const { phone, text, choices, footerText, type, instanceId } = (req.body || {}) as {
+        phone?: string;
+        text?: string;
+        choices?: string[];
+        footerText?: string;
+        type?: 'button' | 'list' | 'poll';
+        instanceId?: string;
+      };
+      if (!phone || !text || !Array.isArray(choices) || choices.length === 0) {
+        return res.status(400).json({ ok: false, error: 'Informe telefone, texto e opções do menu UaZapi.' });
+      }
+      const creds = await resolveUazapiCredentials({
+        instanceId: instanceId || null,
+        unitId: req.activeUnitId,
+        groupId: req.authUser?.groupId ?? null,
+      });
+      if (!creds) return res.status(400).json({ ok: false, error: 'Nenhuma instância UaZapi disponível.' });
+      const sent = await sendUazapiMenu(creds, { phone, text, choices, footerText, type });
+      res.status(sent.dispatched ? 200 : 502).json({ ok: sent.dispatched, delivery: sent });
+    } catch (error) {
+      res.status(500).json({ ok: false, error: error instanceof Error ? error.message : 'Erro ao enviar menu interativo UaZapi.' });
     }
   });
 
@@ -10102,16 +10881,43 @@ async function startServer() {
       const rawData = body.message || body.data || body;
 
       // 1. Connection update
-      if (eventType === 'connection') {
+      if (eventType === 'connection' || eventType === 'connection.update') {
         const st = (body.status || rawData || {}) as Record<string, unknown>;
-        const connected = st.connected === true || st.loggedIn === true || String(body.state || '').toLowerCase() === 'open';
+        const connected = st.connected === true || st.loggedIn === true || String(body.state || st.state || '').toLowerCase() === 'open';
         if (creds?.dbId) {
           await db
             .update(unitWhatsappCredentials)
             .set({ isConnected: connected, updatedAt: new Date() })
             .where(eq(unitWhatsappCredentials.id, creds.dbId));
         }
+        broadcast('uazapi:status', { instanceId: creds?.instanceId || instanceCandidate, connected });
         return res.status(200).json({ ok: true, event: 'connection', connected });
+      }
+
+      // 1B. Non-message telemetry / metadata events (acknowledge with 200 OK so UaZapi never pauses webhook retries)
+      if (
+        ['presence', 'chats', 'contacts', 'groups', 'qrcode', 'labels', 'history', 'chat_labels', 'blocklist'].includes(
+          eventType
+        )
+      ) {
+        return res.status(200).json({ ok: true, event: eventType, acknowledged: true });
+      }
+
+      // 1C. Explicit delete / revoke event
+      if (eventType === 'messages_delete' || eventType === 'messages.delete' || eventType === 'message_delete') {
+        const delItems = Array.isArray(rawData) ? rawData : [rawData];
+        for (const item of delItems as Array<Record<string, unknown>>) {
+          const extId = String(
+            item.messageid || item.id || (item.key as Record<string, unknown> | undefined)?.id || ''
+          ).trim();
+          if (!extId) continue;
+          await db
+            .update(whatsappMessages)
+            .set({ deletedInOrigin: true })
+            .where(eq(whatsappMessages.externalMessageId, extId));
+          broadcast('whatsapp:revoked', { externalMessageId: extId });
+        }
+        return res.status(200).json({ ok: true, event: 'messages_delete' });
       }
 
       // 2. Delivery / Read ACK / Revoke update (messages_update / status)
@@ -10526,7 +11332,8 @@ async function startServer() {
       }
 
       if (!firstMessageId) {
-        return res.status(400).json({ error: 'Payload UaZapi inválido: telefone e conteúdo são obrigatórios.' });
+        // Non-textual / deduplicated UaZapi webhook events still return 200 OK to preserve webhook health
+        return res.status(200).json({ ok: true, received: false, deduplicatedOrEmpty: true });
       }
       return res.json({ ok: true, received: true, threadId: firstThreadId, messageId: firstMessageId });
     } catch (error) {
@@ -10539,6 +11346,274 @@ async function startServer() {
   app.post('/api/uazapi/webhook', handleUazapiWebhook);
   app.post('/api/uazapi/webhook/:p1', handleUazapiWebhook);
   app.post('/api/uazapi/webhook/:p1/:p2', handleUazapiWebhook);
+
+  // Watchdog Keep-Alive + Webhook Auto-Heal + Zero-Loss Fallback Sync (Strict isolation: UaZapi only, never touches GoTalk)
+  const uazapiLastReconnectAttemptMs = new Map<string, number>();
+  let uazapiWatchdogBusy = false;
+
+  async function runUazapiWatchdogCycle(options?: { forceFallbackSync?: boolean; publicBaseUrl?: string | null }) {
+    if (uazapiWatchdogBusy) {
+      return { skipped: true, instancesChecked: 0, connectedCount: 0, recoveries: 0, webhooksHealed: 0, fallbackMessages: 0 };
+    }
+    uazapiWatchdogBusy = true;
+    setUazapiWatchdogRunning(true);
+    let instancesChecked = 0;
+    let connectedCount = 0;
+    let recoveries = 0;
+    let webhooksHealed = 0;
+    let fallbackMessages = 0;
+
+    try {
+      const allInstRows = await db.select().from(unitWhatsappCredentials).orderBy(unitWhatsappCredentials.id);
+      const activeInstRows = allInstRows.filter((r) => r.active !== false);
+      if (activeInstRows.length === 0) {
+        recordUazapiWatchdogCycle({ recoveries: 0, fallbackMessages: 0 });
+        return { skipped: false, instancesChecked: 0, connectedCount: 0, recoveries: 0, webhooksHealed: 0, fallbackMessages: 0 };
+      }
+
+      const envPublicBase =
+        options?.publicBaseUrl ||
+        (process.env.APP_PUBLIC_URL?.trim() && !process.env.APP_PUBLIC_URL.includes('MY_APP_URL')
+          ? process.env.APP_PUBLIC_URL.trim().replace(/\/$/, '')
+          : process.env.APP_URL?.trim() && !process.env.APP_URL.includes('MY_APP_URL')
+          ? process.env.APP_URL.trim().replace(/\/$/, '')
+          : null);
+
+      const lastHookMs = getLastUazapiWebhookMs();
+      const shouldRunFallbackPull =
+        Boolean(options?.forceFallbackSync) ||
+        lastHookMs === null ||
+        Date.now() - lastHookMs > 4 * 60 * 1000;
+
+      const [allThreads, allClients, firstUnit, instOpMap] = shouldRunFallbackPull
+        ? await Promise.all([
+            db.select().from(whatsappThreads).where(eq(whatsappThreads.provider, 'uazapi')),
+            db
+              .select({
+                id: clients.id,
+                fullName: clients.fullName,
+                phone: clients.phone,
+                whatsapp: clients.whatsapp,
+                unitId: clients.unitId,
+              })
+              .from(clients),
+            db.select().from(units).orderBy(units.id).limit(1),
+            buildUazapiInstanceOperatorMap(),
+          ])
+        : [[], [], [], new Map<string, string>()];
+
+      for (const row of activeInstRows) {
+        const plainToken = decryptUazapiToken(row.uazapiTokenEncrypted);
+        if (!plainToken) continue;
+        instancesChecked++;
+        const creds: UazapiCredentials = {
+          unitId: row.unitId,
+          instanceId: row.uazapiInstanceId,
+          label: row.label,
+          serverUrl: row.uazapiServerUrl || getDefaultUazapiServerUrl(),
+          token: plainToken,
+        };
+
+        let status = await getUazapiInstanceStatus(creds);
+
+        // Auto-reconnect anti-idle keepalive when loggedIn is true but socket temporarily paused
+        if (status.ok && !status.connected && status.loggedIn) {
+          const lastAttempt = uazapiLastReconnectAttemptMs.get(row.uazapiInstanceId) || 0;
+          if (Date.now() - lastAttempt > 10 * 60 * 1000) {
+            uazapiLastReconnectAttemptMs.set(row.uazapiInstanceId, Date.now());
+            const reconnected = await connectUazapiInstance(creds, row.defaultPhone || undefined).catch(() => null);
+            if (reconnected?.ok && reconnected.connected) {
+              status = reconnected;
+              recoveries++;
+            }
+          }
+        }
+
+        if (status.ok) {
+          if (
+            row.isConnected !== status.connected ||
+            (status.connectedPhone && row.connectedPhone !== status.connectedPhone) ||
+            (status.profileName && row.profileName !== status.profileName)
+          ) {
+            await db
+              .update(unitWhatsappCredentials)
+              .set({
+                isConnected: status.connected,
+                connectedPhone: status.connectedPhone || row.connectedPhone,
+                profileName: status.profileName || row.profileName,
+                updatedAt: new Date(),
+              })
+              .where(eq(unitWhatsappCredentials.id, row.id));
+            broadcast('uazapi:status', { instanceId: row.uazapiInstanceId, connected: status.connected });
+          }
+        }
+
+        if (!status.ok || !status.connected) continue;
+        connectedCount++;
+
+        // Auto-heal webhook if public URL is valid and webhook is missing/errored
+        if (envPublicBase && (!row.webhookRegisteredAt || row.webhookLastError)) {
+          const hookSecret = getUazapiWebhookSecret() || plainToken;
+          const targetWebhookUrl = `${envPublicBase}/api/integrations/uazapi/webhook?token=${encodeURIComponent(hookSecret)}`;
+          const reg = await registerUazapiWebhook(creds, targetWebhookUrl).catch(() => ({
+            ok: false,
+            status: 0,
+            detail: 'Falha auto-registro webhook',
+          }));
+          if (reg.ok) {
+            webhooksHealed++;
+            await db
+              .update(unitWhatsappCredentials)
+              .set({
+                webhookUrl: `${envPublicBase}/api/integrations/uazapi/webhook`,
+                webhookRegisteredAt: new Date(),
+                webhookLastError: null,
+                updatedAt: new Date(),
+              })
+              .where(eq(unitWhatsappCredentials.id, row.id));
+          }
+        }
+
+        // Zero-loss fallback message pull when no recent webhook arrived
+        if (shouldRunFallbackPull) {
+          const instanceOp = instOpMap.get(row.uazapiInstanceId) || row.profileName || row.label || null;
+          const chats = await findUazapiChats(creds, 8, 0).catch(() => []);
+          for (const ch of chats) {
+            const matchedClient =
+              allClients.find(
+                (c) => c.unitId === creds.unitId && (phonesMatchBR(c.whatsapp, ch.phone) || phonesMatchBR(c.phone, ch.phone))
+              ) || allClients.find((c) => phonesMatchBR(c.whatsapp, ch.phone) || phonesMatchBR(c.phone, ch.phone));
+            const unmaskedPhone = toPlus55UnmaskedPhone(ch.phone) || normalizePhone(ch.phone) || ch.phone;
+            const displayName = matchedClient?.fullName || ch.name || unmaskedPhone;
+
+            let thread =
+              allThreads.find(
+                (t) =>
+                  t.provider === 'uazapi' &&
+                  t.uazapiInstanceId === creds.instanceId &&
+                  phonesMatchBR(t.contactPhone, ch.phone)
+              ) ||
+              allThreads.find((t) => t.provider === 'uazapi' && phonesMatchBR(t.contactPhone, ch.phone));
+
+            if (!thread) {
+              const [created] = await db
+                .insert(whatsappThreads)
+                .values({
+                  unitId: creds.unitId || matchedClient?.unitId || firstUnit[0]?.id || 1,
+                  clientId: matchedClient?.id ?? null,
+                  contactName: displayName,
+                  contactPhone: unmaskedPhone,
+                  provider: 'uazapi',
+                  uazapiInstanceId: creds.instanceId || null,
+                  operatorName: instanceOp || null,
+                  unreadCount: ch.unreadCount,
+                  lastMessagePreview: ch.lastMessagePreview || 'Sincronizado via Fallback UaZapi',
+                  updatedAt: new Date(),
+                })
+                .returning();
+              thread = created;
+              allThreads.push(created);
+            }
+
+            const msgs = await findUazapiMessages(creds, ch.chatId, 8).catch(() => []);
+            for (const m of msgs) {
+              if (!m.body) continue;
+              const dup = await db
+                .select({ id: whatsappMessages.id })
+                .from(whatsappMessages)
+                .where(eq(whatsappMessages.externalMessageId, m.id))
+                .limit(1);
+              if (dup[0]) continue;
+              const resolvedOp = pickUazapiOperatorName({
+                fromMe: m.fromMe,
+                explicitOperator: m.operatorName,
+                senderCandidate: m.senderName,
+                instanceOperator: instanceOp,
+                threadOperator: thread.operatorName,
+                rawPhoneDigits: ch.phone,
+              });
+              const [savedMsg] = await db
+                .insert(whatsappMessages)
+                .values({
+                  threadId: thread.id,
+                  externalMessageId: m.id,
+                  direction: m.fromMe ? 'outbound' : 'inbound',
+                  contentType: m.type,
+                  body: m.body,
+                  ackStatus: m.fromMe ? 2 : null,
+                  deliveryProvider: 'uazapi_fallback_poll',
+                  deliveryStatus: m.fromMe ? 'sent' : 'received',
+                  operatorName: resolvedOp,
+                  senderName: m.fromMe ? resolvedOp || 'Operador UaZapi' : m.senderName || displayName,
+                  createdAt: new Date(m.timestampMs),
+                })
+                .returning();
+              fallbackMessages++;
+              broadcast('whatsapp:message', savedMsg);
+            }
+          }
+        }
+      }
+
+      recordUazapiWatchdogCycle({ recoveries, fallbackMessages });
+      return { skipped: false, instancesChecked, connectedCount, recoveries, webhooksHealed, fallbackMessages };
+    } catch (err) {
+      console.warn('UaZapi watchdog cycle warning:', err instanceof Error ? err.message : err);
+      recordUazapiWatchdogCycle({ recoveries, fallbackMessages });
+      return { skipped: false, instancesChecked, connectedCount, recoveries, webhooksHealed, fallbackMessages };
+    } finally {
+      setUazapiWatchdogRunning(false);
+      uazapiWatchdogBusy = false;
+    }
+  }
+
+  function startUazapiWatchdogPoller() {
+    setTimeout(() => {
+      void runUazapiWatchdogCycle();
+    }, 20_000);
+    setInterval(() => {
+      void runUazapiWatchdogCycle();
+    }, 3 * 60 * 1000);
+  }
+
+  app.post('/api/integrations/uazapi/watchdog-run', requireAuth, requireAdmin, async (req: AuthRequest, res) => {
+    try {
+      const publicBaseUrl = resolvePublicBaseUrl(req);
+      const summary = await runUazapiWatchdogCycle({
+        forceFallbackSync: Boolean((req.body as { forceFallbackSync?: boolean } | undefined)?.forceFallbackSync ?? true),
+        publicBaseUrl: publicBaseUrl.includes('127.0.0.1') ? null : publicBaseUrl,
+      });
+      res.json({ ok: true, ...summary, runtime: getUazapiGlobalRuntimeState() });
+    } catch (error) {
+      res.status(500).json({ ok: false, error: sanitizeErrorMessage(error, 'Erro ao executar watchdog UaZapi.') });
+    }
+  });
+
+  app.get('/api/integrations/uazapi/health', requireAuth, async (_req: AuthRequest, res) => {
+    try {
+      const [instances, runtime] = await Promise.all([
+        listSanitizedUazapiInstances(),
+        Promise.resolve(getUazapiGlobalRuntimeState()),
+      ]);
+      res.json({
+        ok: true,
+        runtime,
+        instancesSummary: {
+          total: instances.length,
+          active: instances.filter((i) => i.active !== false).length,
+          connected: instances.filter((i) => i.isConnected).length,
+          webhooksRegistered: instances.filter((i) => Boolean(i.webhookRegisteredAt)).length,
+        },
+        gotalkIsolation: {
+          isolated: true,
+          gotalkConfigured: isGotalkConfigured(),
+          matonConfigured: isMatonConfigured(),
+        },
+      });
+    } catch (error) {
+      res.status(500).json({ ok: false, error: sanitizeErrorMessage(error, 'Erro ao consultar saúde UaZapi.') });
+    }
+  });
 
   app.post('/api/integrations/uazapi/test-webhook', requireAuth, requireAdmin, async (req: AuthRequest, res) => {
     try {
@@ -11360,9 +12435,10 @@ async function startServer() {
 
   app.post('/api/config/units', requireAuth, requireAdmin, async (req: AuthRequest, res) => {
     try {
-      const { id: rawId, minAdmissionCostCents, phone, address, active } = req.body as {
+      const { id: rawId, minAdmissionCostCents, renajudCheckIntervalHours, phone, address, active } = req.body as {
         id: number;
         minAdmissionCostCents: number;
+        renajudCheckIntervalHours?: number;
         phone?: string;
         address?: string;
         active?: boolean;
@@ -11373,9 +12449,16 @@ async function startServer() {
       if (costNum === null || costNum < 0) {
         return res.status(400).json({ error: 'Custo mínimo de admissão inválido.' });
       }
+      const intervalNum = renajudCheckIntervalHours !== undefined ? parseFiniteNumber(renajudCheckIntervalHours) : null;
       const [updated] = await db
         .update(units)
-        .set({ minAdmissionCostCents: Math.round(costNum), ...(phone !== undefined ? { phone } : {}), ...(address !== undefined ? { address } : {}), ...(active !== undefined ? { active } : {}) })
+        .set({
+          minAdmissionCostCents: Math.round(costNum),
+          ...(intervalNum !== null ? { renajudCheckIntervalHours: Math.max(0, Math.min(720, Math.round(intervalNum))) } : {}),
+          ...(phone !== undefined ? { phone } : {}),
+          ...(address !== undefined ? { address } : {}),
+          ...(active !== undefined ? { active } : {}),
+        })
         .where(eq(units.id, id))
         .returning();
       if (!updated) return res.status(404).json({ error: 'Unidade não encontrada.' });
@@ -11683,8 +12766,13 @@ async function startServer() {
   registerInternalMessagingRoutes(app, { broadcast });
   registerCadastrosRoutes(app, broadcast);
   registerConfigRoutes(app, { broadcast });
-  registerAppointmentsRoutes(app, { broadcast, resolveUazapiCredentials });
-  registerFinancialRoutes(app, { broadcast });
+  registerAppointmentsRoutes(app, { broadcast, resolveUazapiCredentials, sendUazapiTextWithFallback });
+  registerFinancialRoutes(app, {
+    broadcast,
+    resolveUazapiCredentials,
+    sendUazapiTextWithFallback,
+    mirrorCommunicationToProspection,
+  });
   registerAuditRoutes(app, { broadcast });
   registerManagerialRoutes(app);
   registerFormsRoutes(app, { broadcast });
@@ -11697,6 +12785,13 @@ async function startServer() {
   registerTrainingDocsRoutes(app);
   registerSantanderRoutes(app, broadcast);
   startBackupScheduler(broadcast, ensureSqlHostProxySocket);
+  startUazapiWatchdogPoller();
+  setTimeout(() => {
+    void runRenajudAutoSweepCycle({ forceAll: false, actorName: 'Ivi IA (Agendamento Unidade)' });
+  }, 25_000);
+  setInterval(() => {
+    void runRenajudAutoSweepCycle({ forceAll: false, actorName: 'Ivi IA (Agendamento Unidade)' });
+  }, 10 * 60 * 1000);
 
   // Garante resposta JSON em qualquer rota /api inexistente ou erro de middleware (nunca HTML <!doctype>)
   app.use('/api', (_req, res) => {

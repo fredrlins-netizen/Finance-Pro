@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   ArrowUpRight,
   Ban,
+  Car,
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
@@ -10,10 +11,12 @@ import {
   Eye,
   FolderOpen,
   History,
+  Loader2,
   Plus,
   RefreshCw,
   Scale,
   Send,
+  ShieldAlert,
   ShieldCheck,
   ShieldOff,
   Sparkles,
@@ -31,6 +34,7 @@ import {
   LegalProcess,
   ModuleId,
   NavigationIntent,
+  SenatranPossuidorSnapshot,
   Unit,
 } from '../../types.ts';
 import { CollapsibleFilterBar } from '../CollapsibleFilterBar.tsx';
@@ -99,6 +103,7 @@ const SOURCE_LABELS: Record<string, string> = {
   escavador_fallback: 'Varredura Escavador',
   detran_scan: 'Varredura Detran',
   integracao_cobranca: 'Integração Cobrança & Ivi',
+  senatran_renajud: 'SENATRAN / RENAJUD (Ivi)',
 };
 
 function isEscavadorActiveForProcess(proc: LegalProcess, client?: Client): boolean {
@@ -337,6 +342,18 @@ export const LegalModule: React.FC<LegalModuleProps> = ({
   const [auditProcess, setAuditProcess] = useState<LegalProcess | null>(null);
   const [sectorAuditOpen, setSectorAuditOpen] = useState(false);
 
+  // InfoSimples SENATRAN / Possuidor (RENAJUD) state
+  const [infosimplesConfigured, setInfosimplesConfigured] = useState(false);
+  const [renajudSweepBusy, setRenajudSweepBusy] = useState(false);
+  const [senatranCheckBusyId, setSenatranCheckBusyId] = useState<number | null>(null);
+  const [senatranModalProc, setSenatranModalProc] = useState<LegalProcess | null>(null);
+  const [senatranPlaca, setSenatranPlaca] = useState('');
+  const [senatranRenavam, setSenatranRenavam] = useState('');
+  const [senatranCnpj, setSenatranCnpj] = useState('');
+  const [senatranQueryType, setSenatranQueryType] = useState<'possuidor' | 'completa' | ''>('');
+  const [senatranLoginCpf, setSenatranLoginCpf] = useState('');
+  const [senatranLoginSenha, setSenatranLoginSenha] = useState('');
+
   const load = useCallback(async () => {
     try {
       const data = await apiFetch<{
@@ -346,6 +363,7 @@ export const LegalModule: React.FC<LegalModuleProps> = ({
         lawyers?: LegalLawyerRef[];
         collectionCases?: CollectionCase[];
         financialTitles?: FinancialTitle[];
+        infosimplesConfigured?: boolean;
       }>('/api/legal');
       setProcesses(data.processes);
       setMovements(data.movements);
@@ -353,6 +371,7 @@ export const LegalModule: React.FC<LegalModuleProps> = ({
       if (Array.isArray(data.lawyers)) setLawyers(data.lawyers);
       if (Array.isArray(data.collectionCases)) setCollectionCases(data.collectionCases);
       if (Array.isArray(data.financialTitles)) setFinancialTitles(data.financialTitles);
+      setInfosimplesConfigured(Boolean(data.infosimplesConfigured));
 
       setHighlightedProcessId((prev) => {
         if (prev && data.processes.some((p) => p.id === prev)) return prev;
@@ -582,6 +601,105 @@ export const LegalModule: React.FC<LegalModuleProps> = ({
     }
   };
 
+  const openSenatranCheckModal = (proc: LegalProcess) => {
+    setSenatranModalProc(proc);
+    setSenatranPlaca(proc.renajudDetailsJson?.placa || '');
+    setSenatranRenavam(proc.renajudDetailsJson?.renavam || '');
+    setSenatranCnpj('');
+    setSenatranQueryType('');
+    setSenatranLoginCpf('');
+    setSenatranLoginSenha('');
+    setErrorMsg('');
+  };
+
+  const executeProcessSenatranCheck = async (
+    proc: LegalProcess,
+    overrides?: {
+      placa?: string;
+      renavam?: string;
+      cnpj?: string;
+      queryType?: 'possuidor' | 'completa' | '';
+      loginCpf?: string;
+      loginSenha?: string;
+    }
+  ) => {
+    setSenatranCheckBusyId(proc.id);
+    setErrorMsg('');
+    try {
+      const res = await apiFetch<{
+        ok: boolean;
+        process: LegalProcess;
+        snapshot: SenatranPossuidorSnapshot;
+      }>(`/api/legal/${proc.id}/senatran-check`, {
+        method: 'POST',
+        body: JSON.stringify({
+          placa: overrides?.placa?.trim() || undefined,
+          renavam: overrides?.renavam?.trim() || undefined,
+          cnpj: overrides?.cnpj?.trim() || undefined,
+          queryType: overrides?.queryType || undefined,
+          loginCpf: overrides?.loginCpf?.trim() || undefined,
+          loginSenha: overrides?.loginSenha || undefined,
+        }),
+      });
+      setSenatranModalProc(null);
+      setSenatranLoginCpf('');
+      setSenatranLoginSenha('');
+
+      if (res.snapshot.existe_restricao_judicial_renajud) {
+        setFeedbackMsg(
+          `ALERTA SENATRAN/RENAJUD (${proc.processNumber}): Tag existe_restricao_judicial_renajud = ATIVA! ${res.snapshot.iviAnnotationPtBr}`
+        );
+      } else if (res.snapshot.status === 'sem_restricao') {
+        setFeedbackMsg(
+          `Consulta SENATRAN/Possuidor concluída (${proc.processNumber}): existe_restricao_judicial_renajud = NÃO.`
+        );
+      } else {
+        setFeedbackMsg(
+          `SENATRAN (${proc.processNumber}): ${res.snapshot.iviAnnotationPtBr || res.snapshot.apiMessage || 'Consulta registrada.'}`
+        );
+      }
+      await load();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Erro ao consultar SENATRAN/RENAJUD.');
+    } finally {
+      setSenatranCheckBusyId(null);
+    }
+  };
+
+  const handleRunRenajudSweep = async () => {
+    setRenajudSweepBusy(true);
+    setErrorMsg('');
+    try {
+      const res = await apiFetch<{
+        ok: boolean;
+        skipped?: boolean;
+        reason?: string;
+        configured?: boolean;
+        checkedCount: number;
+        activeFound: number;
+      }>('/api/legal/renajud-sweep', {
+        method: 'POST',
+        body: JSON.stringify({ forceAll: true }),
+      });
+      if (res.skipped) {
+        setFeedbackMsg(res.reason || 'Varredura RENAJUD já está em execução.');
+      } else if (!res.configured) {
+        setFeedbackMsg(
+          `Varredura executada (${res.checkedCount} processo(s)): credenciais InfoSimples / gov.br não configuradas em Configurações & SQL → Unidades & Custos.`
+        );
+      } else {
+        setFeedbackMsg(
+          `Varredura automática SENATRAN/RENAJUD (Ivi) finalizada: ${res.checkedCount} processo(s) verificado(s), ${res.activeFound} com existe_restricao_judicial_renajud ATIVA.`
+        );
+      }
+      await load();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Erro ao executar varredura RENAJUD.');
+    } finally {
+      setRenajudSweepBusy(false);
+    }
+  };
+
   const billingByClientId = useMemo(() => {
     const map = new Map<
       number,
@@ -731,6 +849,24 @@ export const LegalModule: React.FC<LegalModuleProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <button
+            type="button"
+            disabled={renajudSweepBusy}
+            onClick={handleRunRenajudSweep}
+            title={
+              infosimplesConfigured
+                ? 'Executar agora a varredura InfoSimples SENATRAN / Possuidor (existe_restricao_judicial_renajud)'
+                : 'Executar verificação SENATRAN/RENAJUD (configure o token InfoSimples em Configurações & SQL → Unidades & Custos)'
+            }
+            className="inline-flex items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 px-3 py-2 text-xs font-semibold text-blue-800 hover:bg-blue-100 disabled:opacity-50 whitespace-nowrap min-h-[38px] dark:border-blue-800/70 dark:bg-blue-950/60 dark:text-blue-200 dark:hover:bg-blue-900/60"
+          >
+            {renajudSweepBusy ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            ) : (
+              <Car className="w-3.5 h-3.5" />
+            )}
+            Varredura RENAJUD (Ivi)
+          </button>
           <button
             type="button"
             onClick={() => setSectorAuditOpen(true)}
@@ -1032,37 +1168,111 @@ export const LegalModule: React.FC<LegalModuleProps> = ({
                         </td>
 
                         <td className="py-3 px-4 align-middle">
-                          <div className={`flex items-center gap-1.5 ${stMeta.toneClass}`}>
-                            {proc.vehicleSeized && (
-                              <AlertTriangle className="w-3.5 h-3.5 text-red-600 shrink-0 dark:text-red-400" />
-                            )}
-                            <span>{stMeta.label}</span>
-                          </div>
-                          <div
-                            className={`text-[11px] mt-0.5 flex items-center gap-1 font-medium ${
-                              escActive ? 'text-emerald-700 dark:text-emerald-300' : 'text-red-700 dark:text-red-300'
-                            }`}
-                          >
-                            {escActive ? (
-                              <>
-                                <ShieldCheck className="w-3 h-3 shrink-0" />
-                                <span>Escavador Ativo (Ivi · CPF/CNPJ)</span>
-                              </>
-                            ) : (
-                              <>
-                                <ShieldOff className="w-3 h-3 shrink-0" />
-                                <span>Retirado do Escavador (Ivi · CPF/CNPJ)</span>
-                              </>
-                            )}
-                          </div>
-                          {proc.statusChangeReason && !escActive && (
-                            <div
-                              className="text-[11px] text-slate-500 mt-0.5 max-w-[260px] truncate dark:text-slate-400"
-                              title={proc.statusChangeReason}
-                            >
-                              Causa: {proc.statusChangeReason}
-                            </div>
-                          )}
+                          {(() => {
+                            const procUnit = units.find((u) => u.id === proc.unitId);
+                            const unitIntervalHours = Math.max(0, Number(procUnit?.renajudCheckIntervalHours ?? 24));
+                            const renajudStatus = proc.renajudStatusLabel || '';
+
+                            return (
+                              <div className="space-y-1">
+                                <div className={`flex items-center gap-1.5 ${stMeta.toneClass}`}>
+                                  {proc.vehicleSeized && (
+                                    <AlertTriangle className="w-3.5 h-3.5 text-red-600 shrink-0 dark:text-red-400" />
+                                  )}
+                                  <span>{stMeta.label}</span>
+                                </div>
+                                <div
+                                  className={`text-[11px] flex items-center gap-1 font-medium ${
+                                    escActive ? 'text-emerald-700 dark:text-emerald-300' : 'text-red-700 dark:text-red-300'
+                                  }`}
+                                >
+                                  {escActive ? (
+                                    <>
+                                      <ShieldCheck className="w-3 h-3 shrink-0" />
+                                      <span>Escavador Ativo (Ivi · CPF/CNPJ)</span>
+                                    </>
+                                  ) : (
+                                    <>
+                                      <ShieldOff className="w-3 h-3 shrink-0" />
+                                      <span>Retirado do Escavador (Ivi · CPF/CNPJ)</span>
+                                    </>
+                                  )}
+                                </div>
+
+                                {/* Tag SENATRAN existe_restricao_judicial_renajud (vermelho e piscando quando ativa) */}
+                                {proc.renajudRestrictionActive ? (
+                                  <div
+                                    title={
+                                      proc.renajudDetailsJson?.iviAnnotationPtBr ||
+                                      'Restrição judicial RENAJUD ativa no SENATRAN'
+                                    }
+                                    className="inline-flex items-center gap-1.5 rounded-md border-2 border-red-600 bg-red-600 px-2 py-0.5 text-[10px] font-bold text-white shadow-sm animate-pulse"
+                                  >
+                                    <span className="relative flex h-2 w-2 shrink-0">
+                                      <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-white opacity-90" />
+                                      <span className="relative inline-flex rounded-full h-2 w-2 bg-white" />
+                                    </span>
+                                    <span className="font-mono">existe_restricao_judicial_renajud: ATIVA</span>
+                                  </div>
+                                ) : renajudStatus === 'sem_restricao' ? (
+                                  <div
+                                    title={proc.renajudDetailsJson?.iviAnnotationPtBr || ''}
+                                    className="inline-flex items-center gap-1 rounded-md border border-emerald-200 bg-emerald-50 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-800 dark:border-emerald-800/70 dark:bg-emerald-950/50 dark:text-emerald-300"
+                                  >
+                                    <CheckCircle2 className="w-3 h-3 shrink-0" />
+                                    <span className="font-mono">existe_restricao_judicial_renajud: NÃO</span>
+                                  </div>
+                                ) : renajudStatus === 'nao_configurado' || renajudStatus === 'erro_consulta' ? (
+                                  <div
+                                    title={
+                                      proc.renajudDetailsJson?.iviAnnotationPtBr ||
+                                      proc.renajudDetailsJson?.apiMessage ||
+                                      ''
+                                    }
+                                    className="inline-flex items-center gap-1 rounded-md border border-amber-200 bg-amber-50 px-1.5 py-0.5 text-[10px] font-semibold text-amber-800 dark:border-amber-800/70 dark:bg-amber-950/50 dark:text-amber-300"
+                                  >
+                                    <AlertTriangle className="w-3 h-3 shrink-0" />
+                                    <span>
+                                      SENATRAN:{' '}
+                                      {renajudStatus === 'nao_configurado'
+                                        ? 'Configurar API/gov.br'
+                                        : 'Pendente / Erro consulta'}
+                                    </span>
+                                  </div>
+                                ) : (
+                                  <div className="inline-flex items-center gap-1 text-[10px] text-slate-500 dark:text-slate-400">
+                                    <Car className="w-3 h-3 shrink-0" />
+                                    <span>existe_restricao_judicial_renajud: Não verificado</span>
+                                  </div>
+                                )}
+
+                                <div className="text-[10px] text-slate-500 flex flex-wrap items-center gap-1.5 dark:text-slate-400">
+                                  <span>
+                                    {unitIntervalHours > 0
+                                      ? `Ciclo Ivi: a cada ${unitIntervalHours}h`
+                                      : 'Ciclo Ivi: Manual'}
+                                  </span>
+                                  {proc.renajudLastCheckedAt && (
+                                    <span>· Verif. {formatDateTimeBR(proc.renajudLastCheckedAt)}</span>
+                                  )}
+                                  {proc.auditTransferredAt && (
+                                    <span className="font-semibold text-indigo-700 dark:text-indigo-300">
+                                      · Transf. Auditoria
+                                    </span>
+                                  )}
+                                </div>
+
+                                {proc.statusChangeReason && !escActive && (
+                                  <div
+                                    className="text-[11px] text-slate-500 max-w-[260px] truncate dark:text-slate-400"
+                                    title={proc.statusChangeReason}
+                                  >
+                                    Causa: {proc.statusChangeReason}
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })()}
                         </td>
 
                         <td className="py-3 px-4 align-middle font-mono text-[11px] text-slate-600 tabular-nums dark:text-slate-300">
@@ -1075,6 +1285,22 @@ export const LegalModule: React.FC<LegalModuleProps> = ({
 
                         <td className="py-3 px-4 align-middle text-right">
                           <div className="inline-flex items-center justify-end gap-1.5">
+                            <button
+                              type="button"
+                              disabled={senatranCheckBusyId === proc.id}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                openSenatranCheckModal(proc);
+                              }}
+                              title="Consultar SENATRAN / Possuidor (tag existe_restricao_judicial_renajud) via Ivi"
+                              className="inline-flex items-center gap-1 rounded-lg border border-blue-200 bg-blue-50 p-1.5 text-blue-700 hover:bg-blue-100 disabled:opacity-50 dark:border-blue-800/70 dark:bg-blue-950/50 dark:text-blue-300 dark:hover:bg-blue-900/50"
+                            >
+                              {senatranCheckBusyId === proc.id ? (
+                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                              ) : (
+                                <Car className="w-3.5 h-3.5" />
+                              )}
+                            </button>
                             <button
                               type="button"
                               onClick={(e) => {
@@ -1398,6 +1624,127 @@ export const LegalModule: React.FC<LegalModuleProps> = ({
               </div>
             </div>
 
+            {/* Bloco SENATRAN / Meus Veículos - Possuidor (Ivi · existe_restricao_judicial_renajud) & Transferência da Auditoria */}
+            {(() => {
+              const snap = analyzedProcess.renajudDetailsJson;
+              const procUnit = units.find((u) => u.id === analyzedProcess.unitId);
+              const intervalHours = Math.max(0, Number(procUnit?.renajudCheckIntervalHours ?? 24));
+              const isActive = Boolean(analyzedProcess.renajudRestrictionActive);
+              const isClean = analyzedProcess.renajudStatusLabel === 'sem_restricao';
+
+              return (
+                <div
+                  className={`rounded-xl border p-3.5 text-xs space-y-2.5 ${
+                    isActive
+                      ? 'border-2 border-red-600 bg-red-50/90 dark:bg-red-950/60 dark:border-red-500'
+                      : isClean
+                      ? 'border-emerald-200 bg-emerald-50/60 dark:border-emerald-800/70 dark:bg-emerald-950/40'
+                      : 'border-slate-200 bg-slate-50/70 dark:border-slate-700 dark:bg-slate-800/60'
+                  }`}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      {isActive ? (
+                        <span className="inline-flex items-center gap-1.5 rounded-md bg-red-600 px-2.5 py-1 text-[11px] font-bold text-white animate-pulse">
+                          <span className="relative flex h-2 w-2">
+                            <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-white opacity-90" />
+                            <span className="relative inline-flex rounded-full h-2 w-2 bg-white" />
+                          </span>
+                          ALERTA: existe_restricao_judicial_renajud = ATIVA
+                        </span>
+                      ) : isClean ? (
+                        <span className="inline-flex items-center gap-1.5 font-bold text-emerald-800 dark:text-emerald-300">
+                          <ShieldCheck className="w-4 h-4 shrink-0" />
+                          SENATRAN (Ivi): existe_restricao_judicial_renajud = NÃO
+                        </span>
+                      ) : (
+                        <span className="inline-flex items-center gap-1.5 font-bold text-slate-800 dark:text-slate-100">
+                          <ShieldAlert className="w-4 h-4 text-amber-600 shrink-0 dark:text-amber-400" />
+                          SENATRAN / Possuidor (Ivi):{' '}
+                          {analyzedProcess.renajudStatusLabel === 'nao_configurado'
+                            ? 'Aguardando configuração InfoSimples / gov.br'
+                            : analyzedProcess.renajudStatusLabel === 'erro_consulta'
+                            ? 'Pendência / Erro na última consulta'
+                            : 'Aguardando consulta'}
+                        </span>
+                      )}
+                      <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                        · Verificação automática:{' '}
+                        <strong>{intervalHours > 0 ? `a cada ${intervalHours}h` : 'Desativada (Manual)'}</strong>
+                        {analyzedProcess.renajudLastCheckedAt
+                          ? ` · Última: ${formatDateTimeBR(analyzedProcess.renajudLastCheckedAt)}`
+                          : ''}
+                      </span>
+                    </div>
+
+                    <button
+                      type="button"
+                      disabled={senatranCheckBusyId === analyzedProcess.id}
+                      onClick={() => openSenatranCheckModal(analyzedProcess)}
+                      className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-[11px] font-semibold whitespace-nowrap ${
+                        isActive
+                          ? 'bg-red-700 text-white hover:bg-red-800'
+                          : 'border border-blue-200 bg-white text-blue-800 hover:bg-blue-50 dark:border-blue-800 dark:bg-slate-900 dark:text-blue-200 dark:hover:bg-slate-800'
+                      }`}
+                    >
+                      {senatranCheckBusyId === analyzedProcess.id ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Car className="w-3.5 h-3.5" />
+                      )}
+                      Consultar / Atualizar SENATRAN (Ivi)
+                    </button>
+                  </div>
+
+                  {snap && (
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 text-[11px]">
+                      <div className="rounded-lg border border-slate-200/80 bg-white/90 p-2.5 dark:border-slate-700 dark:bg-slate-900/80">
+                        <div className="font-semibold text-slate-700 dark:text-slate-200">
+                          Resumo Ivi · Placa {snap.placa || 'N/D'} · RENAVAM {snap.renavam || 'N/D'}
+                        </div>
+                        <p className="mt-1 text-slate-700 leading-relaxed dark:text-slate-300">
+                          {snap.iviAnnotationPtBr}
+                        </p>
+                      </div>
+                      <div className="rounded-lg border border-slate-200/80 bg-white/90 p-2.5 dark:border-slate-700 dark:bg-slate-900/80">
+                        <div className="font-semibold text-slate-700 dark:text-slate-200">
+                          Restrições / Dados do Veículo (SENATRAN Possuidor)
+                        </div>
+                        {snap.restrictionsList && snap.restrictionsList.length > 0 ? (
+                          <ul className="mt-1 list-disc list-inside text-red-700 dark:text-red-300 space-y-0.5">
+                            {snap.restrictionsList.map((item, i) => (
+                              <li key={i}>{item}</li>
+                            ))}
+                          </ul>
+                        ) : (
+                          <p className="mt-1 text-slate-500 dark:text-slate-400">
+                            {snap.apiMessage || 'Nenhuma restrição judicial ou administrativa adicional listada.'}
+                          </p>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  {analyzedProcess.auditTransferNotes && (
+                    <div className="rounded-lg border border-indigo-200 bg-indigo-50/70 p-2.5 text-[11px] text-indigo-950 dark:border-indigo-800/70 dark:bg-indigo-950/50 dark:text-indigo-200">
+                      <div className="font-bold flex flex-wrap items-center justify-between gap-1">
+                        <span>Dados &amp; Anotações Transferidas da Auditoria (Ivi + Auditor)</span>
+                        {analyzedProcess.auditTransferredAt && (
+                          <span className="font-normal text-[10px] opacity-80">
+                            Por {analyzedProcess.auditTransferredBy || 'Auditor'} em{' '}
+                            {formatDateTimeBR(analyzedProcess.auditTransferredAt)}
+                          </span>
+                        )}
+                      </div>
+                      <p className="mt-1 whitespace-pre-line leading-relaxed">
+                        {analyzedProcess.auditTransferNotes}
+                      </p>
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
+
             {/* Process Snapshot at the Selected Timeline Point */}
             <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 space-y-3 text-xs dark:border-slate-700 dark:bg-slate-800/60">
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1717,6 +2064,152 @@ export const LegalModule: React.FC<LegalModuleProps> = ({
           </form>
         </div>
       )}
+      {/* Modal: Consultar SENATRAN / Meus Veículos - Possuidor (InfoSimples) */}
+      {senatranModalProc && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Consultar SENATRAN Possuidor (Ivi)"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4 dark:bg-slate-950/80"
+        >
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              void executeProcessSenatranCheck(senatranModalProc, {
+                placa: senatranPlaca,
+                renavam: senatranRenavam,
+                cnpj: senatranCnpj,
+                queryType: senatranQueryType,
+                loginCpf: senatranLoginCpf,
+                loginSenha: senatranLoginSenha,
+              });
+            }}
+            className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-5 shadow-2xl space-y-3.5 text-xs dark:border-slate-700 dark:bg-slate-900"
+          >
+            <div className="flex items-center justify-between border-b border-slate-100 pb-3 dark:border-slate-800">
+              <div>
+                <h3 className="font-display text-base font-bold text-slate-900 dark:text-slate-100">
+                  Consultar SENATRAN (Ivi) · {senatranModalProc.processNumber}
+                </h3>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                  Verifica <code className="font-mono font-semibold">existe_restricao_judicial_renajud</code> via API InfoSimples (Possuidor Detalhes ou Meus Veículos Completa).
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSenatranModalProc(null)}
+                aria-label="Fechar modal SENATRAN"
+                className="text-slate-400 hover:text-slate-700 p-1 dark:hover:text-slate-200"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div>
+              <label className="block text-[11px] font-semibold text-slate-700 mb-1 dark:text-slate-300">
+                Tipo de Consulta SENATRAN
+              </label>
+              <select
+                value={senatranQueryType}
+                onChange={(e) => {
+                  const v = e.target.value;
+                  setSenatranQueryType(v === 'completa' || v === 'possuidor' ? v : '');
+                }}
+                className="w-full rounded-lg border border-slate-200 px-3 py-2 text-xs font-semibold dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+              >
+                <option value="">Usar padrão configurado na Empresa</option>
+                <option value="completa">SENATRAN / Meus Veículos - Completa</option>
+                <option value="possuidor">SENATRAN / Meus Veículos - Possuidor (Detalhes)</option>
+              </select>
+            </div>
+
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="block text-[11px] font-semibold text-slate-700 mb-1 dark:text-slate-300">
+                  Placa do Veículo
+                </label>
+                <input
+                  type="text"
+                  value={senatranPlaca}
+                  onChange={(e) => setSenatranPlaca(e.target.value.toUpperCase())}
+                  placeholder="Ex: ABC1D23"
+                  className="w-full rounded-lg border border-slate-200 px-3 py-2 font-mono text-xs uppercase dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] font-semibold text-slate-700 mb-1 dark:text-slate-300">
+                  RENAVAM
+                </label>
+                <input
+                  type="text"
+                  value={senatranRenavam}
+                  onChange={(e) => setSenatranRenavam(e.target.value.replace(/\D/g, ''))}
+                  placeholder="Somente dígitos"
+                  className="w-full rounded-lg border border-slate-200 px-3 py-2 font-mono text-xs dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                />
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-[11px] font-semibold text-slate-700 mb-1 dark:text-slate-300">
+                CNPJ do proprietário (opcional · Meus Veículos Completa)
+              </label>
+              <input
+                type="text"
+                value={senatranCnpj}
+                onChange={(e) => setSenatranCnpj(e.target.value)}
+                placeholder="Somente se aplicável"
+                className="w-full rounded-lg border border-slate-200 px-3 py-2 font-mono text-xs dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+              />
+            </div>
+
+            <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 space-y-2 dark:border-slate-700 dark:bg-slate-800/60">
+              <div className="text-[11px] font-semibold text-slate-700 dark:text-slate-200">
+                Credenciais gov.br transitórias (opcional — sobrescreve padrão da empresa apenas nesta chamada)
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <input
+                  type="text"
+                  value={senatranLoginCpf}
+                  onChange={(e) => setSenatranLoginCpf(e.target.value)}
+                  placeholder="CPF gov.br (opcional)"
+                  className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                />
+                <input
+                  type="password"
+                  value={senatranLoginSenha}
+                  onChange={(e) => setSenatranLoginSenha(e.target.value)}
+                  placeholder="Senha gov.br (opcional)"
+                  className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                />
+              </div>
+            </div>
+
+            <div className="flex justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setSenatranModalProc(null)}
+                className="rounded-lg border border-slate-200 px-4 py-2 font-semibold text-slate-700 dark:border-slate-700 dark:text-slate-200"
+              >
+                Cancelar
+              </button>
+              <button
+                type="submit"
+                disabled={senatranCheckBusyId === senatranModalProc.id}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-blue-700 px-4 py-2 font-semibold text-white hover:bg-blue-800 disabled:opacity-50"
+              >
+                {senatranCheckBusyId === senatranModalProc.id ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Car className="w-3.5 h-3.5" />
+                )}
+                Consultar SENATRAN (Ivi)
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
       <EntityAuditModal
         open={Boolean(auditProcess)}
         title={auditProcess ? `Processo · ${auditProcess.processNumber}` : 'Processo'}

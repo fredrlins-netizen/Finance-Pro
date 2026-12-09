@@ -37,6 +37,8 @@ import {
 import { iviDraftCollectionMessage } from '../services/ivi.ts';
 import { dispatchIviSectorNotification } from '../services/internalMessaging.ts';
 import { emitSantanderBoletoForTitle, emitSantanderPixForTitle } from '../services/santander.ts';
+import { phonesMatchBR, sendGotalkMessage, toPlus55UnmaskedPhone } from '../services/gotalk.ts';
+import type { UazapiCredentials, UazapiSendResult } from '../services/uazapi.ts';
 import { getEntityLabel, getEntityTypeAliases, normalizeAuditLogRecord } from '../utils/auditDiff.ts';
 import {
   parseFiniteNumber,
@@ -100,7 +102,46 @@ async function writeTitleAudit(
 
 export function registerFinancialRoutes(
   app: Express,
-  deps: { broadcast: (event: string, payload: unknown) => void }
+  deps: {
+    broadcast: (event: string, payload: unknown) => void;
+    resolveUazapiCredentials?: (opts?: {
+      instanceId?: string | null;
+      unitId?: number | null;
+      groupId?: number | null;
+      moduleId?: string | null;
+    }) => Promise<(UazapiCredentials & { dbId?: number }) | null>;
+    sendUazapiTextWithFallback?: (
+      opts: {
+        instanceId?: string | null;
+        unitId?: number | null;
+        groupId?: number | null;
+        moduleId?: string | null;
+      },
+      phone: string,
+      text: string
+    ) => Promise<UazapiSendResult>;
+    mirrorCommunicationToProspection?: (params: {
+      unitId: number;
+      phone: string;
+      contactName: string;
+      channel: 'whatsapp_gotalk' | 'whatsapp_uazapi' | 'telefone';
+      provider: 'gotalk' | 'uazapi' | 'telefone';
+      threadId?: number | null;
+      direction: 'inbound' | 'outbound';
+      contentType: 'text' | 'audio' | 'image' | 'document' | 'call';
+      body: string;
+      audioTranscript?: string | null;
+      authorName?: string;
+      externalMessageId?: string | null;
+      callId?: string | null;
+      mediaSha256?: string | null;
+      mediaStorageUri?: string | null;
+      mediaMimeType?: string | null;
+      mediaFileName?: string | null;
+      timestamp?: Date;
+      triggerIviAutoSummarize?: boolean;
+    }) => Promise<unknown>;
+  }
 ) {
   const requireFinColl = requireAnyModule('finance', 'collection', 'audit');
 
@@ -2313,12 +2354,16 @@ export function registerFinancialRoutes(
 
   app.post('/api/finance/regua/confirm-batch', requireAuth, requireModule('finance'), async (req: AuthRequest, res) => {
     try {
-      const { stageTag, titleIds, useAiPersonalization, messageOverrides } = (req.body || {}) as {
+      const { stageTag, titleIds, useAiPersonalization, messageOverrides, deliveryChannel } = (req.body || {}) as {
         stageTag: '-15d' | '-5d' | '+7d';
         titleIds: number[];
         useAiPersonalization?: boolean;
         messageOverrides?: Record<string, string>;
+        deliveryChannel?: 'auto' | 'uazapi' | 'gotalk';
       };
+
+      const requestedChannel: 'auto' | 'uazapi' | 'gotalk' =
+        deliveryChannel === 'uazapi' || deliveryChannel === 'gotalk' ? deliveryChannel : 'auto';
 
       if (!['-15d', '-5d', '+7d'].includes(String(stageTag))) {
         return res.status(400).json({ error: 'Estágio da régua inválido.' });
@@ -2335,8 +2380,18 @@ export function registerFinancialRoutes(
       const titles = rawTitles;
       const allClients = await db.select().from(clients);
       const clientMap = new Map(allClients.map((c) => [c.id, c]));
+      const existingThreads = await db.select().from(whatsappThreads);
 
-      const dispatched: Array<{ titleId: number; titleCode: string; clientName: string; provider: string; message: string }> = [];
+      const dispatched: Array<{
+        titleId: number;
+        titleCode: string;
+        clientName: string;
+        provider: string;
+        whatsappDispatched: boolean;
+        whatsappProvider: string;
+        whatsappDetail?: string;
+        message: string;
+      }> = [];
 
       for (const t of titles) {
         const cl = clientMap.get(t.clientId);
@@ -2374,22 +2429,130 @@ export function registerFinancialRoutes(
           .set({ reguaStageSent: nextStages, updatedAt: new Date() })
           .where(eq(financialTitles.id, t.id));
 
-        // If client has a WhatsApp thread, log outbound Ivi message for complete omnichannel traceability
-        const [thread] = await db
-          .select()
-          .from(whatsappThreads)
-          .where(eq(whatsappThreads.clientId, t.clientId))
-          .limit(1);
+        const clientPhone = toPlus55UnmaskedPhone(cl?.whatsapp || cl?.phone || '');
+        const clientName = cl?.fullName || t.clientName || 'Cliente';
+
+        // Dispatch real WhatsApp respecting channel isolation (UaZapi vs GoTalk)
+        let waDispatched = false;
+        let waProviderUsed: 'uazapi' | 'gotalk' = requestedChannel === 'gotalk' ? 'gotalk' : 'uazapi';
+        let waExternalId: string | null = null;
+        let waDetail = 'Cliente sem telefone válido para disparo externo.';
+        let uazapiInstanceUsed: string | null = null;
+
+        if (clientPhone.replace(/\D/g, '').length >= 10) {
+          if (requestedChannel === 'gotalk') {
+            const gt = await sendGotalkMessage(clientPhone, messageText, { contactName: clientName });
+            waDispatched = gt.dispatched;
+            waProviderUsed = 'gotalk';
+            waExternalId = gt.externalMessageId || null;
+            waDetail = gt.detail || (gt.dispatched ? 'Enviado via GoTalk.' : 'Falha GoTalk.');
+          } else {
+            if (deps.sendUazapiTextWithFallback) {
+              const uRes = await deps.sendUazapiTextWithFallback(
+                {
+                  unitId: t.unitId || req.activeUnitId || 1,
+                  groupId: req.authUser?.groupId ?? null,
+                  moduleId: 'collection',
+                },
+                clientPhone,
+                messageText
+              );
+              waDispatched = uRes.dispatched;
+              waExternalId = uRes.externalMessageId || null;
+              uazapiInstanceUsed = uRes.instanceIdUsed || null;
+              waDetail = uRes.detail || (uRes.dispatched ? 'Enviado via UaZapi.' : 'UaZapi indisponível.');
+              if (uRes.dispatched) {
+                waProviderUsed = 'uazapi';
+              }
+            }
+            if (!waDispatched && requestedChannel === 'auto') {
+              const gt = await sendGotalkMessage(clientPhone, messageText, { contactName: clientName });
+              if (gt.dispatched) {
+                waDispatched = true;
+                waProviderUsed = 'gotalk';
+                waExternalId = gt.externalMessageId || null;
+                waDetail = gt.detail || 'Enviado via GoTalk (fallback automático).';
+              } else if (gt.detail && waDetail) {
+                waDetail = `${waDetail} | GoTalk: ${gt.detail}`;
+              }
+            }
+          }
+        }
+
+        // Upsert / select provider-matching thread to guarantee zero cross-provider contamination
+        let thread = existingThreads.find(
+          (th) =>
+            th.provider === waProviderUsed &&
+            (th.clientId === t.clientId || (clientPhone && phonesMatchBR(th.contactPhone, clientPhone)))
+        );
+
+        if (!thread && clientPhone.replace(/\D/g, '').length >= 8) {
+          const [createdThread] = await db
+            .insert(whatsappThreads)
+            .values({
+              clientId: t.clientId,
+              unitId: t.unitId || 1,
+              contactName: clientName,
+              contactPhone: clientPhone,
+              provider: waProviderUsed,
+              uazapiInstanceId: waProviderUsed === 'uazapi' ? uazapiInstanceUsed : null,
+              operatorName: req.authUser?.name || 'Ivi IA',
+              assignedOperatorId: req.authUser?.id ?? null,
+              lastMessagePreview: `[Régua Ivi ${stageTag}] ${messageText}`.slice(0, 120),
+              updatedAt: new Date(),
+            })
+            .returning();
+          thread = createdThread;
+          existingThreads.push(createdThread);
+        } else if (thread) {
+          await db
+            .update(whatsappThreads)
+            .set({
+              lastMessagePreview: `[Régua Ivi ${stageTag}] ${messageText}`.slice(0, 120),
+              uazapiInstanceId:
+                waProviderUsed === 'uazapi' && uazapiInstanceUsed ? uazapiInstanceUsed : thread.uazapiInstanceId,
+              updatedAt: new Date(),
+            })
+            .where(eq(whatsappThreads.id, thread.id));
+        }
+
         if (thread) {
-          await db.insert(whatsappMessages).values({
-            threadId: thread.id,
-            direction: 'outbound',
-            contentType: 'text',
-            body: `[Régua Ivi ${stageTag}] ${messageText}`,
-            senderName: 'Ivi IA · Régua Automática',
-            operatorName: req.authUser?.name || 'Sistema',
-            department: 'Financeiro',
-          });
+          const [insertedMsg] = await db
+            .insert(whatsappMessages)
+            .values({
+              threadId: thread.id,
+              externalMessageId: waExternalId,
+              direction: 'outbound',
+              contentType: 'text',
+              body: `[Régua Ivi ${stageTag}] ${messageText}`,
+              deliveryProvider: waProviderUsed,
+              deliveryStatus: waDispatched ? 'sent' : 'queued',
+              deliveryDetail: waDetail,
+              ackStatus: waDispatched ? 1 : null,
+              senderName: 'Ivi IA · Régua Automática',
+              operatorName: req.authUser?.name || 'Sistema',
+              department: 'Financeiro',
+            })
+            .returning();
+
+          deps.broadcast('whatsapp:message', insertedMsg);
+
+          if (deps.mirrorCommunicationToProspection && clientPhone) {
+            await deps.mirrorCommunicationToProspection({
+              unitId: t.unitId || 1,
+              phone: clientPhone,
+              contactName: clientName,
+              channel: waProviderUsed === 'uazapi' ? 'whatsapp_uazapi' : 'whatsapp_gotalk',
+              provider: waProviderUsed,
+              threadId: thread.id,
+              direction: 'outbound',
+              contentType: 'text',
+              body: `[Régua Ivi ${stageTag}] ${messageText}`,
+              authorName: 'Ivi IA · Régua Automática',
+              externalMessageId: waExternalId || `regua-msg-${insertedMsg.id}`,
+              triggerIviAutoSummarize: false,
+            });
+          }
         }
 
         await writeTitleAudit(
@@ -2399,6 +2562,7 @@ export function registerFinancialRoutes(
           t.id,
           [
             { field: 'Régua Ivi Estágio', from: (t.reguaStageSent || []).join(', ') || '—', to: stageTag },
+            { field: 'Canal WhatsApp', from: '—', to: `${waProviderUsed.toUpperCase()} (${waDispatched ? 'Enviado' : 'Fila local'})` },
             { field: 'Mensagem', from: '—', to: messageText.slice(0, 140) },
           ],
           t.unitId
@@ -2407,8 +2571,11 @@ export function registerFinancialRoutes(
         dispatched.push({
           titleId: t.id,
           titleCode: t.titleCode,
-          clientName: cl?.fullName || t.clientName || 'Cliente',
-          provider: providerUsed,
+          clientName,
+          provider: `${providerUsed} · ${waProviderUsed.toUpperCase()}${waDispatched ? '' : ' (fila)'}`,
+          whatsappDispatched: waDispatched,
+          whatsappProvider: waProviderUsed,
+          whatsappDetail: waDetail,
           message: messageText,
         });
       }
@@ -2416,6 +2583,7 @@ export function registerFinancialRoutes(
       res.json({
         dispatchedCount: dispatched.length,
         stageTag,
+        deliveryChannel: requestedChannel,
         dispatched,
       });
     } catch (error) {

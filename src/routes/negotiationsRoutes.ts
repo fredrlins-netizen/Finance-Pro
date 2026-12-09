@@ -53,6 +53,7 @@ import {
   sendUazapiMedia,
   sendUazapiText,
   type UazapiCredentials,
+  type UazapiSendResult,
 } from '../services/uazapi.js';
 import {
   putBucketObject,
@@ -68,6 +69,32 @@ export interface NegotiationsRoutesDeps {
     groupId?: number | null;
     moduleId?: string | null;
   }) => Promise<(UazapiCredentials & { dbId?: number }) | null>;
+  sendUazapiTextWithFallback?: (
+    opts: {
+      instanceId?: string | null;
+      unitId?: number | null;
+      groupId?: number | null;
+      moduleId?: string | null;
+    },
+    phone: string,
+    text: string
+  ) => Promise<UazapiSendResult>;
+  sendUazapiMediaWithFallback?: (
+    opts: {
+      instanceId?: string | null;
+      unitId?: number | null;
+      groupId?: number | null;
+      moduleId?: string | null;
+    },
+    params: {
+      phone: string;
+      type: 'image' | 'video' | 'document' | 'audio' | 'ptt' | 'sticker';
+      file: string;
+      caption?: string;
+      fileName?: string;
+      mimeType?: string;
+    }
+  ) => Promise<UazapiSendResult>;
   mirrorCommunicationToProspection?: (params: {
     unitId: number;
     phone: string;
@@ -2117,22 +2144,27 @@ export function registerNegotiationsRoutes(app: Express, deps: NegotiationsRoute
       let delivery: { dispatched: boolean; provider: string; externalMessageId?: string | null; detail?: string } | null = null;
 
       if (provider === 'uazapi') {
-        const creds = deps.resolveUazapiCredentials
-          ? await deps.resolveUazapiCredentials({
-              instanceId: uazapiInstanceId || thread.uazapiInstanceId,
-              unitId: neg.unitId || req.activeUnitId || 1,
-              groupId: req.authUser?.groupId ?? null,
-              moduleId: 'negotiations',
-            })
-          : null;
-        if (!creds?.token) {
-          delivery = {
-            dispatched: false,
-            provider: 'uazapi_unconfigured',
-            detail: 'Nenhuma instância UaZapi conectada para esta unidade — mensagem registrada no histórico local.',
-          };
+        const uazapiOpts = {
+          instanceId: uazapiInstanceId || thread.uazapiInstanceId,
+          unitId: neg.unitId || req.activeUnitId || 1,
+          groupId: req.authUser?.groupId ?? null,
+          moduleId: 'negotiations',
+        };
+        if (deps.sendUazapiTextWithFallback) {
+          delivery = await deps.sendUazapiTextWithFallback(uazapiOpts, targetPhone, messageText);
         } else {
-          delivery = await sendUazapiText(creds, targetPhone, messageText);
+          const creds = deps.resolveUazapiCredentials
+            ? await deps.resolveUazapiCredentials(uazapiOpts)
+            : null;
+          if (!creds?.token) {
+            delivery = {
+              dispatched: false,
+              provider: 'uazapi_unconfigured',
+              detail: 'Nenhuma instância UaZapi conectada para esta unidade — mensagem registrada no histórico local.',
+            };
+          } else {
+            delivery = await sendUazapiText(creds, targetPhone, messageText);
+          }
         }
       } else {
         const resolvedChannelId = await resolveGotalkChannelExternalId(channelDbId || thread.channelDbId);
@@ -2333,29 +2365,35 @@ export function registerNegotiationsRoutes(app: Express, deps: NegotiationsRoute
 
         let delivery: { dispatched: boolean; provider: string; externalMessageId?: string | null; detail?: string } | null = null;
         if (provider === 'uazapi') {
-          const creds = deps.resolveUazapiCredentials
-            ? await deps.resolveUazapiCredentials({
-                instanceId: req.body?.uazapiInstanceId || thread.uazapiInstanceId,
-                unitId: neg.unitId || req.activeUnitId || 1,
-                groupId: req.authUser?.groupId ?? null,
-                moduleId: 'negotiations',
-              })
-            : null;
-          if (!creds?.token) {
-            delivery = {
-              dispatched: false,
-              provider: 'uazapi_unconfigured',
-              detail: 'Instância UaZapi indisponível — arquivo salvo no cofre e registrado no histórico.',
-            };
+          const uazapiOpts = {
+            instanceId: req.body?.uazapiInstanceId || thread.uazapiInstanceId,
+            unitId: neg.unitId || req.activeUnitId || 1,
+            groupId: req.authUser?.groupId ?? null,
+            moduleId: 'negotiations',
+          };
+          const mediaParams = {
+            phone: targetPhone,
+            type: contentType,
+            file: dataUri,
+            caption: caption || undefined,
+            fileName: safeFileName,
+            mimeType: file.mimetype,
+          };
+          if (deps.sendUazapiMediaWithFallback) {
+            delivery = await deps.sendUazapiMediaWithFallback(uazapiOpts, mediaParams);
           } else {
-            delivery = await sendUazapiMedia(creds, {
-              phone: targetPhone,
-              type: contentType,
-              file: dataUri,
-              caption: caption || undefined,
-              fileName: safeFileName,
-              mimeType: file.mimetype,
-            });
+            const creds = deps.resolveUazapiCredentials
+              ? await deps.resolveUazapiCredentials(uazapiOpts)
+              : null;
+            if (!creds?.token) {
+              delivery = {
+                dispatched: false,
+                provider: 'uazapi_unconfigured',
+                detail: 'Instância UaZapi indisponível — arquivo salvo no cofre e registrado no histórico.',
+              };
+            } else {
+              delivery = await sendUazapiMedia(creds, mediaParams);
+            }
           }
         } else {
           const resolvedChannelId = await resolveGotalkChannelExternalId(

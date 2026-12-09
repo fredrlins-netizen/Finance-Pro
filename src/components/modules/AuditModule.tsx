@@ -4,6 +4,7 @@ import {
   ArrowUpRight,
   Banknote,
   Bot,
+  Car,
   CheckCircle2,
   ClipboardCheck,
   Database,
@@ -16,7 +17,9 @@ import {
   RefreshCw,
   RotateCcw,
   Save,
+  Scale,
   Search,
+  Send,
   ShieldAlert,
   User,
   X,
@@ -83,6 +86,22 @@ const STATUS_DISPLAY: Record<string, { label: string; tone: string }> = {
   em_andamento: { label: 'Em Andamento', tone: 'text-emerald-700 dark:text-emerald-300' },
   concluido: { label: 'Concluída', tone: 'text-emerald-700 dark:text-emerald-300' },
 };
+
+function hasVeiculoInDadosCliente(adm: Admission, client?: Client | null): boolean {
+  const dadosClienteText = [
+    adm.protocolCode,
+    adm.modality || adm.debtType,
+    client?.fullName || '',
+    adm.bankName,
+    adm.contractNumber,
+  ]
+    .filter(Boolean)
+    .join(' ')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase();
+  return /veiculo/.test(dadosClienteText);
+}
 
 export const AuditModule: React.FC<AuditModuleProps> = ({
   units,
@@ -160,6 +179,17 @@ export const AuditModule: React.FC<AuditModuleProps> = ({
   const [inlineNoteText, setInlineNoteText] = useState('');
   const [inlineNoteSaving, setInlineNoteSaving] = useState(false);
   const [inlineIviBusyId, setInlineIviBusyId] = useState<number | null>(null);
+  const [senatranBusyId, setSenatranBusyId] = useState<number | null>(null);
+  const [senatranModalAdm, setSenatranModalAdm] = useState<Admission | null>(null);
+  const [senatranPlaca, setSenatranPlaca] = useState('');
+  const [senatranRenavam, setSenatranRenavam] = useState('');
+  const [senatranCnpj, setSenatranCnpj] = useState('');
+  const [senatranQueryType, setSenatranQueryType] = useState<'possuidor' | 'completa' | ''>('');
+  const [senatranLoginCpf, setSenatranLoginCpf] = useState('');
+  const [senatranLoginSenha, setSenatranLoginSenha] = useState('');
+  const [transferModalTarget, setTransferModalTarget] = useState<{ adm: Admission; clientName: string } | null>(null);
+  const [transferCustomNote, setTransferCustomNote] = useState('');
+  const [transferBusy, setTransferBusy] = useState(false);
   const [auditModalTarget, setAuditModalTarget] = useState<{
     title: string;
     entityType: string;
@@ -770,6 +800,112 @@ export const AuditModule: React.FC<AuditModuleProps> = ({
     }
   };
 
+  const executeSenatranCheck = async (
+    adm: Admission,
+    overrides?: {
+      placa?: string;
+      renavam?: string;
+      cnpj?: string;
+      queryType?: 'possuidor' | 'completa' | '';
+      loginCpf?: string;
+      loginSenha?: string;
+    }
+  ) => {
+    setSenatranBusyId(adm.id);
+    setErrorMsg('');
+    setFeedback('');
+    try {
+      const res = await apiFetch<{
+        ok: boolean;
+        admission: Admission;
+        snapshot: {
+          status: string;
+          existe_restricao_judicial_renajud: boolean;
+          iviAnnotationPtBr: string;
+          apiMessage?: string;
+        };
+      }>(`/api/audit/${adm.id}/senatran-check`, {
+        method: 'POST',
+        body: JSON.stringify({
+          placa: overrides?.placa ?? adm.vehiclePlate ?? '',
+          renavam: overrides?.renavam ?? adm.vehicleRenavam ?? '',
+          ...(overrides?.cnpj ? { cnpj: overrides.cnpj } : {}),
+          ...(overrides?.queryType ? { queryType: overrides.queryType } : {}),
+          ...(overrides?.loginCpf ? { loginCpf: overrides.loginCpf } : {}),
+          ...(overrides?.loginSenha ? { loginSenha: overrides.loginSenha } : {}),
+        }),
+      });
+      setSenatranModalAdm(null);
+      setSenatranLoginCpf('');
+      setSenatranLoginSenha('');
+      if (res.snapshot.existe_restricao_judicial_renajud) {
+        setFeedback(
+          `ALERTA SENATRAN/RENAJUD (${adm.protocolCode}): Tag existe_restricao_judicial_renajud = ATIVA! ${res.snapshot.iviAnnotationPtBr}`
+        );
+      } else if (res.snapshot.status === 'sem_restricao') {
+        setFeedback(
+          `SENATRAN (${adm.protocolCode}): Veículo consultado sem restrição judicial RENAJUD.`
+        );
+      } else {
+        setFeedback(res.snapshot.iviAnnotationPtBr || res.snapshot.apiMessage || 'Consulta SENATRAN registrada.');
+      }
+      await Promise.all([
+        loadList(),
+        activeAdmission?.id === adm.id ? loadActiveContext(adm.id) : Promise.resolve(),
+      ]);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Erro ao consultar InfoSimples SENATRAN.');
+    } finally {
+      setSenatranBusyId(null);
+    }
+  };
+
+  const openSenatranPromptOrRun = (adm: Admission, forceModal = false) => {
+    if (!forceModal && adm.vehiclePlate?.trim() && adm.vehicleRenavam?.trim()) {
+      void executeSenatranCheck(adm);
+      return;
+    }
+    setSenatranPlaca(adm.vehiclePlate || '');
+    setSenatranRenavam(adm.vehicleRenavam || '');
+    setSenatranCnpj('');
+    setSenatranQueryType('');
+    setSenatranLoginCpf('');
+    setSenatranLoginSenha('');
+    setSenatranModalAdm(adm);
+  };
+
+  const handleConfirmTransferToLegal = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!transferModalTarget) return;
+    setTransferBusy(true);
+    setErrorMsg('');
+    setFeedback('');
+    try {
+      const res = await apiFetch<{
+        ok: boolean;
+        legalProcess: LegalProcess;
+      }>(`/api/audit/${transferModalTarget.adm.id}/transfer-to-legal`, {
+        method: 'POST',
+        body: JSON.stringify({ customNote: transferCustomNote.trim() }),
+      });
+      setFeedback(
+        `Dados de ${transferModalTarget.clientName}, tag existe_restricao_judicial_renajud e anotações da Ivi transferidos para Jurídico & Escavador (Processo ${res.legalProcess.processNumber}).`
+      );
+      setTransferModalTarget(null);
+      setTransferCustomNote('');
+      await Promise.all([
+        loadList(),
+        activeAdmission?.id === transferModalTarget.adm.id
+          ? loadActiveContext(transferModalTarget.adm.id)
+          : Promise.resolve(),
+      ]);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Erro ao transferir dados para Jurídico & Escavador.');
+    } finally {
+      setTransferBusy(false);
+    }
+  };
+
   // KPIs
   const pendingCount = admissions.filter(
     (a) => a.status === 'aguardando_auditoria' || a.status === 'auditada'
@@ -991,7 +1127,7 @@ export const AuditModule: React.FC<AuditModuleProps> = ({
         {/* Column Header Bar */}
         <div className="hidden md:flex items-center gap-4 px-4 py-2 bg-slate-50 border-b border-slate-200 text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:bg-slate-800/70 dark:border-slate-700 dark:text-slate-400">
           <div className="md:w-60 lg:w-64 shrink-0">Dados do Cliente</div>
-          <div className="md:w-48 lg:w-52 shrink-0 pl-4">Situação, Valor &amp; Status</div>
+          <div className="md:w-60 lg:w-64 shrink-0 pl-4">Situação, Valor &amp; Status</div>
           <div className="flex-1 min-w-0 pl-4">Verificação Checklist Ivi &amp; Considerações</div>
           <div className="w-36 shrink-0 text-right">Auditoria</div>
         </div>
@@ -1089,8 +1225,8 @@ export const AuditModule: React.FC<AuditModuleProps> = ({
                       </div>
                     </button>
 
-                    {/* Container 2 (Estreito ao Lado): Situação, Valor, Devoluções & Aviso "Em análise por {nome}" */}
-                    <div className="md:w-48 lg:w-52 shrink-0 md:border-l md:border-slate-200/80 md:pl-4 flex flex-col justify-between gap-1.5 dark:md:border-slate-700/80">
+                    {/* Container 2 (Esquerda/Centro): Situação, Valor, Status, SENATRAN/RENAJUD (Ivi) & Transferência Jurídico */}
+                    <div className="md:w-60 lg:w-64 shrink-0 md:border-l md:border-slate-200/80 md:pl-4 flex flex-col justify-between gap-2 dark:md:border-slate-700/80">
                       <div>
                         <div className={`text-xs font-semibold ${stDisp.tone}`}>
                           {stDisp.label}
@@ -1108,6 +1244,111 @@ export const AuditModule: React.FC<AuditModuleProps> = ({
                           )}
                         </div>
                       </div>
+
+                      {/* Bloco InfoSimples SENATRAN (Ivi) exibido apenas quando a coluna DADOS DO CLIENTE apresentar a palavra Veiculo */}
+                      {(() => {
+                        const showSenatranIvi = hasVeiculoInDadosCliente(adm, client);
+                        return (
+                          <div className="space-y-1.5">
+                            {showSenatranIvi && (
+                              <>
+                                {adm.senatranRenajudActive ? (
+                                  <div
+                                    role="alert"
+                                    title={
+                                      adm.senatranResultJson?.iviAnnotationPtBr ||
+                                      'Restrição Judicial RENAJUD ativa identificada no SENATRAN'
+                                    }
+                                    className="rounded-lg border-2 border-red-600 bg-red-600 px-2.5 py-1.5 text-white shadow-sm animate-pulse"
+                                  >
+                                    <div className="flex items-center gap-1.5 text-[10px] font-extrabold uppercase tracking-tight">
+                                      <span className="inline-block w-2 h-2 rounded-full bg-white animate-ping shrink-0" />
+                                      <span className="truncate">existe_restricao_judicial_renajud</span>
+                                    </div>
+                                    <div className="mt-0.5 text-[10px] font-semibold text-red-50 leading-tight">
+                                      RESTRIÇÃO JUDICIAL ATIVA · {adm.senatranResultJson?.placa || adm.vehiclePlate || 'Veículo'}
+                                    </div>
+                                  </div>
+                                ) : adm.senatranRenajudStatus === 'sem_restricao' ? (
+                                  <div
+                                    title={adm.senatranResultJson?.iviAnnotationPtBr || ''}
+                                    className="rounded-md border border-emerald-200 bg-emerald-50 px-2 py-1 text-[10px] text-emerald-800 dark:border-emerald-800/70 dark:bg-emerald-950/50 dark:text-emerald-300"
+                                  >
+                                    <div className="font-bold truncate">RENAJUD: Sem restrição judicial</div>
+                                    <div className="font-mono text-[9px] opacity-85 truncate">
+                                      existe_restricao_judicial_renajud: NÃO
+                                    </div>
+                                  </div>
+                                ) : adm.senatranRenajudStatus === 'erro_consulta' ||
+                                  adm.senatranRenajudStatus === 'nao_configurado' ? (
+                                  <div
+                                    title={adm.senatranResultJson?.iviAnnotationPtBr || adm.senatranResultJson?.apiMessage || ''}
+                                    className="rounded-md border border-amber-200 bg-amber-50 px-2 py-1 text-[10px] text-amber-800 dark:border-amber-800/70 dark:bg-amber-950/50 dark:text-amber-300"
+                                  >
+                                    <div className="font-semibold truncate">
+                                      SENATRAN: {adm.senatranRenajudStatus === 'nao_configurado' ? 'Configurar API/gov.br' : 'Pendente / Erro consulta'}
+                                    </div>
+                                  </div>
+                                ) : (
+                                  <div className="text-[10px] text-slate-500 dark:text-slate-400">
+                                    SENATRAN (Ivi): Não consultado
+                                  </div>
+                                )}
+                              </>
+                            )}
+
+                            {adm.legalTransferredAt && (
+                              <div className="text-[10px] font-semibold text-blue-700 dark:text-blue-300 truncate">
+                                Enviado p/ Jurídico · {formatDateTimeBR(adm.legalTransferredAt)}
+                              </div>
+                            )}
+
+                            <div className="flex flex-wrap items-center gap-1">
+                              {showSenatranIvi && (
+                                <>
+                                  <button
+                                    type="button"
+                                    disabled={senatranBusyId === adm.id}
+                                    onClick={() => openSenatranPromptOrRun(adm, false)}
+                                    title="Ivi: Consultar SENATRAN / Meus Veículos (Possuidor ou Completa)"
+                                    className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2 py-1 text-[10px] font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+                                  >
+                                    {senatranBusyId === adm.id ? (
+                                      <Loader2 className="w-3 h-3 animate-spin" />
+                                    ) : (
+                                      <Car className="w-3 h-3" />
+                                    )}
+                                    SENATRAN (Ivi)
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => openSenatranPromptOrRun(adm, true)}
+                                    title="Editar Placa / RENAVAM / Modalidade Completa ou gov.br"
+                                    className="inline-flex items-center justify-center rounded border border-slate-200 bg-white px-1.5 py-1 text-[10px] font-semibold text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800"
+                                  >
+                                    ✎
+                                  </button>
+                                </>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setTransferCustomNote('');
+                                  setTransferModalTarget({
+                                    adm,
+                                    clientName: client?.fullName || `Cliente #${adm.clientId}`,
+                                  });
+                                }}
+                                title="Transferir manualmente dados do cliente e anotações para Jurídico & Escavador"
+                                className="inline-flex items-center gap-1 rounded border border-blue-200 bg-blue-50 px-2 py-1 text-[10px] font-semibold text-blue-800 hover:bg-blue-100 dark:border-blue-800/70 dark:bg-blue-950/60 dark:text-blue-200 dark:hover:bg-blue-900/70"
+                              >
+                                <Scale className="w-3 h-3" />
+                                Transferir Jurídico
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })()}
 
                       {activeReviewer && (
                         <div
@@ -1551,6 +1792,99 @@ export const AuditModule: React.FC<AuditModuleProps> = ({
                     {activeAdmission.auditRejectionReason && (
                       <div className="rounded-lg border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs text-red-900 dark:border-red-800/70 dark:bg-red-950/50 dark:text-red-300">
                         <strong>Última devolução registrada:</strong> {activeAdmission.auditRejectionReason}
+                      </div>
+                    )}
+
+                    {/* Painel Rápido SENATRAN (Ivi) apenas se Dados do Cliente contiver Veiculo + Transferência Manual p/ Jurídico */}
+                    {hasVeiculoInDadosCliente(activeAdmission, activeClient) ? (
+                      <div
+                        className={`rounded-xl border px-3.5 py-2.5 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
+                          activeAdmission.senatranRenajudActive
+                            ? 'border-2 border-red-600 bg-red-600 text-white animate-pulse'
+                            : 'border-slate-200 bg-slate-50/80 text-slate-800 dark:border-slate-700 dark:bg-slate-800/60 dark:text-slate-100'
+                        }`}
+                      >
+                        <div className="min-w-0 space-y-0.5">
+                          <div className="flex flex-wrap items-center gap-2 font-bold">
+                            <Car className="w-4 h-4 shrink-0" />
+                            <span>
+                              {activeAdmission.senatranRenajudActive
+                                ? 'ALERTA SENATRAN: existe_restricao_judicial_renajud ATIVA'
+                                : activeAdmission.senatranRenajudStatus === 'sem_restricao'
+                                ? 'SENATRAN / Meus Veículos: Sem restrição judicial RENAJUD'
+                                : 'SENATRAN / Meus Veículos (Possuidor & Completa · Ivi)'}
+                            </span>
+                            {activeAdmission.vehiclePlate && (
+                              <span className="font-mono text-[11px] opacity-90">
+                                · Placa {activeAdmission.vehiclePlate}
+                              </span>
+                            )}
+                          </div>
+                          <p
+                            className={`text-[11px] leading-snug ${
+                              activeAdmission.senatranRenajudActive
+                                ? 'text-red-50'
+                                : 'text-slate-600 dark:text-slate-300'
+                            }`}
+                          >
+                            {activeAdmission.senatranResultJson?.iviAnnotationPtBr ||
+                              'Clique em Consultar SENATRAN (Ivi) para verificar restrições judiciais RENAJUD diretamente via InfoSimples.'}
+                          </p>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2 shrink-0">
+                          <button
+                            type="button"
+                            disabled={senatranBusyId === activeAdmission.id}
+                            onClick={() => openSenatranPromptOrRun(activeAdmission, true)}
+                            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-[11px] font-semibold whitespace-nowrap ${
+                              activeAdmission.senatranRenajudActive
+                                ? 'bg-white text-red-700 hover:bg-red-50'
+                                : 'border border-slate-300 bg-white text-slate-800 hover:bg-slate-50 dark:border-slate-600 dark:bg-slate-900 dark:text-slate-100'
+                            }`}
+                          >
+                            {senatranBusyId === activeAdmission.id ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            ) : (
+                              <Car className="w-3.5 h-3.5" />
+                            )}
+                            Consultar SENATRAN (Ivi)
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setTransferCustomNote('');
+                              setTransferModalTarget({
+                                adm: activeAdmission,
+                                clientName: activeClient?.fullName || `Cliente #${activeAdmission.clientId}`,
+                              });
+                            }}
+                            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-[11px] font-semibold whitespace-nowrap ${
+                              activeAdmission.senatranRenajudActive
+                                ? 'bg-slate-900 text-white hover:bg-slate-800'
+                                : 'bg-blue-700 text-white hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-500'
+                            }`}
+                          >
+                            <Scale className="w-3.5 h-3.5" />
+                            Transferir p/ Jurídico &amp; Escavador
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="flex justify-end">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setTransferCustomNote('');
+                            setTransferModalTarget({
+                              adm: activeAdmission,
+                              clientName: activeClient?.fullName || `Cliente #${activeAdmission.clientId}`,
+                            });
+                          }}
+                          className="inline-flex items-center gap-1.5 rounded-lg bg-blue-700 px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-blue-800 whitespace-nowrap dark:bg-blue-600 dark:hover:bg-blue-500"
+                        >
+                          <Scale className="w-3.5 h-3.5" />
+                          Transferir p/ Jurídico &amp; Escavador
+                        </button>
                       </div>
                     )}
 
@@ -2107,6 +2441,237 @@ export const AuditModule: React.FC<AuditModuleProps> = ({
               </button>
             </div>
           </div>
+        </div>
+      )}
+
+      {/* Modal Consulta InfoSimples SENATRAN / Meus Veículos (Possuidor & Completa) */}
+      {senatranModalAdm && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-4 dark:bg-slate-950/80"
+        >
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              void executeSenatranCheck(senatranModalAdm, {
+                placa: senatranPlaca,
+                renavam: senatranRenavam,
+                cnpj: senatranCnpj,
+                queryType: senatranQueryType,
+                loginCpf: senatranLoginCpf,
+                loginSenha: senatranLoginSenha,
+              });
+            }}
+            className="w-full max-w-md rounded-xl bg-white p-5 border border-slate-200 shadow-xl space-y-3 text-xs dark:bg-slate-900 dark:border-slate-700"
+          >
+            <div className="flex items-center justify-between border-b border-slate-100 pb-2.5 dark:border-slate-800">
+              <div className="flex items-center gap-2 font-bold text-sm text-slate-900 dark:text-slate-100">
+                <Car className="w-4 h-4" />
+                Consultar SENATRAN (Ivi) · {senatranModalAdm.protocolCode}
+              </div>
+              <button
+                type="button"
+                onClick={() => setSenatranModalAdm(null)}
+                className="text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <p className="text-[11px] text-slate-600 dark:text-slate-300">
+              Verifica <code className="font-mono font-semibold">existe_restricao_judicial_renajud</code> via API InfoSimples (Possuidor Detalhes ou Meus Veículos Completa).
+            </p>
+            <div>
+              <label className="block font-semibold text-slate-700 mb-1 dark:text-slate-200">
+                Tipo de Consulta SENATRAN
+              </label>
+              <select
+                value={senatranQueryType}
+                onChange={(e) => {
+                  const v = e.target.value;
+                  setSenatranQueryType(v === 'completa' || v === 'possuidor' ? v : '');
+                }}
+                className="w-full rounded-lg border border-slate-200 px-3 py-2 text-xs font-semibold dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+              >
+                <option value="">Usar padrão configurado na Empresa</option>
+                <option value="completa">SENATRAN / Meus Veículos - Completa</option>
+                <option value="possuidor">SENATRAN / Meus Veículos - Possuidor (Detalhes)</option>
+              </select>
+            </div>
+            <div className="grid grid-cols-2 gap-2.5">
+              <div>
+                <label className="block font-semibold text-slate-700 mb-1 dark:text-slate-200">Placa *</label>
+                <input
+                  type="text"
+                  required
+                  value={senatranPlaca}
+                  onChange={(e) => setSenatranPlaca(e.target.value.toUpperCase())}
+                  placeholder="ABC1D23"
+                  className="w-full rounded-lg border border-slate-200 px-3 py-2 font-mono uppercase dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                />
+              </div>
+              <div>
+                <label className="block font-semibold text-slate-700 mb-1 dark:text-slate-200">RENAVAM *</label>
+                <input
+                  type="text"
+                  required
+                  value={senatranRenavam}
+                  onChange={(e) => setSenatranRenavam(e.target.value.replace(/\D/g, ''))}
+                  placeholder="00123456789"
+                  className="w-full rounded-lg border border-slate-200 px-3 py-2 font-mono dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                />
+              </div>
+            </div>
+            <div>
+              <label className="block font-semibold text-slate-700 mb-1 dark:text-slate-200">
+                CNPJ do proprietário (opcional · Meus Veículos Completa)
+              </label>
+              <input
+                type="text"
+                value={senatranCnpj}
+                onChange={(e) => setSenatranCnpj(e.target.value)}
+                placeholder="Somente se aplicável"
+                className="w-full rounded-lg border border-slate-200 px-3 py-2 font-mono dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+              />
+            </div>
+            <div className="grid grid-cols-2 gap-2.5 pt-1 border-t border-slate-100 dark:border-slate-800">
+              <div>
+                <label className="block font-semibold text-slate-700 mb-1 dark:text-slate-200">
+                  login_cpf gov.br (opcional)
+                </label>
+                <input
+                  type="text"
+                  value={senatranLoginCpf}
+                  onChange={(e) => setSenatranLoginCpf(e.target.value)}
+                  placeholder="Usar padrão servidor"
+                  className="w-full rounded-lg border border-slate-200 px-3 py-2 font-mono dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                />
+              </div>
+              <div>
+                <label className="block font-semibold text-slate-700 mb-1 dark:text-slate-200">
+                  login_senha gov.br (opcional)
+                </label>
+                <input
+                  type="password"
+                  value={senatranLoginSenha}
+                  onChange={(e) => setSenatranLoginSenha(e.target.value)}
+                  placeholder="Usar padrão servidor"
+                  className="w-full rounded-lg border border-slate-200 px-3 py-2 font-mono dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                />
+              </div>
+            </div>
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setSenatranModalAdm(null)}
+                className="rounded-lg border border-slate-200 px-3.5 py-2 font-semibold text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+              >
+                Cancelar
+              </button>
+              <button
+                type="submit"
+                disabled={senatranBusyId === senatranModalAdm.id}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-4 py-2 font-semibold text-white hover:bg-slate-800 disabled:opacity-50 dark:bg-emerald-600 dark:hover:bg-emerald-500"
+              >
+                {senatranBusyId === senatranModalAdm.id ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Car className="w-3.5 h-3.5" />
+                )}
+                Consultar Agora
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Modal Confirmação Transferência Manual Auditoria -> Jurídico & Escavador */}
+      {transferModalTarget && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-4 dark:bg-slate-950/80"
+        >
+          <form
+            onSubmit={handleConfirmTransferToLegal}
+            className="w-full max-w-lg rounded-xl bg-white p-5 border border-slate-200 shadow-xl space-y-3 text-xs dark:bg-slate-900 dark:border-slate-700"
+          >
+            <div className="flex items-center justify-between border-b border-slate-100 pb-2.5 dark:border-slate-800">
+              <div className="flex items-center gap-2 font-bold text-sm text-blue-800 dark:text-blue-300">
+                <Scale className="w-4 h-4" />
+                Transferir p/ Jurídico &amp; Escavador · {transferModalTarget.adm.protocolCode}
+              </div>
+              <button
+                type="button"
+                onClick={() => setTransferModalTarget(null)}
+                className="text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 space-y-1 text-[11px] dark:border-slate-700 dark:bg-slate-800/70">
+              <div className="font-bold text-slate-900 dark:text-slate-100">
+                {transferModalTarget.clientName} · {transferModalTarget.adm.bankName}
+              </div>
+              {hasVeiculoInDadosCliente(
+                transferModalTarget.adm,
+                clients.find((c) => c.id === transferModalTarget.adm.clientId)
+              ) && (
+                <>
+                  <div className="text-slate-600 dark:text-slate-300">
+                    Veículo: {transferModalTarget.adm.vehiclePlate || 'Sem placa'} · RENAVAM:{' '}
+                    {transferModalTarget.adm.vehicleRenavam || 'N/D'}
+                  </div>
+                  <div
+                    className={`font-bold ${
+                      transferModalTarget.adm.senatranRenajudActive
+                        ? 'text-red-600 dark:text-red-400'
+                        : 'text-slate-700 dark:text-slate-200'
+                    }`}
+                  >
+                    Tag existe_restricao_judicial_renajud:{' '}
+                    {transferModalTarget.adm.senatranRenajudActive
+                      ? 'ATIVA (SIM)'
+                      : transferModalTarget.adm.senatranRenajudStatus === 'sem_restricao'
+                      ? 'NÃO (Sem restrição)'
+                      : 'Não consultada'}
+                  </div>
+                </>
+              )}
+            </div>
+            <p className="text-[11px] text-slate-600 dark:text-slate-300">
+              Serão transferidos os dados do cliente, os achados da Ivi e suas considerações registradas para acompanhamento na coluna <strong>Situação Jurídica &amp; Escavador (Ivi)</strong>.
+            </p>
+            <div>
+              <label className="block font-semibold text-slate-700 mb-1 dark:text-slate-200">
+                Anotação adicional para o Setor Jurídico (opcional)
+              </label>
+              <textarea
+                rows={3}
+                value={transferCustomNote}
+                onChange={(e) => setTransferCustomNote(e.target.value)}
+                placeholder="Ex: Priorizar conferência de bloqueio RENAJUD identificado na auditoria..."
+                className="w-full rounded-lg border border-slate-200 p-2.5 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+              />
+            </div>
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setTransferModalTarget(null)}
+                className="rounded-lg border border-slate-200 px-3.5 py-2 font-semibold text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+              >
+                Cancelar
+              </button>
+              <button
+                type="submit"
+                disabled={transferBusy}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-blue-700 px-4 py-2 font-semibold text-white hover:bg-blue-800 disabled:opacity-50 dark:bg-blue-600 dark:hover:bg-blue-500"
+              >
+                {transferBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Send className="w-3.5 h-3.5" />}
+                {transferBusy ? 'Transferindo...' : 'Confirmar Transferência'}
+              </button>
+            </div>
+          </form>
         </div>
       )}
 
