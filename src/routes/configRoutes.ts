@@ -75,7 +75,7 @@ import {
 } from '../services/productionModeService.ts';
 
 export const DEFAULT_PORTAL_BRANDING: PortalBrandingConfig = {
-  companyName: 'FinancePro Assessoria',
+  companyName: 'INVICTA ASSESSORIA - FINANCE PRO',
   primaryColor: '#0F172A',
   textColor: '#FFFFFF',
   logoDataUrl: '',

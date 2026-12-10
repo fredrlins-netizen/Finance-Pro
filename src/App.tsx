@@ -1090,7 +1090,7 @@ export default function App() {
             {portalBranding?.logoDataUrl ? (
               <img
                 src={portalBranding.logoDataUrl}
-                alt={portalBranding.companyName || 'FinancePro'}
+                alt={portalBranding.companyName || 'INVICTA ASSESSORIA - FINANCE PRO'}
                 referrerPolicy="no-referrer"
                 className="h-8 w-8 rounded-lg object-contain bg-slate-900 dark:bg-slate-800 p-1 shrink-0"
               />
@@ -1101,8 +1101,8 @@ export default function App() {
             )}
             <div className="min-w-0">
               <div className="flex items-center gap-1.5 text-sm font-bold tracking-tight fp-header-text font-display truncate">
-                <span className="truncate max-w-[160px]">
-                  {portalBranding?.companyName?.trim() || 'FinancePro'}
+                <span className="truncate max-w-[200px] sm:max-w-[260px] lg:max-w-[300px]">
+                  {portalBranding?.companyName?.trim() || 'INVICTA ASSESSORIA - FINANCE PRO'}
                 </span>
                 {activeNavMeta && activeModule !== 'home' && (
                   <>

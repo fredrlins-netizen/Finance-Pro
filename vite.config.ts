@@ -14,8 +14,8 @@ export default defineConfig(() => {
         includeAssets: ['icon.svg', 'apple-touch-icon.png', 'pwa-192x192.png', 'pwa-512x512.png'],
         manifest: {
           id: '/',
-          name: 'FinancePro Assessoria',
-          short_name: 'FinancePro',
+          name: 'INVICTA ASSESSORIA - FINANCE PRO',
+          short_name: 'INVICTA FINANCE PRO',
           description: 'CRM Operacional PWA para Assessoria Financeira, Negociação de Dívidas, Auditoria, Jurídico e Cobrança com IA Ivi.',
           theme_color: '#0F172A',
           background_color: '#F8FAFC',
@@ -84,7 +84,7 @@ export default defineConfig(() => {
       },
     },
     server: {
-      allowedHosts: true,
+      allowedHosts: true as const,
       hmr: { path: '/vite-hmr' },
       watch: null,
     },

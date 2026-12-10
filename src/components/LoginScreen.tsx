@@ -115,7 +115,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
   }, [branding]);
 
   const activeBranding = branding || fetchedBranding;
-  const brandName = activeBranding?.companyName?.trim() || 'FinancePro Assessoria';
+  const brandName = activeBranding?.companyName?.trim() || 'INVICTA ASSESSORIA - FINANCE PRO';
   const brandHeadline =
     activeBranding?.marketingHeadline?.trim() ||
     'Gestão Integrada de Passivos, Jurídico e Cobrança';
@@ -196,7 +196,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                     <ShieldCheck className="w-5 h-5" />
                   </div>
                 )}
-                <span className="font-display text-lg font-bold tracking-tight fp-login-left-text truncate">
+                <span className="flex-1 min-w-0 font-display text-[15px] sm:text-base font-bold tracking-tight fp-login-left-text whitespace-normal break-words leading-tight">
                   {brandName}
                 </span>
               </div>

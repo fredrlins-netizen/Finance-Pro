@@ -2526,7 +2526,7 @@ export const ConfigHelpCenterView: React.FC<{
 // 4. PORTAL & IDENTIDADE VISUAL (Seção 2 do Manual)
 // =============================================================================
 const DEFAULT_BRANDING_CLIENT: PortalBrandingConfig = {
-  companyName: 'FinancePro Assessoria',
+  companyName: 'INVICTA ASSESSORIA - FINANCE PRO',
   primaryColor: '#0F172A',
   textColor: '#FFFFFF',
   logoDataUrl: '',

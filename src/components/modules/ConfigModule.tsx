@@ -103,7 +103,7 @@ type ConfigTab =
   | 'sql';
 
 const DEFAULT_PORTAL_BRANDING_FALLBACK: PortalBrandingConfig = {
-  companyName: 'FinancePro Assessoria',
+  companyName: 'INVICTA ASSESSORIA - FINANCE PRO',
   primaryColor: '#0F172A',
   textColor: '#FFFFFF',
   logoDataUrl: '',

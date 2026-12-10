@@ -2,7 +2,7 @@ import type { PortalBrandingConfig } from '../types.ts';
 import { getStoredTheme, subscribeTheme, type ThemeMode } from './theme.tsx';
 
 export const DEFAULT_PORTAL_BRANDING_CLIENT: PortalBrandingConfig = {
-  companyName: 'FinancePro Assessoria',
+  companyName: 'INVICTA ASSESSORIA - FINANCE PRO',
   primaryColor: '#0F172A',
   textColor: '#FFFFFF',
   logoDataUrl: '',
@@ -21,6 +21,41 @@ export const DEFAULT_PORTAL_BRANDING_CLIENT: PortalBrandingConfig = {
   canvasBg: '#F8FAFC',
   canvasBackgroundImageUrl: '',
 };
+
+function applyPortalBrandingDocumentIdentity(branding: PortalBrandingConfig | null): void {
+  if (typeof document === 'undefined') return;
+
+  const companyName = branding?.companyName?.trim() || DEFAULT_PORTAL_BRANDING_CLIENT.companyName;
+  document.title = companyName;
+
+  const openGraphTitle = document.querySelector<HTMLMetaElement>('meta[property="og:title"]');
+  if (openGraphTitle) openGraphTitle.content = companyName;
+
+  const appleTitle = document.querySelector<HTMLMetaElement>('meta[name="apple-mobile-web-app-title"]');
+  if (appleTitle) appleTitle.content = companyName;
+
+  const configuredLogo = String(branding?.logoDataUrl || '').trim();
+  const logoIsAllowed =
+    /^data:image\/(?:png|jpe?g|gif|webp|svg\+xml|x-icon);base64,/i.test(configuredLogo) ||
+    /^https?:\/\//i.test(configuredLogo);
+  const iconHref = logoIsAllowed ? configuredLogo : '/icon.svg';
+
+  let favicon = document.querySelector<HTMLLinkElement>('link[rel="icon"]');
+  if (!favicon) {
+    favicon = document.createElement('link');
+    favicon.rel = 'icon';
+    document.head.appendChild(favicon);
+  }
+  favicon.href = iconHref;
+
+  let appleIcon = document.querySelector<HTMLLinkElement>('link[rel="apple-touch-icon"]');
+  if (!appleIcon) {
+    appleIcon = document.createElement('link');
+    appleIcon.rel = 'apple-touch-icon';
+    document.head.appendChild(appleIcon);
+  }
+  appleIcon.href = logoIsAllowed ? configuredLogo : '/apple-touch-icon.png';
+}
 
 export function normalizeHexColor(raw: string | undefined | null, fallback: string): string {
   const s = String(raw || '').trim().toUpperCase();
@@ -143,6 +178,7 @@ const listeners = new Set<BrandingListener>();
 if (typeof window !== 'undefined' && !themeSubscribed) {
   themeSubscribed = true;
   applyPortalBrandingThemeToDom(null);
+  applyPortalBrandingDocumentIdentity(null);
   subscribeTheme((nextTheme) => {
     applyPortalBrandingThemeToDom(cachedBranding, nextTheme);
   });
@@ -239,6 +275,7 @@ export function getCachedLogoNeedsDarkBackdrop(): boolean {
 
 export function setCachedPortalBranding(branding: PortalBrandingConfig | null): void {
   cachedBranding = branding;
+  applyPortalBrandingDocumentIdentity(branding);
   applyPortalBrandingThemeToDom(branding);
   if (branding?.logoDataUrl) {
     inspectLogoContrast(branding.logoDataUrl);
