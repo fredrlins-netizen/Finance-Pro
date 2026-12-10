@@ -1,0 +1,15 @@
+# Excluir arquivos internos, logs, chaves e documentação do pacote de publicação
+.git/
+.agents/
+generated-artifacts/
+walkthrough.md
+*.log
+*.pem
+*.key
+*.p12
+*.pfx
+*.sqlite
+*.db
+.env
+.env.*
+!.env.example

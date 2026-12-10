@@ -97,6 +97,11 @@ import {
 import { syncClientLegalAndEscavadorStatus } from './src/services/legalSync.ts';
 import { createIviLiveWebSocketServer } from './src/services/iviLiveBridge.ts';
 import {
+  extractClientIp,
+  isIpTemporarilyBanned,
+  securityFirewallMiddleware,
+} from './src/middleware/securityFirewall.ts';
+import {
   type AuthRequest,
   checkUserScheduleWindow,
   getAllowedUnitIds,
@@ -578,6 +583,12 @@ async function startServer() {
   const wsAuthMap = new Map<WebSocket, { authenticated: boolean; userId: number; role: string; allowedUnitIds: number[] }>();
 
   server.on('upgrade', (request, socket, head) => {
+    const clientIp = extractClientIp(request);
+    if (isIpTemporarilyBanned(clientIp)) {
+      socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+      return;
+    }
     const pathname = new URL(request.url || '/', 'http://localhost').pathname;
     if (pathname === '/ws') {
       wss.handleUpgrade(request, socket, head, (ws) => {
@@ -585,6 +596,12 @@ async function startServer() {
       });
     } else if (pathname === '/ws/ivi-live') {
       iviLiveWss.handleUpgrade(request, socket, head);
+    } else if (process.env.NODE_ENV !== 'production' && pathname === '/vite-hmr') {
+      // Handled by Vite HMR server in development
+      return;
+    } else {
+      socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
+      socket.destroy();
     }
   });
 
@@ -657,6 +674,10 @@ async function startServer() {
     res.setHeader('X-Frame-Options', 'SAMEORIGIN');
     res.setHeader('Referrer-Policy', 'no-referrer');
     res.setHeader('Permissions-Policy', 'camera=(), microphone=(self), geolocation=()');
+    res.setHeader('X-Permitted-Cross-Domain-Policies', 'none');
+    res.setHeader('X-DNS-Prefetch-Control', 'off');
+    res.setHeader('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
+    res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
     if (req.secure || req.headers['x-forwarded-proto'] === 'https') {
       res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
     }
@@ -668,6 +689,7 @@ async function startServer() {
     next();
   });
 
+  app.use(securityFirewallMiddleware);
   app.use(express.json({ limit: '15mb' }));
   app.use(autoAuditRequestMiddleware);
 
@@ -13129,7 +13151,7 @@ async function startServer() {
     });
     app.use(vite.middlewares);
   } else {
-    app.use(express.static(distPath));
+    app.use(express.static(distPath, { dotfiles: 'deny', etag: true, lastModified: true }));
     app.get('*', (_req, res) => {
       if (!fs.existsSync(indexHtmlPath)) {
         return res.status(503).send('Application build artifacts not found.');

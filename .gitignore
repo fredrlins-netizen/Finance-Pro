@@ -6,3 +6,13 @@ coverage/
 *.log
 .env*
 !.env.example
+vault_storage/
+generated-artifacts/
+*.pem
+*.key
+*.p12
+*.pfx
+*.crt
+*.sqlite
+*.db
+
