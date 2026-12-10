@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  Archive,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -1992,10 +1993,10 @@ export const DeleteTitleConfirmModal: React.FC<DeleteTitleConfirmModalProps> = (
     setErr('');
     try {
       await apiFetch(`/api/financial-titles/${target.id}`, { method: 'DELETE' });
-      await onDeleted(`Título ${target.documentNumber || target.titleCode} excluído definitivamente.`);
+      await onDeleted(`Título ${target.documentNumber || target.titleCode} arquivado com segurança.`);
       onClose();
     } catch (e) {
-      setErr(e instanceof Error ? e.message : 'Erro ao excluir título.');
+      setErr(e instanceof Error ? e.message : 'Erro ao arquivar título.');
     } finally {
       setBusy(false);
     }
@@ -2004,10 +2005,10 @@ export const DeleteTitleConfirmModal: React.FC<DeleteTitleConfirmModalProps> = (
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4 dark:bg-slate-950/80" onClick={onClose}>
       <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white shadow-2xl overflow-hidden text-xs dark:border-slate-700 dark:bg-slate-900" onClick={(e) => e.stopPropagation()}>
-        <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between bg-red-50 dark:border-slate-700 dark:bg-red-950/50">
-          <div className="flex items-center gap-2 text-red-900 dark:text-red-300">
-            <Trash2 className="w-4 h-4" />
-            <h3 className="font-display text-sm font-bold">Excluir Título Definitivamente</h3>
+        <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between bg-amber-50 dark:border-slate-700 dark:bg-amber-950/50">
+          <div className="flex items-center gap-2 text-amber-900 dark:text-amber-300">
+            <Archive className="w-4 h-4" />
+            <h3 className="font-display text-sm font-bold">Arquivar Título Cancelado</h3>
           </div>
           <button type="button" onClick={onClose}>
             <X className="w-4 h-4 text-slate-400 dark:text-slate-400" />
@@ -2016,15 +2017,15 @@ export const DeleteTitleConfirmModal: React.FC<DeleteTitleConfirmModalProps> = (
         <div className="p-5 space-y-3">
           {err && <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-red-800 dark:border-red-800/70 dark:bg-red-950/50 dark:text-red-300">{err}</div>}
           <p className="text-slate-600 dark:text-slate-300">
-            Deseja excluir permanentemente o título cancelado <strong>{target.documentNumber || target.titleCode}</strong> ({formatBRL(target.amountCents)})? Esta ação não pode ser desfeita.
+            Deseja arquivar o título cancelado <strong>{target.documentNumber || target.titleCode}</strong> ({formatBRL(target.amountCents)})? O título e seu histórico permanecerão armazenados e poderão ser restaurados.
           </p>
         </div>
         <div className="px-5 py-3 border-t border-slate-200 bg-slate-50 flex justify-end gap-2 dark:border-slate-700 dark:bg-slate-800/70">
           <button type="button" onClick={onClose} className="rounded-lg border border-slate-200 bg-white px-4 py-2 font-semibold text-slate-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200">
             Cancelar
           </button>
-          <button type="button" disabled={busy} onClick={handleDelete} className="rounded-lg bg-red-600 px-4 py-2 font-semibold text-white hover:bg-red-700">
-            {busy ? 'Excluindo...' : 'Excluir Definitivamente'}
+          <button type="button" disabled={busy} onClick={handleDelete} className="rounded-lg bg-amber-600 px-4 py-2 font-semibold text-white hover:bg-amber-700">
+            {busy ? 'Arquivando...' : 'Arquivar Título'}
           </button>
         </div>
       </div>

@@ -32,7 +32,7 @@ import type {
   PortalBrandingConfig,
   Unit,
 } from '../../types.ts';
-import { ConfirmDeleteModal } from './CollectionCoordinatorModalViews.tsx';
+import { ConfirmArchiveModal } from './cadastros/CadastrosShared.tsx';
 import { EntityAuditModal } from './cadastros/CadastrosShared.tsx';
 import type { FormsBootstrapPayload } from './forms/types.ts';
 import { FormTemplatesManagerContainer } from './forms/FormTemplatesManagerContainer.tsx';
@@ -265,19 +265,18 @@ export const FormsModule: React.FC<{
     setDeleting(true);
     try {
       await apiFetch(`/api/forms/${deleteTarget.id}`, { method: 'DELETE' });
-      const deletedId = deleteTarget.id;
+      const archivedId = deleteTarget.id;
       setDeleteTarget(null);
       setData((prev) =>
         prev
           ? {
               ...prev,
-              forms: prev.forms.filter((f) => f.id !== deletedId),
-              submissions: prev.submissions.filter((s) => s.formId !== deletedId),
+              forms: prev.forms.map((f) => f.id === archivedId ? { ...f, status: 'arquivado' } : f),
             }
           : prev
       );
-      if (editingForm?.id === deletedId) setEditingForm(null);
-      if (runningForm?.id === deletedId) setRunningForm(null);
+      if (editingForm?.id === archivedId) setEditingForm(null);
+      if (runningForm?.id === archivedId) setRunningForm(null);
       showToast('Formulário excluído.');
     } finally {
       setDeleting(false);
@@ -701,12 +700,12 @@ export const FormsModule: React.FC<{
         </div>
       )}
 
-      <ConfirmDeleteModal
+      <ConfirmArchiveModal
         open={Boolean(deleteTarget)}
-        title="Excluir Formulário"
-        message={
+        title="Arquivar formulário?"
+        description={
           deleteTarget
-            ? `Deseja realmente excluir "${deleteTarget.title}" (${deleteTarget.code}) e todas as suas respostas vinculadas?`
+            ? `"${deleteTarget.title}" (${deleteTarget.code}) ficará indisponível para novos envios. Todas as respostas e vínculos serão preservados.`
             : ''
         }
         busy={deleting}

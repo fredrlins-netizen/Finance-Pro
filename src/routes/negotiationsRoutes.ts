@@ -1505,20 +1505,57 @@ export function registerNegotiationsRoutes(app: Express, deps: NegotiationsRoute
       if (!existing) return res.status(404).json({ error: 'Negociação não encontrada.' });
       if (!isUnitPermitted(req, existing.unitId)) return res.status(403).json({ error: 'Unidade não autorizada.' });
 
-      await db.delete(negotiations).where(eq(negotiations.id, id));
+      const [archived] = await db
+        .update(negotiations)
+        .set({ active: false, updatedAt: new Date() })
+        .where(eq(negotiations.id, id))
+        .returning();
       await db.insert(auditLogs).values({
         userId: req.authUser!.id,
         userName: req.authUser!.name,
-        action: 'NEGOTIATION_DELETED',
+        action: 'NEGOTIATION_ARCHIVED',
         entityType: 'negotiation',
         entityId: String(id),
-        details: { clientName: existing.clientName, bankName: existing.bankName },
+        details: {
+          clientName: existing.clientName,
+          bankName: existing.bankName,
+          changes: [{ field: 'Status', from: 'Ativa', to: 'Arquivada' }],
+        },
         unitId: existing.unitId,
       });
-      broadcast('negotiations_updated', { deletedId: id });
-      res.json({ ok: true, deletedId: id });
+      broadcast('negotiations_updated', { archivedId: id });
+      res.json({ ok: true, negotiation: archived });
     } catch (err) {
-      res.status(500).json({ error: sanitizeErrorMessage(err, 'Falha ao excluir negociação.') });
+      res.status(500).json({ error: sanitizeErrorMessage(err, 'Falha ao arquivar negociação.') });
+    }
+  });
+
+  app.patch('/api/negotiations/:id/restore', requireAuth, requireModule('negotiations'), async (req: AuthRequest, res: Response) => {
+    try {
+      const id = parsePositiveIntId(req.params.id);
+      if (!id) return res.status(400).json({ error: 'ID de negociação inválido.' });
+      const [existing] = await db.select().from(negotiations).where(eq(negotiations.id, id)).limit(1);
+      if (!existing) return res.status(404).json({ error: 'Negociação não encontrada.' });
+      if (!isUnitPermitted(req, existing.unitId)) return res.status(403).json({ error: 'Unidade não autorizada.' });
+      if (existing.active) return res.status(409).json({ error: 'A negociação já está ativa.' });
+      const [restored] = await db
+        .update(negotiations)
+        .set({ active: true, updatedAt: new Date() })
+        .where(eq(negotiations.id, id))
+        .returning();
+      await db.insert(auditLogs).values({
+        userId: req.authUser!.id,
+        userName: req.authUser!.name,
+        action: 'NEGOTIATION_RESTORED',
+        entityType: 'negotiation',
+        entityId: String(id),
+        details: { changes: [{ field: 'Status', from: 'Arquivada', to: 'Ativa' }] },
+        unitId: existing.unitId,
+      });
+      broadcast('negotiations_updated', { restoredId: id });
+      res.json({ ok: true, negotiation: restored });
+    } catch (err) {
+      res.status(500).json({ error: sanitizeErrorMessage(err, 'Falha ao restaurar negociação.') });
     }
   });
 
@@ -2909,9 +2946,9 @@ export function registerNegotiationsRoutes(app: Express, deps: NegotiationsRoute
       if (!existing) return res.status(404).json({ error: 'Meta não encontrada.' });
       if (!isUnitPermitted(req, existing.unitId)) return res.status(403).json({ error: 'Unidade não autorizada.' });
 
-      await db.delete(negotiationGoals).where(eq(negotiationGoals.id, id));
-      broadcast('negotiations_updated', { deletedGoalId: id });
-      res.json({ ok: true });
+      const [archived] = await db.update(negotiationGoals).set({ active: false, updatedAt: new Date() }).where(eq(negotiationGoals.id, id)).returning();
+      broadcast('negotiations_updated', { archivedGoalId: id });
+      res.json({ ok: true, goal: archived });
     } catch (err) {
       res.status(500).json({ error: sanitizeErrorMessage(err, 'Falha ao remover meta.') });
     }
@@ -3080,11 +3117,11 @@ export function registerNegotiationsRoutes(app: Express, deps: NegotiationsRoute
       if (!existing) return res.status(404).json({ error: 'Oportunidade não encontrada.' });
       if (!isUnitPermitted(req, existing.unitId)) return res.status(403).json({ error: 'Unidade não autorizada.' });
 
-      await db.delete(commercialDeals).where(eq(commercialDeals.id, id));
-      broadcast('negotiations_updated', { deletedDealId: id });
-      res.json({ ok: true });
+      const [archived] = await db.update(commercialDeals).set({ active: false, updatedAt: new Date() }).where(eq(commercialDeals.id, id)).returning();
+      broadcast('negotiations_updated', { archivedDealId: id });
+      res.json({ ok: true, deal: archived });
     } catch (err) {
-      res.status(500).json({ error: sanitizeErrorMessage(err, 'Falha ao excluir oportunidade.') });
+      res.status(500).json({ error: sanitizeErrorMessage(err, 'Falha ao arquivar oportunidade.') });
     }
   });
 

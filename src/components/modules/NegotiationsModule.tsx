@@ -24,9 +24,8 @@ import {
   AdmissionDetailModal,
   AuditHistoryModal,
   ClientDetailModal,
-  ConfirmDeleteModal,
 } from './CollectionCoordinatorModalViews.tsx';
-import { EntityAuditModal } from './cadastros/CadastrosShared.tsx';
+import { ConfirmArchiveModal, EntityAuditModal } from './cadastros/CadastrosShared.tsx';
 import type {
   AvailableTitleRow,
   ClientModalContextPayload,
@@ -106,6 +105,7 @@ export const NegotiationsModule: React.FC<{
   const [preselectedTitleForNew, setPreselectedTitleForNew] = useState<AvailableTitleRow | null>(null);
   const [deleteTargetNeg, setDeleteTargetNeg] = useState<Negotiation | null>(null);
   const [deletingNeg, setDeletingNeg] = useState(false);
+  const [actionError, setActionError] = useState('');
 
   // Lazy Client / Admission / History Modal State
   const [clientModalState, setClientModalState] = useState<{
@@ -466,21 +466,35 @@ export const NegotiationsModule: React.FC<{
   const handleConfirmDeleteNeg = async () => {
     if (!deleteTargetNeg) return;
     setDeletingNeg(true);
+    setActionError('');
     try {
       await apiFetch(`/api/negotiations/${deleteTargetNeg.id}`, { method: 'DELETE' });
-      const deletedId = deleteTargetNeg.id;
+      const archivedId = deleteTargetNeg.id;
       setDeleteTargetNeg(null);
-      if (selectedNegotiationId === deletedId) {
-        setSelectedNegotiationId(null);
-      }
       setData((prev) =>
         prev
-          ? { ...prev, negotiations: prev.negotiations.filter((n) => n.id !== deletedId) }
+          ? { ...prev, negotiations: prev.negotiations.map((n) => n.id === archivedId ? { ...n, active: false } : n) }
           : prev
       );
       void loadBootstrap({ force: true, silent: true });
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message : 'Não foi possível arquivar a negociação.');
     } finally {
       setDeletingNeg(false);
+    }
+  };
+
+  const handleRestoreNegotiation = async (negotiation: Negotiation) => {
+    try {
+      await apiFetch(`/api/negotiations/${negotiation.id}/restore`, { method: 'PATCH' });
+      setData((prev) =>
+        prev
+          ? { ...prev, negotiations: prev.negotiations.map((n) => n.id === negotiation.id ? { ...n, active: true } : n) }
+          : prev
+      );
+      void loadBootstrap({ force: true, silent: true });
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message : 'Não foi possível restaurar a negociação.');
     }
   };
 
@@ -640,6 +654,11 @@ export const NegotiationsModule: React.FC<{
       {/* Tab Content Containers */}
       {mainTab === 'negociacoes' && (
         <div className="space-y-5">
+          {actionError && (
+            <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700 dark:border-red-800 dark:bg-red-950/50 dark:text-red-300">
+              {actionError}
+            </div>
+          )}
           <NegotiationsGridContainer
             negotiations={filteredNegotiations}
             banks={banks}
@@ -680,7 +699,8 @@ export const NegotiationsModule: React.FC<{
                 tab: 'dados',
               })
             }
-            onRequestDelete={(neg) => setDeleteTargetNeg(neg)}
+            onRequestDelete={(neg) => { setActionError(''); setDeleteTargetNeg(neg); }}
+            onRestore={handleRestoreNegotiation}
           />
 
           <AvailableTitlesGridContainer
@@ -792,15 +812,16 @@ export const NegotiationsModule: React.FC<{
         onOpenNegAuditModal={(neg) => setAuditNegTarget(neg)}
       />
 
-      <ConfirmDeleteModal
+      <ConfirmArchiveModal
         open={Boolean(deleteTargetNeg)}
-        title="Confirmar Exclusão da Negociação"
-        message={
+        title="Arquivar negociação"
+        description={
           deleteTargetNeg
-            ? `Deseja realmente excluir a negociação do cliente ${deleteTargetNeg.clientName} (${deleteTargetNeg.bankName} · Contrato ${deleteTargetNeg.contractNumber})?`
+            ? `Arquivar a negociação do cliente ${deleteTargetNeg.clientName} (${deleteTargetNeg.bankName} · Contrato ${deleteTargetNeg.contractNumber})? O histórico, contatos e propostas serão preservados.`
             : ''
         }
         busy={deletingNeg}
+        error={actionError}
         onCancel={() => setDeleteTargetNeg(null)}
         onConfirm={handleConfirmDeleteNeg}
       />

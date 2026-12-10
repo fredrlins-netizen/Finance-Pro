@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import {
   ArrowLeft,
+  Archive,
   Ban,
   CalendarPlus,
   Check,
@@ -9,9 +10,9 @@ import {
   History,
   ListChecks,
   Plus,
+  RotateCcw,
   Search,
   Settings,
-  Trash2,
   User,
   X,
 } from 'lucide-react';
@@ -25,7 +26,7 @@ import {
   ScheduleWaitlistItem,
   Unit,
 } from '../../../types.ts';
-import { ConfirmDeleteModal } from '../cadastros/CadastrosShared.tsx';
+import { ConfirmArchiveModal } from '../cadastros/CadastrosShared.tsx';
 import {
   DEFAULT_STATUS_COLORS,
   formatShortDateBR,
@@ -135,12 +136,22 @@ export const BlocksTabView: React.FC<{
     try {
       await apiFetch(`/api/appointments/blocks/${deleteTarget.id}`, { method: 'DELETE' });
       setDeleteTarget(null);
-      onToast('Bloqueio removido da agenda.');
+      onToast('Bloqueio arquivado; seus dados de auditoria foram preservados.');
       await onRefresh();
     } catch (error) {
       setDeleteErr(error instanceof Error ? error.message : 'Falha ao remover bloqueio.');
     } finally {
       setDeleteBusy(false);
+    }
+  };
+
+  const handleRestoreBlock = async (block: ScheduleBlock) => {
+    try {
+      await apiFetch(`/api/appointments/blocks/${block.id}/restore`, { method: 'PATCH' });
+      onToast('Bloqueio restaurado.');
+      await onRefresh();
+    } catch (error) {
+      setDeleteErr(error instanceof Error ? error.message : 'Falha ao restaurar bloqueio.');
     }
   };
 
@@ -361,7 +372,14 @@ export const BlocksTabView: React.FC<{
                         {timeLabel}
                       </td>
                       <td className="py-3 px-4 text-slate-600 dark:text-slate-300">{wDays}</td>
-                      <td className="py-3 px-4 text-slate-800 dark:text-slate-100">{b.reason}</td>
+                      <td className="py-3 px-4 text-slate-800 dark:text-slate-100">
+                        {b.reason}
+                        {b.active === false && (
+                          <span className="ml-2 text-[10px] font-bold uppercase text-amber-700 dark:text-amber-300">
+                            Arquivado
+                          </span>
+                        )}
+                      </td>
                       <td className="py-3 px-4 text-slate-500 dark:text-slate-400">{b.createdBy}</td>
                       <td className="py-3 px-4 text-right whitespace-nowrap">
                         <div className="inline-flex items-center gap-1">
@@ -379,17 +397,28 @@ export const BlocksTabView: React.FC<{
                           >
                             <History className="w-3.5 h-3.5" />
                           </button>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setDeleteErr('');
-                              setDeleteTarget(b);
-                            }}
-                            title="Remover Bloqueio"
-                            className="rounded-md border border-red-200 p-1.5 text-red-600 hover:bg-red-50 dark:border-red-800/70 dark:text-red-400 dark:hover:bg-red-950/60"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
+                          {b.active === false ? (
+                            <button
+                              type="button"
+                              onClick={() => void handleRestoreBlock(b)}
+                              title="Restaurar bloqueio"
+                              className="rounded-md border border-emerald-200 p-1.5 text-emerald-700 hover:bg-emerald-50 dark:border-emerald-800/70 dark:text-emerald-300"
+                            >
+                              <RotateCcw className="w-3.5 h-3.5" />
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setDeleteErr('');
+                                setDeleteTarget(b);
+                              }}
+                              title="Arquivar bloqueio"
+                              className="rounded-md border border-amber-200 p-1.5 text-amber-700 hover:bg-amber-50 dark:border-amber-800/70 dark:text-amber-300"
+                            >
+                              <Archive className="w-3.5 h-3.5" />
+                            </button>
+                          )}
                         </div>
                       </td>
                     </tr>
@@ -401,12 +430,12 @@ export const BlocksTabView: React.FC<{
         </div>
       </div>
 
-      <ConfirmDeleteModal
+      <ConfirmArchiveModal
         open={Boolean(deleteTarget)}
-        title="Remover este bloqueio?"
+        title="Arquivar este bloqueio?"
         description={
           deleteTarget
-            ? `Os horários de ${deleteTarget.collaboratorName || 'Consultor'} (${deleteTarget.reason}) voltarão a ficar disponíveis na agenda.`
+            ? `Arquivar o bloqueio de ${deleteTarget.collaboratorName || 'Consultor'} (${deleteTarget.reason})? O registro permanecerá no histórico.`
             : ''
         }
         busy={deleteBusy}
@@ -580,12 +609,22 @@ export const WaitlistTabView: React.FC<{
     try {
       await apiFetch(`/api/appointments/waitlist/${deleteTarget.id}`, { method: 'DELETE' });
       setDeleteTarget(null);
-      onToast('Registro removido da fila de espera.');
+      onToast('Registro arquivado; o histórico foi preservado.');
       await onRefresh();
     } catch (error) {
       setDeleteErr(error instanceof Error ? error.message : 'Erro ao remover registro.');
     } finally {
       setDeleteBusy(false);
+    }
+  };
+
+  const handleRestoreWaitlistItem = async (item: ScheduleWaitlistItem) => {
+    try {
+      await apiFetch(`/api/appointments/waitlist/${item.id}/restore`, { method: 'PATCH' });
+      onToast('Registro restaurado na fila de espera.');
+      await onRefresh();
+    } catch (error) {
+      setDeleteErr(error instanceof Error ? error.message : 'Erro ao restaurar registro.');
     }
   };
 
@@ -811,17 +850,20 @@ export const WaitlistTabView: React.FC<{
                     </td>
                     <td className="py-3 px-4 font-mono text-slate-700 whitespace-nowrap dark:text-slate-200">
                       {formatShortDateBR(w.desiredDate)} · {w.desiredTime}
+                      {w.active === false && <span className="ml-2 text-[10px] font-bold uppercase text-amber-700 dark:text-amber-300">Arquivado</span>}
                     </td>
                     <td className="py-3 px-4 text-slate-600 max-w-xs truncate dark:text-slate-300">{w.notes || '—'}</td>
                     <td className="py-3 px-4 text-right whitespace-nowrap">
                       <div className="inline-flex items-center gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => onPromoteToAppointment(w)}
-                          className="inline-flex items-center gap-1 rounded-md bg-emerald-600 px-2.5 py-1.5 font-semibold text-white hover:bg-emerald-700"
-                        >
-                          <CalendarPlus className="w-3.5 h-3.5" /> Programar
-                        </button>
+                        {w.active !== false && (
+                          <button
+                            type="button"
+                            onClick={() => onPromoteToAppointment(w)}
+                            className="inline-flex items-center gap-1 rounded-md bg-emerald-600 px-2.5 py-1.5 font-semibold text-white hover:bg-emerald-700"
+                          >
+                            <CalendarPlus className="w-3.5 h-3.5" /> Programar
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={() => onStartEdit(w)}
@@ -838,17 +880,15 @@ export const WaitlistTabView: React.FC<{
                         >
                           <History className="w-3.5 h-3.5" />
                         </button>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setDeleteErr('');
-                            setDeleteTarget(w);
-                          }}
-                          title="Remover da Fila"
-                          className="rounded-md border border-red-200 p-1.5 text-red-600 hover:bg-red-50 dark:border-red-800/70 dark:text-red-400 dark:hover:bg-red-950/60"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
+                        {w.active === false ? (
+                          <button type="button" onClick={() => void handleRestoreWaitlistItem(w)} title="Restaurar na fila" className="rounded-md border border-emerald-200 p-1.5 text-emerald-700 hover:bg-emerald-50 dark:border-emerald-800/70 dark:text-emerald-300">
+                            <RotateCcw className="w-3.5 h-3.5" />
+                          </button>
+                        ) : (
+                          <button type="button" onClick={() => { setDeleteErr(''); setDeleteTarget(w); }} title="Arquivar da fila" className="rounded-md border border-amber-200 p-1.5 text-amber-700 hover:bg-amber-50 dark:border-amber-800/70 dark:text-amber-300">
+                            <Archive className="w-3.5 h-3.5" />
+                          </button>
+                        )}
                       </div>
                     </td>
                   </tr>
@@ -859,12 +899,12 @@ export const WaitlistTabView: React.FC<{
         </div>
       </div>
 
-      <ConfirmDeleteModal
+      <ConfirmArchiveModal
         open={Boolean(deleteTarget)}
-        title="Remover cliente da Fila de Espera?"
+        title="Arquivar cliente da Fila de Espera?"
         description={
           deleteTarget
-            ? `Confirma a remoção de ${deleteTarget.clientName} da fila para "${deleteTarget.serviceName}"?`
+            ? `Arquivar ${deleteTarget.clientName} da fila para "${deleteTarget.serviceName}"? O registro poderá ser restaurado.`
             : ''
         }
         busy={deleteBusy}

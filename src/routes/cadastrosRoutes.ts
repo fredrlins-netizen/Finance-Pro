@@ -560,41 +560,19 @@ export function registerCadastrosRoutes(
         return res.status(403).json({ error: 'Unidade do cliente não autorizada.' });
       }
 
-      const result = await db.transaction(async (tx) => {
-        const [docsCount, admCount, titlesCount, apptsCount, procCount] = await Promise.all([
-          tx.select({ v: count() }).from(documentObjects).where(and(eq(documentObjects.clientId, id), isNull(documentObjects.deletedAt))),
-          tx.select({ v: count() }).from(admissions).where(or(eq(admissions.clientId, id), eq(admissions.assetOwnerId, id))),
-          tx.select({ v: count() }).from(financialTitles).where(eq(financialTitles.clientId, id)),
-          tx.select({ v: count() }).from(appointments).where(eq(appointments.clientId, id)),
-          tx.select({ v: count() }).from(legalProcesses).where(eq(legalProcesses.clientId, id)),
-        ]);
-
-        const deps: string[] = [];
-        if (Number(docsCount[0]?.v || 0) > 0) deps.push(`${docsCount[0].v} documento(s) ativo(s) no bucket`);
-        if (Number(admCount[0]?.v || 0) > 0) deps.push(`${admCount[0].v} ficha(s) de admissão`);
-        if (Number(titlesCount[0]?.v || 0) > 0) deps.push(`${titlesCount[0].v} título(s) financeiro(s)`);
-        if (Number(apptsCount[0]?.v || 0) > 0) deps.push(`${apptsCount[0].v} agendamento(s)`);
-        if (Number(procCount[0]?.v || 0) > 0) deps.push(`${procCount[0].v} processo(s) jurídico(s)`);
-
-        if (deps.length > 0) {
-          return { blocked: deps };
-        }
-
-        await tx.delete(clientAssetLinks).where(or(eq(clientAssetLinks.titularClientId, id), eq(clientAssetLinks.assetOwnerClientId, id)));
-        await tx.delete(clients).where(eq(clients.id, id));
-        return { blocked: null };
-      });
-
-      if (result.blocked) {
-        return res.status(409).json({
-          error: `Exclusão bloqueada: este cliente possui vínculos ativos (${result.blocked.join(', ')}).`,
-        });
-      }
-
-      await logAudit(req, 'CLIENT_DELETE', 'client', id, { fullName: client.fullName, cpfCnpj: client.cpfCnpj }, client.unitId);
-      res.json({ ok: true });
+      const [archived] = await db
+        .update(clients)
+        .set({ status: 'arquivado' })
+        .where(eq(clients.id, id))
+        .returning();
+      await logAudit(req, 'CLIENT_ARCHIVE', 'client', id, {
+        fullName: client.fullName,
+        oldStatus: client.status,
+        newStatus: archived.status,
+      }, client.unitId);
+      res.json({ ok: true, client: archived });
     } catch (error) {
-      res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao excluir cliente.') });
+      res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao arquivar cliente.') });
     }
   });
 
@@ -667,20 +645,15 @@ export function registerCadastrosRoutes(
       const rows = await db.select().from(rolesCatalog).where(eq(rolesCatalog.id, id)).limit(1);
       const role = rows[0];
       if (!role) return res.status(404).json({ error: 'Cargo não encontrado.' });
-      const linked = await db
-        .select({ v: count() })
-        .from(collaborators)
-        .where(or(eq(collaborators.roleId, id), ilike(collaborators.jobTitle, role.name)));
-      if (Number(linked[0]?.v || 0) > 0) {
-        return res.status(409).json({
-          error: `Exclusão bloqueada: existem ${linked[0].v} colaborador(es) vinculado(s) a este cargo.`,
-        });
-      }
-      await db.delete(rolesCatalog).where(eq(rolesCatalog.id, id));
-      await logAudit(req, 'ROLE_DELETE', 'role', id, { name: role.name });
-      res.json({ ok: true });
+      const [archived] = await db
+        .update(rolesCatalog)
+        .set({ active: false })
+        .where(eq(rolesCatalog.id, id))
+        .returning();
+      await logAudit(req, 'ROLE_ARCHIVE', 'role', id, { name: role.name, active: false });
+      res.json({ ok: true, data: archived });
     } catch (error) {
-      res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao excluir cargo.') });
+      res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao arquivar cargo.') });
     }
   });
 
@@ -748,17 +721,15 @@ export function registerCadastrosRoutes(
       const rows = await db.select().from(departments).where(eq(departments.id, id)).limit(1);
       const dept = rows[0];
       if (!dept) return res.status(404).json({ error: 'Departamento não encontrado.' });
-      const linked = await db.select({ v: count() }).from(collaborators).where(eq(collaborators.departmentId, id));
-      if (Number(linked[0]?.v || 0) > 0) {
-        return res.status(409).json({
-          error: `Exclusão bloqueada: existem ${linked[0].v} colaborador(es) lotado(s) neste departamento.`,
-        });
-      }
-      await db.delete(departments).where(eq(departments.id, id));
-      await logAudit(req, 'DEPARTMENT_DELETE', 'department', id, { name: dept.name });
-      res.json({ ok: true });
+      const [archived] = await db
+        .update(departments)
+        .set({ status: 'INATIVO' })
+        .where(eq(departments.id, id))
+        .returning();
+      await logAudit(req, 'DEPARTMENT_ARCHIVE', 'department', id, { name: dept.name, status: archived.status });
+      res.json({ ok: true, data: archived });
     } catch (error) {
-      res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao excluir departamento.') });
+      res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao arquivar departamento.') });
     }
   });
 
@@ -986,28 +957,19 @@ export function registerCadastrosRoutes(
         return res.status(403).json({ error: 'Unidade do colaborador não autorizada.' });
       }
 
-      if (colab.userId) {
-        const [admCnt, apptCnt, blkCnt] = await Promise.all([
-          db.select({ v: count() }).from(admissions).where(eq(admissions.consultantId, colab.userId)),
-          db.select({ v: count() }).from(appointments).where(eq(appointments.consultantId, colab.userId)),
-          db.select({ v: count() }).from(scheduleBlocks).where(eq(scheduleBlocks.consultantId, colab.userId)),
-        ]);
-        const deps: string[] = [];
-        if (Number(admCnt[0]?.v || 0) > 0) deps.push(`${admCnt[0].v} admissão(ões)`);
-        if (Number(apptCnt[0]?.v || 0) > 0) deps.push(`${apptCnt[0].v} agendamento(s)`);
-        if (Number(blkCnt[0]?.v || 0) > 0) deps.push(`${blkCnt[0].v} bloqueio(s) de agenda`);
-        if (deps.length > 0) {
-          return res.status(409).json({
-            error: `Exclusão bloqueada: este colaborador possui vínculos operacionais (${deps.join(', ')}). Inative-o em vez de excluir.`,
-          });
-        }
-      }
-
-      await db.delete(collaborators).where(eq(collaborators.id, id));
-      await logAudit(req, 'COLLABORATOR_DELETE', 'collaborator', id, { name: colab.name }, colab.unitId);
-      res.json({ ok: true });
+      const [archived] = await db
+        .update(collaborators)
+        .set({ active: false, participatesInScheduleQueue: false })
+        .where(eq(collaborators.id, id))
+        .returning();
+      await logAudit(req, 'COLLABORATOR_ARCHIVE', 'collaborator', id, {
+        name: colab.name,
+        active: false,
+        participatesInScheduleQueue: false,
+      }, colab.unitId);
+      res.json({ ok: true, data: archived });
     } catch (error) {
-      res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao excluir colaborador.') });
+      res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao arquivar colaborador.') });
     }
   });
 
@@ -1218,21 +1180,11 @@ export function registerCadastrosRoutes(
       const bank = rows[0];
       if (!bank) return res.status(404).json({ error: 'Banco não encontrado.' });
 
-      const linkedAdms = await db
-        .select({ v: count() })
-        .from(admissions)
-        .where(ilike(admissions.bankName, bank.name));
-      if (Number(linkedAdms[0]?.v || 0) > 0) {
-        return res.status(409).json({
-          error: `Exclusão bloqueada: existem ${linkedAdms[0].v} admissão(ões) utilizando o banco "${bank.name}".`,
-        });
-      }
-
-      await db.delete(banks).where(eq(banks.id, id));
-      await logAudit(req, 'BANK_DELETE', 'bank', id, { name: bank.name });
-      res.json({ ok: true });
+      const [archived] = await db.update(banks).set({ status: 'INATIVO' }).where(eq(banks.id, id)).returning();
+      await logAudit(req, 'BANK_ARCHIVE', 'bank', id, { name: bank.name, status: archived.status });
+      res.json({ ok: true, data: archived });
     } catch (error) {
-      res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao excluir banco.') });
+      res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao arquivar banco.') });
     }
   });
 
@@ -1305,24 +1257,11 @@ export function registerCadastrosRoutes(
       const mod = rows[0];
       if (!mod) return res.status(404).json({ error: 'Modalidade não encontrada.' });
 
-      const [admCnt, srvCnt] = await Promise.all([
-        db.select({ v: count() }).from(admissions).where(ilike(admissions.modality, mod.description)),
-        db.select({ v: count() }).from(bankServices).where(eq(bankServices.modalityId, id)),
-      ]);
-      const deps: string[] = [];
-      if (Number(admCnt[0]?.v || 0) > 0) deps.push(`${admCnt[0].v} admissão(ões)`);
-      if (Number(srvCnt[0]?.v || 0) > 0) deps.push(`${srvCnt[0].v} serviço(s) bancário(s)`);
-      if (deps.length > 0) {
-        return res.status(409).json({
-          error: `Exclusão bloqueada: modalidade vinculada a ${deps.join(' e ')}.`,
-        });
-      }
-
-      await db.delete(modalities).where(eq(modalities.id, id));
-      await logAudit(req, 'MODALITY_DELETE', 'modality', id, { description: mod.description });
-      res.json({ ok: true });
+      const [archived] = await db.update(modalities).set({ active: false }).where(eq(modalities.id, id)).returning();
+      await logAudit(req, 'MODALITY_ARCHIVE', 'modality', id, { description: mod.description, active: false });
+      res.json({ ok: true, data: archived });
     } catch (error) {
-      res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao excluir modalidade.') });
+      res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao arquivar modalidade.') });
     }
   });
 
@@ -1400,7 +1339,7 @@ export function registerCadastrosRoutes(
 
   app.post('/api/cadastros/products', requireAuth, requireAnyModule('cad_produtos', 'config'), async (req: AuthRequest, res) => {
     try {
-      const b = (req.body || {}) as { type?: string; description?: string; unitId?: number | null };
+      const b = (req.body || {}) as { type?: string; description?: string; unitId?: number | null; active?: boolean };
       if (!String(b.description || '').trim()) return res.status(400).json({ error: 'Descrição do produto/serviço é obrigatória.' });
       let unitId: number | null = null;
       if (b.unitId !== undefined && b.unitId !== null && b.unitId !== ('' as unknown)) {
@@ -1413,6 +1352,7 @@ export function registerCadastrosRoutes(
           type: b.type === 'MATERIAL' ? 'MATERIAL' : 'SERVICO',
           description: String(b.description).trim(),
           unitId,
+          active: b.active !== false,
         })
         .returning();
       await logAudit(req, 'PRODUCT_CREATE', 'product', created.id, { type: created.type, description: created.description });
@@ -1426,7 +1366,7 @@ export function registerCadastrosRoutes(
     try {
       const id = parsePositiveIntId(req.params.id);
       if (!id) return res.status(400).json({ error: 'ID do produto inválido.' });
-      const b = (req.body || {}) as { type?: string; description?: string; unitId?: number | null };
+      const b = (req.body || {}) as { type?: string; description?: string; unitId?: number | null; active?: boolean };
       if (!String(b.description || '').trim()) return res.status(400).json({ error: 'Descrição do produto/serviço é obrigatória.' });
       let unitId: number | null = null;
       if (b.unitId !== undefined && b.unitId !== null && b.unitId !== ('' as unknown)) {
@@ -1439,6 +1379,7 @@ export function registerCadastrosRoutes(
           type: b.type === 'MATERIAL' ? 'MATERIAL' : 'SERVICO',
           description: String(b.description).trim(),
           unitId,
+          active: b.active !== false,
         })
         .where(eq(products.id, id))
         .returning();
@@ -1456,11 +1397,11 @@ export function registerCadastrosRoutes(
       if (!id) return res.status(400).json({ error: 'ID do produto inválido.' });
       const rows = await db.select().from(products).where(eq(products.id, id)).limit(1);
       if (!rows[0]) return res.status(404).json({ error: 'Produto não encontrado.' });
-      await db.delete(products).where(eq(products.id, id));
-      await logAudit(req, 'PRODUCT_DELETE', 'product', id, { description: rows[0].description });
-      res.json({ ok: true });
+      const [archived] = await db.update(products).set({ active: false }).where(eq(products.id, id)).returning();
+      await logAudit(req, 'PRODUCT_ARCHIVE', 'product', id, { description: rows[0].description, active: false });
+      res.json({ ok: true, data: archived });
     } catch (error) {
-      res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao excluir produto.') });
+      res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao arquivar produto.') });
     }
   });
 
@@ -1491,6 +1432,7 @@ export function registerCadastrosRoutes(
         description?: string;
         generalNumber?: number;
         isDefault?: boolean;
+        active?: boolean;
         unitNumbering?: Array<{ unitId: number; currentNumber: number }>;
       };
       const sigla = String(b.sigla || '').trim().toUpperCase().slice(0, 10);
@@ -1518,6 +1460,7 @@ export function registerCadastrosRoutes(
             description: String(b.description).trim(),
             generalNumber: Math.max(1, Number(b.generalNumber || 1)),
             isDefault: Boolean(b.isDefault),
+            active: b.active !== false,
           })
           .returning();
 
@@ -1551,6 +1494,7 @@ export function registerCadastrosRoutes(
         description?: string;
         generalNumber?: number;
         isDefault?: boolean;
+        active?: boolean;
         unitNumbering?: Array<{ unitId: number; currentNumber: number }>;
       };
       const sigla = String(b.sigla || '').trim().toUpperCase().slice(0, 10);
@@ -1578,6 +1522,7 @@ export function registerCadastrosRoutes(
             description: String(b.description).trim(),
             generalNumber: Math.max(1, Number(b.generalNumber || 1)),
             isDefault: Boolean(b.isDefault),
+            active: b.active !== false,
           })
           .where(eq(seriesCatalog.id, id))
           .returning();
@@ -1615,18 +1560,15 @@ export function registerCadastrosRoutes(
       const s = rows[0];
       if (!s) return res.status(404).json({ error: 'Série não encontrada.' });
 
-      const linkedAdms = await db.select({ v: count() }).from(admissions).where(eq(admissions.series, s.sigla));
-      if (Number(linkedAdms[0]?.v || 0) > 0) {
-        return res.status(409).json({
-          error: `Exclusão bloqueada: existem ${linkedAdms[0].v} admissão(ões) utilizando a série "${s.sigla}".`,
-        });
-      }
-
-      await db.delete(seriesCatalog).where(eq(seriesCatalog.id, id));
-      await logAudit(req, 'SERIES_DELETE', 'series', id, { sigla: s.sigla });
-      res.json({ ok: true });
+      const [archived] = await db
+        .update(seriesCatalog)
+        .set({ active: false, isDefault: false })
+        .where(eq(seriesCatalog.id, id))
+        .returning();
+      await logAudit(req, 'SERIES_ARCHIVE', 'series', id, { sigla: s.sigla, active: false });
+      res.json({ ok: true, data: archived });
     } catch (error) {
-      res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao excluir série.') });
+      res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao arquivar série.') });
     }
   });
 }

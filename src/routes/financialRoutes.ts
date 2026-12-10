@@ -242,7 +242,7 @@ export function registerFinancialRoutes(
       if (!isUnitPermitted(req, clientRow.unitId)) {
         return res.status(403).json({ error: 'Sem permissão para operar cadastros desta unidade.' });
       }
-      if (clientRow.status === 'suspenso' || clientRow.status === 'cancelado') {
+      if (clientRow.status === 'suspenso' || clientRow.status === 'cancelado' || clientRow.status === 'arquivado') {
         return res.status(403).json({
           error: `Operação bloqueada: ${clientRow.fullName} está com status "${clientRow.status.toUpperCase()}".`,
         });
@@ -413,6 +413,7 @@ export function registerFinancialRoutes(
       if (!id) return res.status(400).json({ error: 'ID de título inválido.' });
       const [existing] = await db.select().from(financialTitles).where(eq(financialTitles.id, id)).limit(1);
       if (!existing) return res.status(404).json({ error: 'Título não encontrado.' });
+      if (existing.archivedAt) return res.status(409).json({ error: 'Restaure o título antes de editá-lo.' });
       if (!isUnitPermitted(req, existing.unitId)) {
         return res.status(403).json({ error: 'Sem permissão para alterar títulos desta unidade.' });
       }
@@ -432,7 +433,7 @@ export function registerFinancialRoutes(
           return res.status(403).json({ error: 'Sem permissão para mover título para esta unidade.' });
         }
       }
-      if (clientRow.status === 'suspenso' || clientRow.status === 'cancelado') {
+      if (clientRow.status === 'suspenso' || clientRow.status === 'cancelado' || clientRow.status === 'arquivado') {
         return res.status(403).json({
           error: `Operação bloqueada: ${clientRow.fullName} está com status "${clientRow.status.toUpperCase()}".`,
         });
@@ -641,20 +642,21 @@ export function registerFinancialRoutes(
     }
   });
 
-  // 4. Excluir título definitivamente (somente CANCELADO e sem liquidações/vínculos pagos)
+  // 4. Arquivar título cancelado sem apagar seu histórico
   app.delete('/api/financial-titles/:id', requireAuth, requireFinColl, async (req: AuthRequest, res) => {
     try {
       const id = parsePositiveIntId(req.params.id);
       if (!id) return res.status(400).json({ error: 'ID de título inválido.' });
       const [existing] = await db.select().from(financialTitles).where(eq(financialTitles.id, id)).limit(1);
       if (!existing) return res.status(404).json({ error: 'Título não encontrado.' });
+      if (existing.archivedAt) return res.status(409).json({ error: 'Este título já está arquivado.' });
       if (!isUnitPermitted(req, existing.unitId)) {
-        return res.status(403).json({ error: 'Sem permissão para excluir títulos desta unidade.' });
+        return res.status(403).json({ error: 'Sem permissão para arquivar títulos desta unidade.' });
       }
 
       if (normStatusUpper(existing.status) !== 'CANCELADO') {
         return res.status(409).json({
-          error: 'Exclusão definitiva permitida somente para títulos com status CANCELADO. Cancele o título antes de excluir.',
+          error: 'Somente títulos CANCELADOS podem ser arquivados. Cancele o título antes de arquivá-lo.',
         });
       }
 
@@ -664,7 +666,7 @@ export function registerFinancialRoutes(
         .where(eq(titleSettlements.titleId, id));
       if (Number(settleCount?.v || 0) > 0) {
         return res.status(409).json({
-          error: 'Este título possui histórico de baixas vinculado e não pode ser excluído permanentemente.',
+          error: 'Este título possui baixas e não pode ser arquivado por esta rotina.',
         });
       }
 
@@ -674,26 +676,52 @@ export function registerFinancialRoutes(
         .where(eq(financialTitles.parentId, id));
       if (Number(childCount?.v || 0) > 0) {
         return res.status(409).json({
-          error: 'Existem parcelas recorrentes vinculadas a este título modelo.',
+          error: 'Existem parcelas recorrentes vinculadas a este título modelo; arquive as parcelas individualmente.',
         });
       }
 
-      await db.transaction(async (tx) => {
-        await tx.delete(collectionCases).where(eq(collectionCases.titleId, id));
-        await tx.delete(financialTitles).where(eq(financialTitles.id, id));
-      });
+      const archivedAt = new Date();
+      const [archived] = await db
+        .update(financialTitles)
+        .set({ archivedAt, updatedAt: archivedAt })
+        .where(eq(financialTitles.id, id))
+        .returning();
       await writeTitleAudit(
         req,
-        'DELETE_TITLE',
+        'ARCHIVE_TITLE',
         existing.scope || 'RECEBER',
         id,
-        [{ field: 'Título Excluído', from: `${existing.documentNumber || existing.titleCode} · ${formatCentsPtBr(existing.amountCents)}`, to: 'REMOVIDO' }],
+        [{ field: 'Arquivamento', from: 'Ativo', to: `Arquivado em ${archivedAt.toLocaleString('pt-BR')}` }],
         existing.unitId
       );
-      res.json({ ok: true });
+      res.json({ ok: true, title: archived });
     } catch (error) {
       console.error('DELETE /api/financial-titles/:id error:', error);
-      res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao excluir título.') });
+      res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao arquivar título.') });
+    }
+  });
+
+  app.post('/api/financial-titles/:id/restore', requireAuth, requireFinColl, async (req: AuthRequest, res) => {
+    try {
+      const id = parsePositiveIntId(req.params.id);
+      if (!id) return res.status(400).json({ error: 'ID de título inválido.' });
+      const [existing] = await db.select().from(financialTitles).where(eq(financialTitles.id, id)).limit(1);
+      if (!existing) return res.status(404).json({ error: 'Título não encontrado.' });
+      if (!isUnitPermitted(req, existing.unitId)) {
+        return res.status(403).json({ error: 'Sem permissão para restaurar títulos desta unidade.' });
+      }
+      if (!existing.archivedAt) return res.status(409).json({ error: 'Este título não está arquivado.' });
+      const [restored] = await db
+        .update(financialTitles)
+        .set({ archivedAt: null, updatedAt: new Date() })
+        .where(eq(financialTitles.id, id))
+        .returning();
+      await writeTitleAudit(req, 'RESTORE_TITLE', existing.scope || 'RECEBER', id, [
+        { field: 'Arquivamento', from: 'Arquivado', to: 'Ativo' },
+      ], existing.unitId);
+      res.json({ ok: true, title: restored });
+    } catch (error) {
+      res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao restaurar título.') });
     }
   });
 
@@ -763,7 +791,7 @@ export function registerFinancialRoutes(
         const firstScope = titles[0].scope || 'RECEBER';
         const firstClientId = titles[0].clientId;
         const [clientRow] = await tx.select().from(clients).where(eq(clients.id, firstClientId)).limit(1);
-        if (clientRow && (clientRow.status === 'suspenso' || clientRow.status === 'cancelado')) {
+        if (clientRow && (clientRow.status === 'suspenso' || clientRow.status === 'cancelado' || clientRow.status === 'arquivado')) {
           throw new ValidationError(`Operação bloqueada: ${clientRow.fullName} está "${clientRow.status.toUpperCase()}".`, 403);
         }
 

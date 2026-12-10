@@ -207,14 +207,19 @@ export function registerTrainingDocsRoutes(app: Express) {
       const existing = existingRows[0];
       if (!existing) return res.status(404).json({ error: 'Módulo não encontrado.' });
 
-      await db.delete(systemModuleDocs).where(eq(systemModuleDocs.id, id));
+      const [archived] = await db
+        .update(systemModuleDocs)
+        .set({ active: false })
+        .where(eq(systemModuleDocs.id, id))
+        .returning();
+      if (!archived) return res.status(404).json({ error: 'Módulo não encontrado.' });
       await db.insert(auditLogs).values({
         userId: req.authUser!.id,
         userName: req.authUser!.name,
         action: 'EXCLUIR_DOC_MODULO',
         entityType: 'system_module_docs',
         entityId: String(id),
-        details: { moduleKey: existing.moduleKey, title: existing.title },
+        details: { moduleKey: existing.moduleKey, title: existing.title, active: false },
         unitId: req.activeUnitId,
       });
 
@@ -369,7 +374,12 @@ export function registerTrainingDocsRoutes(app: Express) {
       const existing = existingRows[0];
       if (!existing) return res.status(404).json({ error: 'Artigo não encontrado.' });
 
-      await db.delete(iviKnowledgeArticles).where(eq(iviKnowledgeArticles.id, id));
+      const [archived] = await db
+        .update(iviKnowledgeArticles)
+        .set({ active: false, updatedAt: new Date() })
+        .where(eq(iviKnowledgeArticles.id, id))
+        .returning();
+      if (!archived) return res.status(404).json({ error: 'Artigo não encontrado.' });
       await db.insert(auditLogs).values({
         userId: req.authUser!.id,
         userName: req.authUser!.name,
@@ -378,6 +388,7 @@ export function registerTrainingDocsRoutes(app: Express) {
         entityId: String(id),
         details: {
           scope: existing.scope,
+          active: false,
           questionPattern: existing.questionPattern,
           answerTemplate: existing.answerTemplate.slice(0, 140),
         },

@@ -77,6 +77,7 @@ export const userGroups = pgTable('user_groups', {
   id: serial('id').primaryKey(),
   name: text('name').notNull().unique(),
   description: text('description').notNull().default(''),
+  active: boolean('active').notNull().default(true),
   modulePermissions: jsonb('module_permissions').$type<Record<string, boolean>>().notNull().default({}),
   fieldPermissions: jsonb('field_permissions').$type<Record<string, Record<string, 'edit' | 'read' | 'hidden'>>>().notNull().default({}),
   documentPermissions: jsonb('document_permissions')
@@ -143,6 +144,7 @@ export const customFields = pgTable('custom_fields', {
   fieldType: text('field_type').notNull().default('text'),
   options: jsonb('options').$type<string[]>().notNull().default([]),
   required: boolean('required').notNull().default(false),
+  active: boolean('active').notNull().default(true),
   createdAt: timestamp('created_at').defaultNow().notNull(),
 });
 
@@ -500,6 +502,7 @@ export const scheduleWaitlist = pgTable('schedule_waitlist', {
   desiredDate: text('desired_date').notNull(), // YYYY-MM-DD
   desiredTime: text('desired_time').notNull().default('08:00'),
   notes: text('notes').notNull().default(''),
+  active: boolean('active').notNull().default(true),
   createdBy: text('created_by').notNull().default('Sistema'),
   createdAt: timestamp('created_at').defaultNow().notNull(),
   updatedAt: timestamp('updated_at').defaultNow().notNull(),
@@ -614,6 +617,7 @@ export const negotiations = pgTable('negotiations', {
   estimatedSavingsCents: bigint('estimated_savings_cents', { mode: 'number' }).notNull().default(0),
   targetDeadline: timestamp('target_deadline').notNull(),
   status: text('status').notNull().default('em_negociacao'), // legacy: 'em_negociacao' | 'proxima_meta' | 'meta_alcancada' | 'prazo_critico' | 'suspensa'
+  active: boolean('active').notNull().default(true),
   negotiationStatus: text('negotiation_status').notNull().default('EM_ANDAMENTO'), // 'ABERTA' | 'EM_ANDAMENTO' | 'ACORDO_FECHADO' | 'ACORDO_QUEBRADO' | 'CANCELADA' | 'ENCERRADA'
   contactsJson: jsonb('contacts_json').$type<NegotiationContactItem[]>().notNull().default([]),
   proposalsJson: jsonb('proposals_json').$type<NegotiationProposalItem[]>().notNull().default([]),
@@ -748,6 +752,7 @@ export const financialTitles = pgTable('financial_titles', {
     .$type<Array<{ titleId: number; documentNumber: string; amountCents: number; date: string }>>()
     .notNull()
     .default([]),
+  archivedAt: timestamp('archived_at'),
   contractNumber: text('contract_number').notNull().default(''),
   updatedAt: timestamp('updated_at').defaultNow().notNull(),
   createdAt: timestamp('created_at').defaultNow().notNull(),
@@ -965,6 +970,7 @@ export const scheduleBlocks = pgTable('schedule_blocks', {
   startAt: timestamp('start_at').notNull(),
   endAt: timestamp('end_at').notNull(),
   reason: text('reason').notNull(),
+  active: boolean('active').notNull().default(true),
   createdBy: text('created_by').notNull().default('Sistema'),
   createdAt: timestamp('created_at').defaultNow().notNull(),
 });
@@ -1081,6 +1087,7 @@ export const products = pgTable('products', {
   type: text('type').notNull().default('SERVICO'), // 'SERVICO' | 'MATERIAL'
   description: text('description').notNull(),
   unitId: integer('unit_id').references(() => measurementUnits.id, { onDelete: 'set null' }),
+  active: boolean('active').notNull().default(true),
   createdAt: timestamp('created_at').defaultNow().notNull(),
 });
 
@@ -1090,6 +1097,7 @@ export const seriesCatalog = pgTable('series_catalog', {
   description: text('description').notNull(),
   generalNumber: integer('general_number').notNull().default(1),
   isDefault: boolean('is_default').notNull().default(false),
+  active: boolean('active').notNull().default(true),
   createdAt: timestamp('created_at').defaultNow().notNull(),
 });
 
@@ -1123,6 +1131,7 @@ export const helpCenterTopics = pgTable('help_center_topics', {
   summary: text('summary').notNull().default(''),
   keywords: jsonb('keywords').$type<string[]>().notNull().default([]),
   htmlContent: text('html_content').notNull().default(''),
+  active: boolean('active').notNull().default(true),
   createdAt: timestamp('created_at').defaultNow().notNull(),
   updatedAt: timestamp('updated_at').defaultNow().notNull(),
 });
@@ -1286,6 +1295,7 @@ export const collectionNotes = pgTable('collection_notes', {
   otherStatusDetail: text('other_status_detail').notNull().default(''),
   nextContactDate: text('next_contact_date').notNull().default(''),
   note: text('note').notNull(),
+  active: boolean('active').notNull().default(true),
   debtSnapshotJson: jsonb('debt_snapshot_json').$type<CollectionDebtSnapshot | null>().default(null),
   attachmentsJson: jsonb('attachments_json').$type<CollectionNoteAttachment[]>().notNull().default([]),
   cancelRequest: jsonb('cancel_request').$type<CollectionCancelRequestInfo | null>().default(null),
@@ -1320,6 +1330,7 @@ export const collectionReports = pgTable('collection_reports', {
   rowsJson: jsonb('rows_json').$type<Array<Record<string, string | number>>>().notNull().default([]),
   chartSeriesJson: jsonb('chart_series_json').$type<CollectionReportChartPoint[]>().notNull().default([]),
   provider: text('provider').notNull().default('gemini'),
+  active: boolean('active').notNull().default(true),
   createdByUserId: integer('created_by_user_id').references(() => users.id),
   createdByName: text('created_by_name').notNull().default('Sistema'),
   unitId: integer('unit_id').references(() => units.id),
@@ -1441,6 +1452,7 @@ export const negotiationGoals = pgTable('negotiation_goals', {
   targetCount: integer('target_count').notNull().default(10),
   targetSavingsCents: bigint('target_savings_cents', { mode: 'number' }).notNull().default(5000000),
   targetValue: text('target_value').notNull().default('50000.00'),
+  active: boolean('active').notNull().default(true),
   createdAt: timestamp('created_at').defaultNow().notNull(),
   updatedAt: timestamp('updated_at').defaultNow().notNull(),
 });
@@ -1457,6 +1469,7 @@ export const commercialDeals = pgTable('commercial_deals', {
   collaboratorName: text('collaborator_name').notNull().default(''),
   unitId: integer('unit_id').references(() => units.id, { onDelete: 'set null' }),
   stage: text('stage').notNull().default('TRIAGEM'), // 'TRIAGEM' | 'PROPOSTA' | 'AGUARDANDO_BANCO' | 'FECHADO' | 'PERDIDO'
+  active: boolean('active').notNull().default(true),
   debtValueCents: bigint('debt_value_cents', { mode: 'number' }).notNull().default(0),
   debtValue: text('debt_value').notNull().default('0.00'),
   proposedValueCents: bigint('proposed_value_cents', { mode: 'number' }),
@@ -1571,6 +1584,7 @@ export const formTemplates = pgTable('form_templates', {
   footer: text('footer').default(''),
   menuIds: jsonb('menu_ids').$type<string[]>().notNull().default([]),
   docxTemplate: text('docx_template'),
+  isActive: boolean('is_active').notNull().default(true),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
 });

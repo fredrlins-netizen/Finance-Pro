@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  Archive,
   Camera,
   Check,
   FileText,
@@ -333,6 +334,92 @@ export const EntityAuditModal: React.FC<{
               </tbody>
             </table>
           )}
+        </div>
+      </div>
+    </div>
+  );
+};
+
+export const EntityAuditAction: React.FC<{
+  entityType: string;
+  entityId: string | number;
+  title: string;
+  className?: string;
+}> = ({ entityType, entityId, title, className }) => {
+  const [open, setOpen] = useState(false);
+  return (
+    <>
+      <button
+        type="button"
+        aria-label={`Abrir auditoria de ${title}`}
+        title="Histórico de alterações"
+        onClick={(event) => {
+          event.stopPropagation();
+          setOpen(true);
+        }}
+        className={
+          className ||
+          'rounded-md p-1.5 text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800'
+        }
+      >
+        <History className="w-3.5 h-3.5" />
+      </button>
+      <EntityAuditModal
+        open={open}
+        title={title}
+        entityType={entityType}
+        entityId={entityId}
+        onClose={() => setOpen(false)}
+      />
+    </>
+  );
+};
+
+export const ConfirmArchiveModal: React.FC<{
+  open: boolean;
+  title: string;
+  description: string;
+  busy?: boolean;
+  error?: string;
+  onCancel: () => void;
+  onConfirm: () => void;
+}> = ({ open, title, description, busy, error, onCancel, onConfirm }) => {
+  if (!open) return null;
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-4 dark:bg-slate-950/80">
+      <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-5 shadow-2xl space-y-4 text-xs dark:border-slate-700 dark:bg-slate-900">
+        <div className="flex items-start gap-3">
+          <div className="h-9 w-9 rounded-xl bg-amber-100 text-amber-800 flex items-center justify-center shrink-0 dark:bg-amber-900/50 dark:text-amber-300">
+            <Archive className="w-5 h-5" />
+          </div>
+          <div className="space-y-1">
+            <h3 className="font-display text-sm font-bold text-slate-900 dark:text-slate-100">{title}</h3>
+            <p className="text-slate-600 leading-relaxed dark:text-slate-300">{description}</p>
+          </div>
+        </div>
+        {error && (
+          <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-red-700 font-medium dark:border-red-800/70 dark:bg-red-950/50 dark:text-red-300">
+            {error}
+          </div>
+        )}
+        <div className="flex justify-end gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
+          <button
+            type="button"
+            disabled={busy}
+            onClick={onCancel}
+            className="rounded-lg border border-slate-200 px-3.5 py-2 font-semibold text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+          >
+            Cancelar
+          </button>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={onConfirm}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-amber-600 px-3.5 py-2 font-semibold text-white hover:bg-amber-700 disabled:opacity-50"
+          >
+            <Archive className="w-3.5 h-3.5" />
+            {busy ? 'Arquivando...' : 'Arquivar'}
+          </button>
         </div>
       </div>
     </div>

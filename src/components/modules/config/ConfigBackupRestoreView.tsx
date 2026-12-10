@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Archive,
   AlertTriangle,
   CalendarClock,
   Check,
@@ -52,7 +53,7 @@ import {
   listDriveFolders,
   uploadBackupToGoogleDrive,
 } from '../../../lib/googleDriveClient.ts';
-import { ConfirmDeleteModal } from '../cadastros/CadastrosShared.tsx';
+import { ConfirmArchiveModal, ConfirmDeleteModal, EntityAuditAction } from '../cadastros/CadastrosShared.tsx';
 
 interface BackupScheduleItem {
   id: number;
@@ -1319,13 +1320,15 @@ export const ConfigBackupRestoreView: React.FC<ConfigBackupRestoreViewProps> = (
                         >
                           <Edit3 className="w-3.5 h-3.5" />
                         </button>
+                        <EntityAuditAction entityType="backup_schedules" entityId={s.id} title={s.name} />
                         <button
                           type="button"
+                          disabled={!s.active}
                           onClick={() => setDeleteSchedTarget(s)}
-                          title="Excluir Agendamento"
-                          className="rounded-md p-1.5 text-red-600 hover:bg-red-50 dark:text-red-400 dark:hover:bg-red-950/60"
+                          title="Arquivar agendamento"
+                          className="rounded-md p-1.5 text-amber-700 hover:bg-amber-50 disabled:opacity-40 dark:text-amber-300 dark:hover:bg-amber-950/60"
                         >
-                          <Trash2 className="w-3.5 h-3.5" />
+                          <Archive className="w-3.5 h-3.5" />
                         </button>
                       </div>
                     </td>
@@ -1932,17 +1935,17 @@ export const ConfigBackupRestoreView: React.FC<ConfigBackupRestoreViewProps> = (
         onConfirm={handleConfirmDeleteDriveFile}
       />
 
-      {/* Modal de Confirmação para Excluir Agendamento */}
-      <ConfirmDeleteModal
+      {/* Modal de Confirmação para Arquivar Agendamento */}
+      <ConfirmArchiveModal
         open={Boolean(deleteSchedTarget)}
-        title={`Excluir Agendamento · ${deleteSchedTarget?.name || ''}`}
-        description="Esta política de agendamento automático de backup será removida da tabela."
+        title={`Arquivar Agendamento · ${deleteSchedTarget?.name || ''}`}
+        description="O agendamento automático será inativado, sem apagar sua configuração ou histórico. Edite-o para reativar."
         onCancel={() => setDeleteSchedTarget(null)}
         onConfirm={async () => {
           if (!deleteSchedTarget) return;
           await apiFetch(`/api/admin/backup/schedules/${deleteSchedTarget.id}`, { method: 'DELETE' });
           setDeleteSchedTarget(null);
-          onToast('Agendamento automático removido.');
+          onToast('Agendamento automático arquivado e inativado.');
           await loadOverview();
         }}
       />

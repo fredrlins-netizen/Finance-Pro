@@ -618,49 +618,28 @@ export function registerConfigRoutes(
     try {
       const unitId = parsePositiveIntId(req.params.id);
       if (!unitId) return res.status(400).json({ error: 'ID de unidade inválido.' });
-      const target = await db.select().from(units).where(eq(units.id, unitId)).limit(1);
-      if (!target[0]) {
-        return res.status(404).json({ error: 'Unidade não localizada.' });
+      const [target] = await db.select().from(units).where(eq(units.id, unitId)).limit(1);
+      if (!target) return res.status(404).json({ error: 'Unidade não localizada.' });
+      const activeCount = await db
+        .select({ v: count() })
+        .from(units)
+        .where(eq(units.active, true));
+      if (target.active && Number(activeCount[0]?.v || 0) <= 1) {
+        return res.status(409).json({ error: 'A última unidade ativa não pode ser arquivada.' });
       }
-
-      const [cCount, aCount, colCount, fCount, lCount, apCount] = await Promise.all([
-        db.select({ v: count() }).from(clients).where(eq(clients.unitId, unitId)),
-        db.select({ v: count() }).from(admissions).where(eq(admissions.unitId, unitId)),
-        db.select({ v: count() }).from(collaborators).where(eq(collaborators.unitId, unitId)),
-        db.select({ v: count() }).from(financialTitles).where(eq(financialTitles.unitId, unitId)),
-        db.select({ v: count() }).from(legalProcesses).where(eq(legalProcesses.unitId, unitId)),
-        db.select({ v: count() }).from(appointments).where(eq(appointments.unitId, unitId)),
-      ]);
-
-      const deps: string[] = [];
-      if (Number(cCount[0]?.v || 0) > 0) deps.push(`${cCount[0].v} cliente(s)`);
-      if (Number(aCount[0]?.v || 0) > 0) deps.push(`${aCount[0].v} ficha(s) de admissão`);
-      if (Number(colCount[0]?.v || 0) > 0) deps.push(`${colCount[0].v} colaborador(es)`);
-      if (Number(fCount[0]?.v || 0) > 0) deps.push(`${fCount[0].v} título(s) financeiro(s)`);
-      if (Number(lCount[0]?.v || 0) > 0) deps.push(`${lCount[0].v} processo(s) jurídico(s)`);
-      if (Number(apCount[0]?.v || 0) > 0) deps.push(`${apCount[0].v} agendamento(s)`);
-
-      if (deps.length > 0) {
-        return res.status(409).json({
-          error: `Exclusão bloqueada por integridade referencial. Vínculos ativos na unidade ${target[0].name}: ${deps.join(', ')}.`,
-          dependencies: deps,
-        });
-      }
-
-      await db.transaction(async (tx) => {
-        await tx.delete(unitWhatsappCredentials).where(eq(unitWhatsappCredentials.unitId, unitId));
-        await tx.delete(seriesUnitNumbering).where(eq(seriesUnitNumbering.unitId, unitId));
-        await tx.delete(units).where(eq(units.id, unitId));
+      const [archived] = await db
+        .update(units)
+        .set({ active: false })
+        .where(eq(units.id, unitId))
+        .returning();
+      await logConfigAudit(req, 'UNIT_ARCHIVED', 'unit', unitId, {
+        code: archived.code,
+        name: archived.name,
+        active: false,
       });
-
-      await logConfigAudit(req, 'UNIT_DELETED', 'unit', unitId, {
-        code: target[0].code,
-        name: target[0].name,
-      });
-
-      res.json({ ok: true });
+      res.json({ ok: true, unit: archived });
     } catch (error) {
-      res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao excluir unidade.') });
+      res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao arquivar unidade.') });
     }
   });
 
@@ -927,19 +906,23 @@ export function registerConfigRoutes(
         }
       }
 
-      await db.delete(unitWhatsappCredentials).where(eq(unitWhatsappCredentials.id, id));
+      const [archived] = await db
+        .update(unitWhatsappCredentials)
+        .set({ active: false, isConnected: false, updatedAt: new Date() })
+        .where(eq(unitWhatsappCredentials.id, id))
+        .returning();
       await logConfigAudit(
         req,
-        'UAZAPI_INSTANCE_DELETED',
+        'UAZAPI_INSTANCE_ARCHIVED',
         'uazapi_instance',
         target.uazapiInstanceId,
-        { label: target.label, unitId: target.unitId, forced: force },
+        { label: target.label, unitId: target.unitId, forced: force, active: false },
         target.unitId
       );
 
-      res.json({ ok: true });
+      res.json({ ok: true, instance: archived });
     } catch (error) {
-      res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao remover instância UaZapi.') });
+      res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao arquivar instância UaZapi.') });
     }
   });
 
@@ -1612,19 +1595,20 @@ export function registerConfigRoutes(
     try {
       const id = parsePositiveIntId(req.params.id);
       if (!id) return res.status(400).json({ error: 'ID de canal inválido.' });
-      const deleted = await db.transaction(async (tx) => {
-        const [exists] = await tx.select({ id: gotalkChannels.id }).from(gotalkChannels).where(eq(gotalkChannels.id, id)).limit(1);
-        if (!exists) return null;
-        await tx.update(whatsappThreads).set({ channelDbId: null }).where(eq(whatsappThreads.channelDbId, id));
-        await tx.update(gotalkHsmTemplates).set({ channelDbId: null }).where(eq(gotalkHsmTemplates.channelDbId, id));
-        const [row] = await tx.delete(gotalkChannels).where(eq(gotalkChannels.id, id)).returning();
-        return row || null;
-      });
-      if (!deleted) return res.status(404).json({ error: 'Canal GoTalk não encontrado.' });
-      await logConfigAudit(req, 'GOTALK_CHANNEL_DELETED', 'gotalk_channel', id, {});
-      res.json({ ok: true });
+      const [archived] = await db
+        .update(gotalkChannels)
+        .set({ isActive: false, updatedAt: new Date() })
+        .where(eq(gotalkChannels.id, id))
+        .returning();
+      if (!archived) return res.status(404).json({ error: 'Canal GoTalk não encontrado.' });
+      await logConfigAudit(req, 'GOTALK_CHANNEL_ARCHIVED', 'gotalk_channel', id, {
+        name: archived.name,
+        phoneNumber: archived.phoneNumber,
+        isActive: false,
+      }, archived.unitId);
+      res.json({ ok: true, channel: archived });
     } catch (error) {
-      res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao remover canal GoTalk.') });
+      res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao arquivar canal GoTalk.') });
     }
   });
 
@@ -1843,6 +1827,7 @@ export function registerConfigRoutes(
         id?: number | null;
         name?: string;
         description?: string;
+        active?: boolean;
         modulePermissions?: Record<string, boolean>;
         fieldPermissions?: Record<string, Record<string, 'edit' | 'read' | 'hidden'>>;
         documentPermissions?: DocumentPermissionGroupMatrix;
@@ -1861,6 +1846,7 @@ export function registerConfigRoutes(
           .set({
             name,
             description: String(body.description || '').trim(),
+            active: body.active !== false,
             ...(body.modulePermissions ? { modulePermissions: body.modulePermissions } : {}),
             ...(body.fieldPermissions ? { fieldPermissions: body.fieldPermissions } : {}),
             ...(body.documentPermissions
@@ -1877,6 +1863,7 @@ export function registerConfigRoutes(
           .values({
             name,
             description: String(body.description || '').trim(),
+            active: body.active !== false,
             modulePermissions: body.modulePermissions || {
               overview: true,
               prospection: true,
@@ -1927,18 +1914,20 @@ export function registerConfigRoutes(
     try {
       const id = parsePositiveIntId(req.params.id);
       if (!id) return res.status(400).json({ error: 'ID de grupo inválido.' });
-      const linkedUsers = await db.select({ v: count() }).from(users).where(eq(users.groupId, id));
-      if (Number(linkedUsers[0]?.v || 0) > 0) {
-        return res.status(409).json({
-          error: `Não é possível excluir: existem ${linkedUsers[0].v} usuário(s) vinculados a este grupo.`,
-        });
-      }
-      const [deleted] = await db.delete(userGroups).where(eq(userGroups.id, id)).returning();
-      if (!deleted) return res.status(404).json({ error: 'Grupo não encontrado.' });
-      await logConfigAudit(req, 'USER_GROUP_DELETED', 'user_group', id, {});
-      res.json({ ok: true });
+      const [archived] = await db
+        .update(userGroups)
+        .set({ active: false })
+        .where(eq(userGroups.id, id))
+        .returning();
+      if (!archived) return res.status(404).json({ error: 'Grupo não encontrado.' });
+      await logConfigAudit(req, 'USER_GROUP_ARCHIVED', 'user_group', id, {
+        name: archived.name,
+        active: false,
+        linkedUsers: (await db.select({ v: count() }).from(users).where(eq(users.groupId, id)))[0]?.v || 0,
+      });
+      res.json({ ok: true, group: archived });
     } catch (error) {
-      res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao excluir grupo.') });
+      res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao arquivar grupo.') });
     }
   });
 
@@ -2474,6 +2463,7 @@ export function registerConfigRoutes(
       const topics = await db
         .select()
         .from(helpCenterTopics)
+        .where(eq(helpCenterTopics.active, true))
         .orderBy(asc(helpCenterTopics.menuPath), asc(helpCenterTopics.title));
       res.json({ topics });
     } catch (error) {
@@ -2517,6 +2507,7 @@ export function registerConfigRoutes(
           summary: String(summary || '').trim(),
           keywords: kwList,
           htmlContent: sanitizeHtmlServer(String(htmlContent || '').trim()),
+          active: true,
         })
         .returning();
 
@@ -2531,12 +2522,13 @@ export function registerConfigRoutes(
     try {
       const id = parsePositiveIntId(req.params.id);
       if (!id) return res.status(400).json({ error: 'ID de tópico inválido.' });
-      const { menuPath, title, summary, keywords, htmlContent } = (req.body || {}) as {
+      const { menuPath, title, summary, keywords, htmlContent, active } = (req.body || {}) as {
         menuPath?: string;
         title?: string;
         summary?: string;
         keywords?: string[] | string;
         htmlContent?: string;
+        active?: boolean;
       };
       if (!menuPath?.trim() || !title?.trim()) {
         return res.status(400).json({ error: 'Caminho do Menu e Título são obrigatórios.' });
@@ -2556,6 +2548,7 @@ export function registerConfigRoutes(
           summary: String(summary || '').trim(),
           keywords: kwList,
           htmlContent: sanitizeHtmlServer(String(htmlContent || '').trim()),
+          active: active !== false,
           updatedAt: new Date(),
         })
         .where(eq(helpCenterTopics.id, id))
@@ -2573,22 +2566,58 @@ export function registerConfigRoutes(
     try {
       const id = parsePositiveIntId(req.params.id);
       if (!id) return res.status(400).json({ error: 'ID de tópico inválido.' });
-      const [deleted] = await db.delete(helpCenterTopics).where(eq(helpCenterTopics.id, id)).returning();
-      if (!deleted) return res.status(404).json({ error: 'Tópico de ajuda não encontrado.' });
-      await logConfigAudit(req, 'HELP_TOPIC_DELETED', 'help_topic', id, {});
-      res.json({ ok: true });
+      const [archived] = await db
+        .update(helpCenterTopics)
+        .set({ active: false, updatedAt: new Date() })
+        .where(eq(helpCenterTopics.id, id))
+        .returning();
+      if (!archived) return res.status(404).json({ error: 'Tópico de ajuda não encontrado.' });
+      await logConfigAudit(req, 'HELP_TOPIC_ARCHIVED', 'help_topic', id, {
+        title: archived.title,
+        active: false,
+      });
+      res.json({ ok: true, topic: archived });
     } catch (error) {
-      res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao excluir tópico de ajuda.') });
+      res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao arquivar tópico de ajuda.') });
     }
   });
 
   app.post('/api/config/help-center/restore-defaults', requireAuth, requireAdmin, async (req: AuthRequest, res) => {
     try {
       const inserted = await db.transaction(async (tx) => {
-        await tx.delete(helpCenterTopics);
-        return tx.insert(helpCenterTopics).values(DEFAULT_HELP_TOPICS).returning();
+        const restored = [];
+        for (const topic of DEFAULT_HELP_TOPICS) {
+          const [existing] = await tx
+            .select()
+            .from(helpCenterTopics)
+            .where(eq(helpCenterTopics.topicKey, topic.topicKey))
+            .limit(1);
+          if (existing) {
+            const [updated] = await tx
+              .update(helpCenterTopics)
+              .set({
+                menuPath: topic.menuPath,
+                title: topic.title,
+                summary: topic.summary,
+                keywords: topic.keywords,
+                htmlContent: topic.htmlContent,
+                active: true,
+                updatedAt: new Date(),
+              })
+              .where(eq(helpCenterTopics.id, existing.id))
+              .returning();
+            restored.push(updated);
+          } else {
+            const [created] = await tx.insert(helpCenterTopics).values({ ...topic, active: true }).returning();
+            restored.push(created);
+          }
+        }
+        return restored;
       });
-      await logConfigAudit(req, 'HELP_CENTER_RESTORED_DEFAULTS', 'help_topic', 'all', { count: inserted.length });
+      await logConfigAudit(req, 'HELP_CENTER_RESTORED_DEFAULTS', 'help_topic', 'defaults', {
+        restoredCount: inserted.length,
+        customTopicsPreserved: true,
+      });
       res.json({ ok: true, topics: inserted });
     } catch (error) {
       res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao restaurar tópicos padrão.') });
@@ -2675,11 +2704,52 @@ export function registerConfigRoutes(
     try {
       const id = parsePositiveIntId(req.params.id);
       if (!id) return res.status(400).json({ error: 'ID de horário inválido.' });
-      const [deleted] = await db.delete(workSchedules).where(eq(workSchedules.id, id)).returning();
-      if (!deleted) return res.status(404).json({ error: 'Regra de horário não encontrada.' });
-      res.json({ ok: true });
+      const [archived] = await db
+        .update(workSchedules)
+        .set({ active: false })
+        .where(eq(workSchedules.id, id))
+        .returning();
+      if (!archived) return res.status(404).json({ error: 'Regra de horário não encontrada.' });
+      res.json({ ok: true, schedule: archived });
     } catch (error) {
-      res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao remover horário.') });
+      res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao arquivar horário.') });
+    }
+  });
+
+  app.post('/api/config/custom-fields', requireAuth, requireAdmin, async (req: AuthRequest, res) => {
+    try {
+      const body = (req.body || {}) as {
+        module?: string;
+        fieldKey?: string;
+        label?: string;
+        fieldType?: string;
+        required?: boolean;
+      };
+      const module = String(body.module || '').trim();
+      const fieldKey = String(body.fieldKey || '').trim();
+      const label = String(body.label || '').trim();
+      if (!module || !fieldKey || !label) {
+        return res.status(400).json({ error: 'Módulo, chave e rótulo do campo são obrigatórios.' });
+      }
+      const [created] = await db
+        .insert(customFields)
+        .values({
+          module,
+          fieldKey,
+          label,
+          fieldType: String(body.fieldType || 'text').trim(),
+          required: Boolean(body.required),
+          active: true,
+        })
+        .returning();
+      await logConfigAudit(req, 'CUSTOM_FIELD_CREATED', 'custom_field', created.id, {
+        module: created.module,
+        fieldKey: created.fieldKey,
+        label: created.label,
+      });
+      res.status(201).json({ ok: true, field: created });
+    } catch (error) {
+      res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao criar campo customizado.') });
     }
   });
 
@@ -2687,12 +2757,13 @@ export function registerConfigRoutes(
     try {
       const id = parsePositiveIntId(req.params.id);
       if (!id) return res.status(400).json({ error: 'ID do campo customizado inválido.' });
-      const { module, fieldKey, label, fieldType, required } = (req.body || {}) as {
+      const { module, fieldKey, label, fieldType, required, active } = (req.body || {}) as {
         module?: string;
         fieldKey?: string;
         label?: string;
         fieldType?: string;
         required?: boolean;
+        active?: boolean;
       };
       if (!String(module || '').trim() || !String(fieldKey || '').trim() || !String(label || '').trim()) {
         return res.status(400).json({ error: 'Módulo, chave e rótulo do campo são obrigatórios.' });
@@ -2705,10 +2776,17 @@ export function registerConfigRoutes(
           label: String(label).trim(),
           fieldType: String(fieldType || 'text').trim(),
           required: Boolean(required),
+          active: active !== false,
         })
         .where(eq(customFields.id, id))
         .returning();
       if (!updated) return res.status(404).json({ error: 'Campo customizado não encontrado.' });
+      await logConfigAudit(req, 'CUSTOM_FIELD_UPDATED', 'custom_field', id, {
+        module: updated.module,
+        fieldKey: updated.fieldKey,
+        label: updated.label,
+        active: updated.active,
+      });
       res.json({ ok: true, field: updated });
     } catch (error) {
       res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao atualizar campo customizado.') });
@@ -2719,11 +2797,21 @@ export function registerConfigRoutes(
     try {
       const id = parsePositiveIntId(req.params.id);
       if (!id) return res.status(400).json({ error: 'ID do campo customizado inválido.' });
-      const [deleted] = await db.delete(customFields).where(eq(customFields.id, id)).returning();
-      if (!deleted) return res.status(404).json({ error: 'Campo customizado não encontrado.' });
-      res.json({ ok: true });
+      const [archived] = await db
+        .update(customFields)
+        .set({ active: false })
+        .where(eq(customFields.id, id))
+        .returning();
+      if (!archived) return res.status(404).json({ error: 'Campo customizado não encontrado.' });
+      await logConfigAudit(req, 'CUSTOM_FIELD_ARCHIVED', 'custom_field', id, {
+        module: archived.module,
+        fieldKey: archived.fieldKey,
+        label: archived.label,
+        active: false,
+      });
+      res.json({ ok: true, field: archived });
     } catch (error) {
-      res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao excluir campo customizado.') });
+      res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao arquivar campo customizado.') });
     }
   });
 
@@ -2755,17 +2843,20 @@ export function registerConfigRoutes(
     try {
       const id = parsePositiveIntId(req.params.id);
       if (!id) return res.status(400).json({ error: 'ID de categoria inválido.' });
-      const used = await db.select({ v: count() }).from(financialTitles).where(eq(financialTitles.categoryId, id));
-      if (Number(used[0]?.v || 0) > 0) {
-        return res.status(409).json({
-          error: `Categoria em uso por ${used[0].v} título(s) financeiro(s). Inative-a em vez de excluir.`,
-        });
-      }
-      const [deleted] = await db.delete(paymentCategories).where(eq(paymentCategories.id, id)).returning();
-      if (!deleted) return res.status(404).json({ error: 'Categoria de pagamento não encontrada.' });
-      res.json({ ok: true });
+      const [archived] = await db
+        .update(paymentCategories)
+        .set({ active: false })
+        .where(eq(paymentCategories.id, id))
+        .returning();
+      if (!archived) return res.status(404).json({ error: 'Categoria de pagamento não encontrada.' });
+      await logConfigAudit(req, 'PAYMENT_CATEGORY_ARCHIVED', 'payment_category', id, {
+        name: archived.name,
+        providerCode: archived.providerCode,
+        active: false,
+      });
+      res.json({ ok: true, category: archived });
     } catch (error) {
-      res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao excluir categoria.') });
+      res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao arquivar categoria.') });
     }
   });
 

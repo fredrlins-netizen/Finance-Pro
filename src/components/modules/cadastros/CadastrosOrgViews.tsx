@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import {
+  Archive,
   ArrowDownUp,
   ArrowLeft,
   Building2,
@@ -26,7 +27,7 @@ import { CollaboratorItem, DepartmentItem, RoleCatalogItem, Unit } from '../../.
 import {
   BRAZILIAN_UFS,
   CameraCaptureModal,
-  ConfirmDeleteModal,
+  ConfirmArchiveModal,
   EntityAuditModal,
   formatCepMask,
   formatPhoneMask,
@@ -126,7 +127,7 @@ export const RolesCrudView: React.FC<{
     try {
       await apiFetch(`/api/cadastros/roles/${deleteTarget.id}`, { method: 'DELETE' });
       setDeleteTarget(null);
-      setFeedback(`Cargo "${deleteTarget.name}" excluído.`);
+      setFeedback(`Cargo "${deleteTarget.name}" arquivado e inativado.`);
       await onRefresh();
     } catch (err) {
       setDeleteErr(err instanceof Error ? err.message : 'Erro ao excluir cargo.');
@@ -270,10 +271,10 @@ export const RolesCrudView: React.FC<{
                               setDeleteErr('');
                               setDeleteTarget(r);
                             }}
-                            className="rounded-md border border-red-200 p-1.5 text-red-600 hover:bg-red-50 dark:border-red-800/70 dark:text-red-400 dark:hover:bg-red-950/60"
-                            title="Excluir"
+                            className="rounded-md border border-amber-200 p-1.5 text-amber-700 hover:bg-amber-50 dark:border-amber-800/70 dark:text-amber-300 dark:hover:bg-amber-950/60"
+                            title="Arquivar"
                           >
-                            <Trash2 className="w-3.5 h-3.5" />
+                            <Archive className="w-3.5 h-3.5" />
                           </button>
                         </div>
                       </td>
@@ -368,10 +369,10 @@ export const RolesCrudView: React.FC<{
         </form>
       )}
 
-      <ConfirmDeleteModal
+      <ConfirmArchiveModal
         open={Boolean(deleteTarget)}
-        title={`Excluir Cargo "${deleteTarget?.name || ''}"`}
-        description="A exclusão será bloqueada se houver colaboradores vinculados a este cargo."
+        title={`Arquivar Cargo "${deleteTarget?.name || ''}"`}
+        description="O cargo ficará inativo para novos cadastros. Colaboradores e vínculos existentes serão preservados; você poderá reativá-lo pela edição."
         busy={deleteBusy}
         error={deleteErr}
         onCancel={() => setDeleteTarget(null)}
@@ -676,7 +677,7 @@ export const CollaboratorsCrudView: React.FC<{
     try {
       await apiFetch(`/api/cadastros/collaborators/${deleteTarget.id}`, { method: 'DELETE' });
       setDeleteTarget(null);
-      setFeedback(`Colaborador "${deleteTarget.name}" excluído.`);
+      setFeedback(`Colaborador "${deleteTarget.name}" arquivado e inativado.`);
       await onRefresh();
     } catch (e) {
       setDeleteErr(e instanceof Error ? e.message : 'Erro ao excluir colaborador.');
@@ -884,7 +885,7 @@ export const CollaboratorsCrudView: React.FC<{
                                             className="rounded-md border border-red-200 p-1.5 text-red-600 hover:bg-red-50 dark:border-red-800/70 dark:text-red-400 dark:hover:bg-red-950/60"
                                             title="Excluir"
                                           >
-                                            <Trash2 className="w-3.5 h-3.5" />
+                                            <Archive className="w-3.5 h-3.5" />
                                           </button>
                                         </div>
                                       </div>
@@ -1221,10 +1222,10 @@ export const CollaboratorsCrudView: React.FC<{
         onUpdated={onMaritalStatusesChange}
       />
 
-      <ConfirmDeleteModal
+      <ConfirmArchiveModal
         open={Boolean(deleteTarget)}
         title={`Excluir Colaborador "${deleteTarget?.name || ''}"`}
-        description="Se este colaborador já possuir admissões, agendamentos ou bloqueios de agenda, a exclusão será bloqueada — utilize a opção Inativo nesse caso."
+        description="O cadastro ficará inativo e sairá da fila de agenda. Vínculos, histórico e usuário associado serão preservados."
         busy={deleteBusy}
         error={deleteErr}
         onCancel={() => setDeleteTarget(null)}
@@ -1333,7 +1334,7 @@ export const DepartmentsCrudView: React.FC<{
     try {
       await apiFetch(`/api/cadastros/departments/${deleteTarget.id}`, { method: 'DELETE' });
       setDeleteTarget(null);
-      setFeedback(`Departamento "${deleteTarget.name}" excluído.`);
+      setFeedback(`Departamento "${deleteTarget.name}" arquivado e inativado.`);
       await onRefresh();
     } catch (e) {
       setDeleteErr(e instanceof Error ? e.message : 'Erro ao excluir departamento.');
@@ -1446,7 +1447,7 @@ export const DepartmentsCrudView: React.FC<{
                             className="rounded-md border border-red-200 p-1.5 text-red-600 hover:bg-red-50 dark:border-red-800/70 dark:text-red-400 dark:hover:bg-red-950/60"
                             title="Excluir"
                           >
-                            <Trash2 className="w-3.5 h-3.5" />
+                            <Archive className="w-3.5 h-3.5" />
                           </button>
                         </div>
                       </td>
@@ -1525,10 +1526,10 @@ export const DepartmentsCrudView: React.FC<{
         </form>
       )}
 
-      <ConfirmDeleteModal
+      <ConfirmArchiveModal
         open={Boolean(deleteTarget)}
-        title={`Excluir Departamento "${deleteTarget?.name || ''}"`}
-        description="A exclusão será bloqueada se houver colaboradores vinculados a este setor."
+        title={`Arquivar Departamento "${deleteTarget?.name || ''}"`}
+        description="O departamento ficará inativo para novos cadastros. Colaboradores e vínculos existentes serão preservados."
         busy={deleteBusy}
         error={deleteErr}
         onCancel={() => setDeleteTarget(null)}

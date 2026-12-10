@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  Archive,
   ArrowUpDown,
   Barcode,
   BellRing,
@@ -20,7 +21,6 @@ import {
   RotateCcw,
   Search,
   SlidersHorizontal,
-  Trash2,
   Unlock,
   X,
 } from 'lucide-react';
@@ -733,6 +733,15 @@ export const FinancialTitlesManager: React.FC<FinancialTitlesManagerProps> = ({
     setSelectedIds([]);
     await loadTitles();
     await onReloadFinance();
+  };
+
+  const handleRestoreTitle = async (title: FinancialTitle) => {
+    try {
+      await apiFetch(`/api/financial-titles/${title.id}/restore`, { method: 'POST' });
+      await handleRefreshAll(`Título ${title.documentNumber || title.titleCode} restaurado.`);
+    } catch (error) {
+      await handleRefreshAll(error instanceof Error ? error.message : 'Erro ao restaurar título.');
+    }
   };
 
   // RENDER FORM VIEW IF CREATING OR EDITING
@@ -1521,6 +1530,9 @@ export const FinancialTitlesManager: React.FC<FinancialTitlesManagerProps> = ({
 
                       <td className="px-3 py-2.5 font-mono font-semibold text-slate-900 whitespace-nowrap dark:text-slate-100">
                         <div>{t.documentNumber || t.titleCode}</div>
+                        {t.archivedAt && (
+                          <div className="text-[10px] font-bold text-amber-700 dark:text-amber-300">ARQUIVADO</div>
+                        )}
                         {(t.origin === 'AUDITORIA' || t.origin === 'RECORRENCIA' || t.origin === 'FATURAMENTO') && (
                           <div className="text-[10px] font-normal text-slate-400 dark:text-slate-400">{t.origin}</div>
                         )}
@@ -1641,15 +1653,25 @@ export const FinancialTitlesManager: React.FC<FinancialTitlesManagerProps> = ({
                             Rastreio
                           </button>
                         )}
-                        {st === 'CANCELADO' ? (
+                        {t.archivedAt ? (
+                          <button
+                            type="button"
+                            onClick={() => void handleRestoreTitle(t)}
+                            title="Restaurar título arquivado"
+                            className="text-[11px] font-semibold text-emerald-700 hover:underline inline-flex items-center gap-0.5 dark:text-emerald-300"
+                          >
+                            <RotateCcw className="w-3 h-3" />
+                            Restaurar
+                          </button>
+                        ) : st === 'CANCELADO' ? (
                           <button
                             type="button"
                             onClick={() => setDeleteTarget(t)}
-                            title="Excluir definitivamente"
-                            className="text-[11px] font-semibold text-red-700 hover:underline inline-flex items-center gap-0.5 dark:text-red-300"
+                            title="Arquivar título"
+                            className="text-[11px] font-semibold text-amber-700 hover:underline inline-flex items-center gap-0.5 dark:text-amber-300"
                           >
-                            <Trash2 className="w-3 h-3" />
-                            Excluir
+                            <Archive className="w-3 h-3" />
+                            Arquivar
                           </button>
                         ) : (
                           st !== 'PAGO' &&

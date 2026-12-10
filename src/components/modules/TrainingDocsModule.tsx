@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowRight,
+  Archive,
   BookOpen,
   Bot,
   CheckCircle2,
@@ -32,6 +33,7 @@ import iviFullBodyImg from '../../assets/images/ivi_instructor_fullbody_17948793
 import { apiFetch, formatDateTimeBR, getAuthToken } from '../../lib/api.ts';
 import { IviAnimatedStage } from './IviAnimatedStage.tsx';
 import { IviLiveVoicePanel } from './IviLiveVoicePanel.tsx';
+import { ConfirmArchiveModal, EntityAuditAction } from './cadastros/CadastrosShared.tsx';
 import {
   AuthUser,
   IviAudioCacheItem,
@@ -335,6 +337,8 @@ export const TrainingDocsModule: React.FC<TrainingDocsModuleProps> = ({
   const [kbCategory, setKbCategory] = useState('documentacao');
   const [kbActive, setKbActive] = useState(true);
   const [adminAudioPreview, setAdminAudioPreview] = useState<{ id: number; hash: string; cached: boolean } | null>(null);
+  const [archiveModuleTarget, setArchiveModuleTarget] = useState<SystemModuleDoc | null>(null);
+  const [archiveArticleTarget, setArchiveArticleTarget] = useState<IviKnowledgeArticle | null>(null);
 
   const moduleTitleMap = useMemo(() => {
     const map: Record<string, string> = { ...PT_MODULE_TITLES };
@@ -1036,12 +1040,12 @@ export const TrainingDocsModule: React.FC<TrainingDocsModuleProps> = ({
     }
   };
 
-  const handleDeleteModuleDoc = async (id: number, title: string) => {
+  const handleArchiveModuleDoc = async (id: number, title: string) => {
     if (!isAdmin) return;
     setBusy(true);
     try {
       await apiFetch(`/api/docs/modules/${id}`, { method: 'DELETE' });
-      setStatusBanner(`Módulo "${title}" excluído da documentação.`);
+      setStatusBanner(`Módulo "${title}" arquivado e inativado.`);
       await loadData();
     } finally {
       setBusy(false);
@@ -1090,12 +1094,12 @@ export const TrainingDocsModule: React.FC<TrainingDocsModuleProps> = ({
     }
   };
 
-  const handleDeleteKbArticle = async (id: number) => {
+  const handleArchiveKbArticle = async (id: number) => {
     if (!isAdmin) return;
     setBusy(true);
     try {
       await apiFetch(`/api/ivi/knowledge/${id}`, { method: 'DELETE' });
-      setStatusBanner('Artigo inútil removido da base da Ivi e registrado em Auditoria.');
+      setStatusBanner('Artigo arquivado e preservado no histórico da Base Ivi.');
       await loadData();
     } finally {
       setBusy(false);
@@ -2521,6 +2525,7 @@ export const TrainingDocsModule: React.FC<TrainingDocsModuleProps> = ({
                             </span>
                           </td>
                           <td className="py-2.5 px-4 text-right space-x-2 whitespace-nowrap">
+                            <EntityAuditAction entityType="system_module_docs" entityId={m.id} title={m.title} />
                             <button
                               type="button"
                               onClick={() => setEditingDoc(m)}
@@ -2531,11 +2536,13 @@ export const TrainingDocsModule: React.FC<TrainingDocsModuleProps> = ({
                             </button>
                             <button
                               type="button"
-                              onClick={() => void handleDeleteModuleDoc(m.id, m.title)}
+                              disabled={!m.active}
+                              onClick={() => setArchiveModuleTarget(m)}
+                              title="Arquivar módulo"
                               className="inline-flex items-center gap-1 rounded border border-red-200 bg-red-50 px-2.5 py-1 text-[11px] font-semibold text-red-700 hover:bg-red-100 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-300"
                             >
-                              <Trash2 className="w-3 h-3" />
-                              Excluir
+                              <Archive className="w-3 h-3" />
+                              Arquivar
                             </button>
                           </td>
                         </tr>
@@ -2723,13 +2730,21 @@ export const TrainingDocsModule: React.FC<TrainingDocsModuleProps> = ({
                           <Pencil className="w-3 h-3" />
                           Editar
                         </button>
+                        <EntityAuditAction
+                          entityType="ivi_knowledge_articles"
+                          entityId={art.id}
+                          title={art.questionPattern}
+                          className="rounded-md border border-slate-200 bg-white p-1.5 text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-slate-700"
+                        />
                         <button
                           type="button"
-                          onClick={() => void handleDeleteKbArticle(art.id)}
-                          className="inline-flex items-center gap-1 rounded border border-red-200 bg-red-50 px-2 py-1 text-[11px] font-semibold text-red-700 hover:bg-red-100 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-300"
+                          disabled={!art.active}
+                          onClick={() => setArchiveArticleTarget(art)}
+                          title="Arquivar artigo"
+                          className="inline-flex items-center gap-1 rounded border border-amber-200 bg-amber-50 px-2 py-1 text-[11px] font-semibold text-amber-800 hover:bg-amber-100 disabled:opacity-40 dark:border-amber-800/70 dark:bg-amber-950/40 dark:text-amber-300"
                         >
-                          <Trash2 className="w-3 h-3" />
-                          Excluir
+                          <Archive className="w-3 h-3" />
+                          Arquivar
                         </button>
                       </div>
                     </div>
@@ -3137,6 +3152,30 @@ export const TrainingDocsModule: React.FC<TrainingDocsModuleProps> = ({
           </div>
         </div>
       )}
+      <ConfirmArchiveModal
+        open={Boolean(archiveModuleTarget)}
+        title="Arquivar documentação do módulo?"
+        description={`"${archiveModuleTarget?.title || ''}" ficará inativa para novos treinamentos. O conteúdo e o histórico serão preservados; você poderá reativá-la pela edição.`}
+        busy={busy}
+        onCancel={() => setArchiveModuleTarget(null)}
+        onConfirm={async () => {
+          if (!archiveModuleTarget) return;
+          await handleArchiveModuleDoc(archiveModuleTarget.id, archiveModuleTarget.title);
+          setArchiveModuleTarget(null);
+        }}
+      />
+      <ConfirmArchiveModal
+        open={Boolean(archiveArticleTarget)}
+        title="Arquivar artigo da Base Ivi?"
+        description={`"${archiveArticleTarget?.questionPattern || ''}" ficará indisponível para novas respostas automáticas, mas permanecerá guardado e auditável.`}
+        busy={busy}
+        onCancel={() => setArchiveArticleTarget(null)}
+        onConfirm={async () => {
+          if (!archiveArticleTarget) return;
+          await handleArchiveKbArticle(archiveArticleTarget.id);
+          setArchiveArticleTarget(null);
+        }}
+      />
     </div>
   );
 };

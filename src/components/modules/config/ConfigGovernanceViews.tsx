@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  Archive,
   ArrowDown,
   ArrowLeftRight,
   ArrowUp,
@@ -17,7 +18,6 @@ import {
   RotateCcw,
   Search,
   Shield,
-  Trash2,
   Unlock,
   Upload,
   UserPlus,
@@ -43,6 +43,7 @@ import {
   UserGroup,
 } from '../../../types.ts';
 import {
+  ConfirmArchiveModal,
   ConfirmDeleteModal,
   EntityAuditModal,
   formatPhoneMask,
@@ -126,6 +127,7 @@ export const ConfigGroupsAndUsersView: React.FC<{
   const [editGrpId, setEditGrpId] = useState<number | null>(null);
   const [grpName, setGrpName] = useState('');
   const [grpDesc, setGrpDesc] = useState('');
+  const [grpActive, setGrpActive] = useState(true);
   const [grpPerms, setGrpPerms] = useState<Record<string, boolean>>({});
   const [grpDocPerms, setGrpDocPerms] = useState<DocumentPermissionGroupMatrix>(DEFAULT_GROUP_DOC_MATRIX);
   const [grpUazapiIds, setGrpUazapiIds] = useState<number[]>([]);
@@ -166,6 +168,7 @@ export const ConfigGroupsAndUsersView: React.FC<{
     setEditGrpId(null);
     setGrpName('');
     setGrpDesc('');
+    setGrpActive(true);
     setGrpPerms({
       overview: true,
       managerial_dashboard: true,
@@ -193,6 +196,7 @@ export const ConfigGroupsAndUsersView: React.FC<{
     setEditGrpId(grp.id);
     setGrpName(grp.name);
     setGrpDesc(grp.description || '');
+    setGrpActive(grp.active !== false);
     setGrpPerms({ ...(grp.modulePermissions || {}) });
     setGrpDocPerms({
       unitFiles: { ...DEFAULT_GROUP_DOC_MATRIX.unitFiles, ...(grp.documentPermissions?.unitFiles || {}) },
@@ -222,6 +226,7 @@ export const ConfigGroupsAndUsersView: React.FC<{
           id: editGrpId,
           name: grpName.trim(),
           description: grpDesc.trim(),
+          active: grpActive,
           modulePermissions: grpPerms,
           fieldPermissions: {
             admission: { serviceFeeCents: grpFeeFieldPerm },
@@ -245,7 +250,8 @@ export const ConfigGroupsAndUsersView: React.FC<{
     setUsrName('');
     setUsrEmail('');
     setUsrRole('consultant');
-    setUsrGroupId(groups[0] ? String(groups[0].id) : '');
+    const firstActiveGroup = groups.find((group) => group.active !== false);
+    setUsrGroupId(firstActiveGroup ? String(firstActiveGroup.id) : '');
     const firstUnit = units[0]?.id || 1;
     setUsrDefaultUnitId(firstUnit);
     setUsrAllowedUnits([firstUnit]);
@@ -446,6 +452,9 @@ export const ConfigGroupsAndUsersView: React.FC<{
                       <td className="px-4 py-2.5">
                         <div className="font-semibold text-slate-900 dark:text-slate-100">{grp.name}</div>
                         <div className="text-[11px] text-slate-500 dark:text-slate-400">{grp.description || '—'}</div>
+                        <span className={`text-[10px] font-semibold ${grp.active === false ? 'text-amber-700 dark:text-amber-300' : 'text-emerald-700 dark:text-emerald-300'}`}>
+                          {grp.active === false ? 'Arquivado · permissões mantidas para usuários vinculados' : 'Ativo'}
+                        </span>
                       </td>
                       <td className="px-4 py-2.5 max-w-xs">
                         <div className="text-[11px] text-slate-700 truncate dark:text-slate-200">
@@ -486,14 +495,15 @@ export const ConfigGroupsAndUsersView: React.FC<{
                               </button>
                               <button
                                 type="button"
+                                disabled={grp.active === false}
                                 onClick={() => {
                                   setDeleteGrpErr('');
                                   setDeleteGrpTarget(grp);
                                 }}
-                                className="rounded-md p-1.5 text-red-600 hover:bg-red-50 dark:text-red-400 dark:hover:bg-red-950/60"
-                                title="Excluir Grupo"
+                                className="rounded-md p-1.5 text-amber-700 hover:bg-amber-50 disabled:opacity-40 dark:text-amber-300 dark:hover:bg-amber-950/40"
+                                title="Arquivar Grupo"
                               >
-                                <Trash2 className="w-3.5 h-3.5" />
+                                <Archive className="w-3.5 h-3.5" />
                               </button>
                             </>
                           )}
@@ -526,8 +536,8 @@ export const ConfigGroupsAndUsersView: React.FC<{
             >
               <option value="all">Todos os Grupos</option>
               {groups.map((g) => (
-                <option key={g.id} value={String(g.id)}>
-                  {g.name}
+                <option key={g.id} value={String(g.id)} disabled={g.active === false}>
+                  {g.name}{g.active === false ? ' · Arquivado' : ''}
                 </option>
               ))}
             </select>
@@ -714,6 +724,16 @@ export const ConfigGroupsAndUsersView: React.FC<{
                   className="w-full rounded-lg border border-slate-200 px-3 py-2 dark:border-slate-700"
                 />
               </div>
+              {editGrpId && (
+                <label className="sm:col-span-2 inline-flex items-center gap-2 font-semibold text-slate-700 dark:text-slate-200">
+                  <input
+                    type="checkbox"
+                    checked={grpActive}
+                    onChange={(e) => setGrpActive(e.target.checked)}
+                  />
+                  Grupo ativo para novas associações
+                </label>
+              )}
             </div>
 
             <div className="space-y-1.5">
@@ -968,8 +988,8 @@ export const ConfigGroupsAndUsersView: React.FC<{
                 >
                   <option value="">Sem grupo específico</option>
                   {groups.map((g) => (
-                    <option key={g.id} value={String(g.id)}>
-                      {g.name}
+                    <option key={g.id} value={String(g.id)} disabled={g.active === false && usrGroupId !== String(g.id)}>
+                      {g.name}{g.active === false ? ' · Arquivado' : ''}
                     </option>
                   ))}
                 </select>
@@ -1139,10 +1159,10 @@ export const ConfigGroupsAndUsersView: React.FC<{
         </div>
       )}
 
-      <ConfirmDeleteModal
+      <ConfirmArchiveModal
         open={Boolean(deleteGrpTarget)}
-        title={`Excluir Grupo · ${deleteGrpTarget?.name || ''}`}
-        description="Grupos que possuam usuários ativos vinculados não podem ser removidos até o remanejamento."
+        title={`Arquivar Grupo · ${deleteGrpTarget?.name || ''}`}
+        description="O grupo deixará de ser oferecido para novas associações. Usuários que já pertencem a ele manterão as permissões atuais; você poderá reativá-lo pela edição."
         busy={deleteGrpBusy}
         error={deleteGrpErr}
         onCancel={() => setDeleteGrpTarget(null)}
@@ -1152,11 +1172,11 @@ export const ConfigGroupsAndUsersView: React.FC<{
           setDeleteGrpErr('');
           try {
             await apiFetch(`/api/config/groups/${deleteGrpTarget.id}`, { method: 'DELETE' });
-            onToast(`Grupo "${deleteGrpTarget.name}" excluído.`);
+            onToast(`Grupo "${deleteGrpTarget.name}" arquivado.`);
             setDeleteGrpTarget(null);
             await onRefresh();
           } catch (err) {
-            setDeleteGrpErr(err instanceof Error ? err.message : 'Erro ao excluir grupo.');
+            setDeleteGrpErr(err instanceof Error ? err.message : 'Erro ao arquivar grupo.');
           } finally {
             setDeleteGrpBusy(false);
           }
@@ -2130,6 +2150,7 @@ export const ConfigHelpCenterView: React.FC<{
   const [summary, setSummary] = useState('');
   const [keywordsText, setKeywordsText] = useState('');
   const [htmlContent, setHtmlContent] = useState('');
+  const [topicActive, setTopicActive] = useState(true);
   const [saving, setSaving] = useState(false);
   const [err, setErr] = useState('');
 
@@ -2159,6 +2180,7 @@ export const ConfigHelpCenterView: React.FC<{
     setSummary('');
     setKeywordsText('');
     setHtmlContent('<h3>Objetivo</h3><p>Descreva o procedimento passo a passo...</p>');
+    setTopicActive(true);
     setErr('');
     setModalOpen(true);
   };
@@ -2171,6 +2193,7 @@ export const ConfigHelpCenterView: React.FC<{
     setSummary(t.summary || '');
     setKeywordsText((t.keywords || []).join(', '));
     setHtmlContent(t.htmlContent || '');
+    setTopicActive(t.active !== false);
     setErr('');
     setModalOpen(true);
   };
@@ -2191,6 +2214,7 @@ export const ConfigHelpCenterView: React.FC<{
         summary: summary.trim(),
         keywords: keywordsText,
         htmlContent,
+        active: topicActive,
       };
       if (editTopic) {
         await apiFetch(`/api/config/help-center/${editTopic.id}`, {
@@ -2282,7 +2306,12 @@ export const ConfigHelpCenterView: React.FC<{
                       {t.topicKey}
                     </td>
                     <td className="px-4 py-2.5">
-                      <div className="font-semibold text-slate-900 dark:text-slate-100">{t.title}</div>
+                      <div className="font-semibold text-slate-900 dark:text-slate-100">
+                        {t.title}
+                        <span className={`ml-2 text-[10px] ${t.active === false ? 'text-amber-700 dark:text-amber-300' : 'text-emerald-700 dark:text-emerald-300'}`}>
+                          {t.active === false ? 'Arquivado' : 'Ativo'}
+                        </span>
+                      </div>
                       <div className="text-[11px] text-slate-500 line-clamp-1 dark:text-slate-400">{t.summary}</div>
                     </td>
                     <td className="px-4 py-2.5 text-[11px] text-slate-500 max-w-xs truncate dark:text-slate-400">
@@ -2317,10 +2346,12 @@ export const ConfigHelpCenterView: React.FC<{
                             </button>
                             <button
                               type="button"
+                              disabled={t.active === false}
                               onClick={() => setDeleteTarget(t)}
-                              className="rounded-md p-1.5 text-red-600 hover:bg-red-50 dark:text-red-400 dark:hover:bg-red-950/60"
+                              title="Arquivar tópico"
+                              className="rounded-md p-1.5 text-amber-700 hover:bg-amber-50 disabled:opacity-40 dark:text-amber-300 dark:hover:bg-amber-950/40"
                             >
-                              <Trash2 className="w-3.5 h-3.5" />
+                              <Archive className="w-3.5 h-3.5" />
                             </button>
                           </>
                         )}
@@ -2437,6 +2468,16 @@ export const ConfigHelpCenterView: React.FC<{
                 />
               </div>
             </div>
+            {editTopic && (
+              <label className="inline-flex items-center gap-2 font-semibold text-slate-700 dark:text-slate-200">
+                <input
+                  type="checkbox"
+                  checked={topicActive}
+                  onChange={(e) => setTopicActive(e.target.checked)}
+                />
+                Tópico ativo na Central de Ajuda
+              </label>
+            )}
 
             <div className="flex justify-end gap-2 border-t border-slate-100 pt-3 dark:border-slate-800">
               <button
@@ -2484,24 +2525,24 @@ export const ConfigHelpCenterView: React.FC<{
         </div>
       )}
 
-      <ConfirmDeleteModal
+      <ConfirmArchiveModal
         open={Boolean(deleteTarget)}
-        title={`Excluir Tópico · ${deleteTarget?.title || ''}`}
-        description="O artigo será removido da Central de Ajuda."
+        title={`Arquivar Tópico · ${deleteTarget?.title || ''}`}
+        description="O tópico será inativado na Central de Ajuda, mas seu conteúdo e histórico permanecerão guardados. Você poderá reativá-lo pela edição."
         onCancel={() => setDeleteTarget(null)}
         onConfirm={async () => {
           if (!deleteTarget) return;
           await apiFetch(`/api/config/help-center/${deleteTarget.id}`, { method: 'DELETE' });
           setDeleteTarget(null);
           await onRefresh();
-          onToast('Tópico excluído.');
+          onToast('Tópico arquivado e inativado.');
         }}
       />
 
       <ConfirmDeleteModal
         open={restoreOpen}
         title="Restaurar Tópicos Padrão da Central de Ajuda?"
-        description="Esta ação substitui a coleção atual pelos tópicos oficiais padrão do sistema."
+        description="Atualiza e reativa os tópicos oficiais. Tópicos personalizados e registros arquivados permanecem preservados."
         onCancel={() => setRestoreOpen(false)}
         onConfirm={async () => {
           await apiFetch('/api/config/help-center/restore-defaults', { method: 'POST' });

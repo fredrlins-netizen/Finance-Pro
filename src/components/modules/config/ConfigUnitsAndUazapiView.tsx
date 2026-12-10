@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  Archive,
   Building2,
   Check,
   CheckCircle2,
@@ -37,7 +38,7 @@ import {
 } from '../../../types.ts';
 import {
   BRAZILIAN_UFS,
-  ConfirmDeleteModal,
+  ConfirmArchiveModal,
   EntityAuditModal,
   formatCepMask,
   formatCpfCnpjMask,
@@ -676,7 +677,7 @@ export const ConfigUnitsView: React.FC<{
     setDeleteErr('');
     try {
       await apiFetch(`/api/config/units/${deleteTarget.id}`, { method: 'DELETE' });
-      onToast(`Unidade ${deleteTarget.name} removida.`);
+      onToast(`Unidade ${deleteTarget.name} arquivada e inativada.`);
       setDeleteTarget(null);
       await onRefresh();
     } catch (err) {
@@ -874,14 +875,15 @@ export const ConfigUnitsView: React.FC<{
                               </button>
                               <button
                                 type="button"
+                                disabled={!u.active}
                                 onClick={() => {
                                   setDeleteErr('');
                                   setDeleteTarget(u);
                                 }}
-                                title="Excluir Unidade"
-                                className="rounded-md p-1.5 text-red-600 hover:bg-red-50 dark:text-red-400 dark:hover:bg-red-950/60"
+                                title="Arquivar Unidade"
+                                className="rounded-md p-1.5 text-amber-700 hover:bg-amber-50 disabled:opacity-40 dark:text-amber-300 dark:hover:bg-amber-950/40"
                               >
-                                <Trash2 className="w-3.5 h-3.5" />
+                                <Archive className="w-3.5 h-3.5" />
                               </button>
                             </>
                           )}
@@ -1352,10 +1354,10 @@ export const ConfigUnitsView: React.FC<{
         </div>
       )}
 
-      <ConfirmDeleteModal
+      <ConfirmArchiveModal
         open={Boolean(deleteTarget)}
-        title={`Excluir Unidade · ${deleteTarget?.name || ''}`}
-        description="A exclusão verifica vínculos ativos em clientes, admissões, colaboradores, financeiro, jurídico e agenda antes de remover o cadastro."
+        title={`Arquivar Unidade · ${deleteTarget?.name || ''}`}
+        description="A unidade ficará inativa para novos registros. Dados, credenciais e vínculos existentes serão preservados. A última unidade ativa não pode ser arquivada."
         busy={deleteBusy}
         error={deleteErr}
         onCancel={() => setDeleteTarget(null)}
@@ -1723,7 +1725,7 @@ export const ConfigUazapiView: React.FC<{
         setRemoveErr(data.error || `Erro ao remover instância (HTTP ${resp.status}).`);
         return;
       }
-      onToast(`Instância ${removeTarget.label} removida.`);
+      onToast(`Instância ${removeTarget.label} arquivada; credenciais e vínculos foram preservados.`);
       setRemoveTarget(null);
       setRemoveCanForce(false);
       await onRefresh();
@@ -2309,15 +2311,16 @@ export const ConfigUazapiView: React.FC<{
                                   )}
                                   <button
                                     type="button"
+                                    disabled={inst.active === false}
                                     onClick={() => {
                                       setRemoveErr('');
                                       setRemoveCanForce(false);
                                       setRemoveTarget(inst);
                                     }}
-                                    title="Remover Instância"
-                                    className="rounded-md p-1.5 text-red-600 hover:bg-red-50 dark:text-red-400 dark:hover:bg-red-950/60"
+                                    title="Desconectar e arquivar instância"
+                                    className="rounded-md p-1.5 text-amber-700 hover:bg-amber-50 disabled:opacity-40 dark:text-amber-300 dark:hover:bg-amber-950/60"
                                   >
-                                    <Trash2 className="w-3.5 h-3.5" />
+                                    <Archive className="w-3.5 h-3.5" />
                                   </button>
                                 </>
                               )}
@@ -2792,10 +2795,10 @@ export const ConfigUazapiView: React.FC<{
               </div>
               <div className="space-y-1">
                 <h3 className="font-display text-sm font-bold text-slate-900 dark:text-slate-100">
-                  Remover Instância · {removeTarget.label}
+                  Arquivar Instância · {removeTarget.label}
                 </h3>
                 <p className="text-slate-600 leading-relaxed dark:text-slate-300">
-                  O sistema tentará desconectar a sessão remota antes de excluir as credenciais criptografadas locais. O histórico de mensagens já recebidas permanece preservado.
+                  O sistema tentará desconectar a sessão remota e inativar a instância. As credenciais criptografadas, conversas, mensagens e vínculos serão preservados.
                 </p>
               </div>
             </div>
@@ -2822,8 +2825,8 @@ export const ConfigUazapiView: React.FC<{
                   onClick={() => handleDeleteInstance(true)}
                   className="inline-flex items-center gap-1.5 rounded-lg bg-amber-600 px-3.5 py-2 font-semibold text-white hover:bg-amber-700"
                 >
-                  <Trash2 className="w-3.5 h-3.5" />
-                  {removeBusy ? 'Removendo...' : 'Forçar Remoção Local'}
+                  <Archive className="w-3.5 h-3.5" />
+                  {removeBusy ? 'Arquivando...' : 'Forçar Arquivamento Local'}
                 </button>
               ) : (
                 <button
@@ -2832,8 +2835,8 @@ export const ConfigUazapiView: React.FC<{
                   onClick={() => handleDeleteInstance(false)}
                   className="inline-flex items-center gap-1.5 rounded-lg bg-red-600 px-3.5 py-2 font-semibold text-white hover:bg-red-700"
                 >
-                  <Trash2 className="w-3.5 h-3.5" />
-                  {removeBusy ? 'Desconectando...' : 'Desconectar & Remover'}
+                  <Archive className="w-3.5 h-3.5" />
+                  {removeBusy ? 'Desconectando...' : 'Desconectar & Arquivar'}
                 </button>
               )}
             </div>

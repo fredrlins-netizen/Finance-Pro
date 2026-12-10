@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  Archive,
   ArrowDown,
   ArrowRightLeft,
   ArrowUp,
@@ -29,6 +30,7 @@ import {
   QrCode,
   RefreshCw,
   Repeat,
+  RotateCcw,
   Search,
   ShieldAlert,
   Sparkles,
@@ -101,6 +103,7 @@ import {
   translateCollectionSituation,
   translateTitleStatus,
 } from './CollectionCoordinatorModalViews.tsx';
+import { EntityAuditAction } from './cadastros/CadastrosShared.tsx';
 import { CollectionCoordinatorTasksView } from './CollectionCoordinatorTasksView.tsx';
 import { CollectionDossierFichaModal } from './CollectionDossierFichaModal.tsx';
 import { ManualPixAllocationModal } from './CollectionPixModals.tsx';
@@ -1031,11 +1034,21 @@ export const CollectionCoordinatorView: React.FC<CollectionCoordinatorViewProps>
     setErrorBanner('');
     try {
       await apiFetch(`/api/collection/coordinator/reports/${reportId}`, { method: 'DELETE' });
-      if (selectedReportId === reportId) setSelectedReportId(null);
-      setToast('Relatório salvo removido do Dashboard.');
+      setToast('Relatório arquivado; dados e histórico preservados.');
       await loadCoordinatorData();
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : 'Erro ao excluir relatório.');
+    }
+  };
+
+  const handleRestoreSavedReport = async (reportId: number) => {
+    setErrorBanner('');
+    try {
+      await apiFetch(`/api/collection/coordinator/reports/${reportId}/restore`, { method: 'POST' });
+      setToast('Relatório restaurado no Dashboard.');
+      await loadCoordinatorData();
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'Erro ao restaurar relatório.');
     }
   };
 
@@ -2778,6 +2791,9 @@ export const CollectionCoordinatorView: React.FC<CollectionCoordinatorViewProps>
                       >
                         <div className="min-w-0">
                           <div className="font-semibold text-xs truncate">{rep.title}</div>
+                          {rep.active === false && (
+                            <span className="text-[10px] font-bold uppercase text-amber-700 dark:text-amber-300">Arquivado</span>
+                          )}
                           <div
                             className={`text-[10px] font-mono mt-0.5 ${
                               isSel ? 'text-slate-300' : 'text-slate-500 dark:text-slate-400'
@@ -2787,21 +2803,28 @@ export const CollectionCoordinatorView: React.FC<CollectionCoordinatorViewProps>
                             {rep.createdByName}
                           </div>
                         </div>
-                        <button
-                          type="button"
-                          title="Excluir relatório salvo"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            void handleDeleteSavedReport(rep.id);
-                          }}
-                          className={`p-1 rounded shrink-0 ${
-                            isSel
-                              ? 'text-slate-300 hover:text-red-300 hover:bg-slate-800'
-                              : 'text-slate-400 hover:text-red-600 hover:bg-red-50 dark:text-slate-400 dark:hover:bg-red-950/60'
-                          }`}
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
+                        <div className="flex items-center gap-1 shrink-0">
+                          <EntityAuditAction entityType="collection_reports" entityId={rep.id} title={rep.title} />
+                          {rep.active === false ? (
+                            <button
+                              type="button"
+                              title="Restaurar relatório"
+                              onClick={(e) => { e.stopPropagation(); void handleRestoreSavedReport(rep.id); }}
+                              className={`p-1 rounded ${isSel ? 'text-emerald-200 hover:bg-slate-800' : 'text-emerald-700 hover:bg-emerald-50 dark:text-emerald-300 dark:hover:bg-emerald-950/60'}`}
+                            >
+                              <RotateCcw className="w-3.5 h-3.5" />
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              title="Arquivar relatório salvo"
+                              onClick={(e) => { e.stopPropagation(); void handleDeleteSavedReport(rep.id); }}
+                              className={`p-1 rounded ${isSel ? 'text-amber-200 hover:bg-slate-800' : 'text-amber-700 hover:bg-amber-50 dark:text-amber-300 dark:hover:bg-amber-950/60'}`}
+                            >
+                              <Archive className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                        </div>
                       </div>
                     );
                   })}

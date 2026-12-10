@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import {
+  Archive,
   ArrowDown,
   ArrowUp,
   ArrowUpDown,
@@ -10,7 +11,6 @@ import {
   History,
   Plus,
   Search,
-  Trash2,
   X,
 } from 'lucide-react';
 import type {
@@ -20,6 +20,7 @@ import type {
 } from '../../../types.ts';
 import { FormTemplateButton } from '../../FormTemplateButton.tsx';
 import { CompanyLegalAuditHistoryModal } from './CompanyLegalAuditHistoryModal.tsx';
+import { ConfirmArchiveModal, EntityAuditAction } from '../cadastros/CadastrosShared.tsx';
 import {
   buildCompanyLegalMergeContext,
   formatDateBR,
@@ -580,13 +581,19 @@ export const CompanyLegalProcessList: React.FC<CompanyLegalProcessListProps> = (
                           >
                             <Copy className="w-3.5 h-3.5" />
                           </button>
+                          <EntityAuditAction
+                            entityType="company_legal_processes"
+                            entityId={proc.id}
+                            title={`Processo ${proc.processNumber}`}
+                          />
                           <button
                             type="button"
+                            disabled={proc.status === 'ARQUIVADO'}
                             onClick={() => setDeleteTarget(proc)}
-                            title="Excluir"
-                            className="p-1.5 rounded-lg border border-red-200 text-red-700 hover:bg-red-50 dark:border-red-800/70 dark:text-red-300 dark:hover:bg-red-950/60"
+                            title="Arquivar"
+                            className="p-1.5 rounded-lg border border-amber-200 text-amber-800 hover:bg-amber-50 disabled:opacity-40 dark:border-amber-800/70 dark:text-amber-300 dark:hover:bg-amber-950/60"
                           >
-                            <Trash2 className="w-3.5 h-3.5" />
+                            <Archive className="w-3.5 h-3.5" />
                           </button>
                         </div>
                       </td>
@@ -680,41 +687,14 @@ export const CompanyLegalProcessList: React.FC<CompanyLegalProcessListProps> = (
         onClose={() => setHistoryTarget(null)}
       />
 
-      {/* Delete Confirmation Modal (avoids window.confirm inside iframe) */}
-      {deleteTarget && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-4 dark:bg-slate-950/80"
-          role="alertdialog"
-          aria-modal="true"
-        >
-          <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-5 shadow-2xl space-y-3 text-xs dark:border-slate-700 dark:bg-slate-900">
-            <h4 className="text-sm font-bold text-slate-900 dark:text-slate-100">
-              Excluir o processo <span className="font-mono">{deleteTarget.processNumber}</span>?
-            </h4>
-            <p className="text-slate-600 dark:text-slate-300">
-              Esta ação removerá permanentemente o processo e todas as movimentações, prazos, audiências e anexos vinculados.
-            </p>
-            <div className="flex justify-end gap-2 pt-2">
-              <button
-                type="button"
-                disabled={deleting}
-                onClick={() => setDeleteTarget(null)}
-                className="rounded-lg border border-slate-300 bg-white px-4 py-1.5 font-semibold text-slate-700 hover:bg-slate-100 dark:border-slate-600 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
-              >
-                Cancelar
-              </button>
-              <button
-                type="button"
-                disabled={deleting}
-                onClick={() => void handleConfirmDelete()}
-                className="rounded-lg bg-red-600 px-4 py-1.5 font-semibold text-white hover:bg-red-700 disabled:opacity-50"
-              >
-                {deleting ? 'Excluindo...' : 'Excluir Processo'}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      <ConfirmArchiveModal
+        open={Boolean(deleteTarget)}
+        title={`Arquivar processo ${deleteTarget?.processNumber || ''}?`}
+        description="O processo será marcado como arquivado. Movimentações, prazos, audiências e anexos permanecerão vinculados e auditáveis."
+        busy={deleting}
+        onCancel={() => setDeleteTarget(null)}
+        onConfirm={() => void handleConfirmDelete()}
+      />
     </div>
   );
 };

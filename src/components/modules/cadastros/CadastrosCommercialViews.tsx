@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import {
+  Archive,
   ArrowDownUp,
   ArrowLeft,
   ChevronLeft,
@@ -28,7 +29,7 @@ import {
   SeriesUnitNumberingItem,
   Unit,
 } from '../../../types.ts';
-import { ConfirmDeleteModal, EntityAuditModal, formatPhoneMask } from './CadastrosShared.tsx';
+import { ConfirmArchiveModal, ConfirmDeleteModal, EntityAuditModal, formatPhoneMask } from './CadastrosShared.tsx';
 
 // =============================================================================
 // 5. BANCOS + FEBRABAN (BrasilAPI) + SUBGRADES (Serviços & Contatos)
@@ -188,7 +189,7 @@ export const BanksCrudView: React.FC<{
     try {
       await apiFetch(`/api/cadastros/banks/${deleteTarget.id}`, { method: 'DELETE' });
       setDeleteTarget(null);
-      setFeedback(`Banco "${deleteTarget.name}" excluído.`);
+      setFeedback(`Banco "${deleteTarget.name}" arquivado e inativado.`);
       await onRefresh();
     } catch (e) {
       setDeleteErr(e instanceof Error ? e.message : 'Erro ao excluir banco.');
@@ -356,10 +357,10 @@ export const BanksCrudView: React.FC<{
                               setDeleteErr('');
                               setDeleteTarget(b);
                             }}
-                            className="rounded-md border border-red-200 p-1.5 text-red-600 hover:bg-red-50 dark:border-red-800/70 dark:text-red-400 dark:hover:bg-red-950/60"
-                            title="Excluir"
+                            className="rounded-md border border-amber-200 p-1.5 text-amber-700 hover:bg-amber-50 dark:border-amber-800/70 dark:text-amber-300 dark:hover:bg-amber-950/60"
+                            title="Arquivar"
                           >
-                            <Trash2 className="w-3.5 h-3.5" />
+                            <Archive className="w-3.5 h-3.5" />
                           </button>
                         </div>
                       </td>
@@ -783,10 +784,10 @@ export const BanksCrudView: React.FC<{
         </form>
       )}
 
-      <ConfirmDeleteModal
+      <ConfirmArchiveModal
         open={Boolean(deleteTarget)}
-        title={`Excluir Banco "${deleteTarget?.name || ''}"`}
-        description="A exclusão será bloqueada se existirem admissões vinculadas a esta instituição financeira."
+        title={`Arquivar Banco "${deleteTarget?.name || ''}"`}
+        description="O banco ficará inativo para novos cadastros. Serviços, contatos, admissões e vínculos existentes serão preservados."
         busy={deleteBusy}
         error={deleteErr}
         onCancel={() => setDeleteTarget(null)}
@@ -905,7 +906,7 @@ export const ModalitiesCrudView: React.FC<{
     try {
       await apiFetch(`/api/cadastros/modalities/${deleteTarget.id}`, { method: 'DELETE' });
       setDeleteTarget(null);
-      setFeedback(`Modalidade "${deleteTarget.description}" excluída.`);
+      setFeedback(`Modalidade "${deleteTarget.description}" arquivada e inativada.`);
       await onRefresh();
     } catch (e) {
       setDeleteErr(e instanceof Error ? e.message : 'Erro ao excluir modalidade.');
@@ -1044,10 +1045,10 @@ export const ModalitiesCrudView: React.FC<{
                             setDeleteErr('');
                             setDeleteTarget(m);
                           }}
-                          className="rounded-md border border-red-200 p-1.5 text-red-600 hover:bg-red-50 dark:border-red-800/70 dark:text-red-400 dark:hover:bg-red-950/60"
-                          title="Excluir"
+                          className="rounded-md border border-amber-200 p-1.5 text-amber-700 hover:bg-amber-50 dark:border-amber-800/70 dark:text-amber-300 dark:hover:bg-amber-950/60"
+                          title="Arquivar"
                         >
-                          <Trash2 className="w-3.5 h-3.5" />
+                          <Archive className="w-3.5 h-3.5" />
                         </button>
                       </div>
                     </td>
@@ -1124,10 +1125,10 @@ export const ModalitiesCrudView: React.FC<{
         </form>
       )}
 
-      <ConfirmDeleteModal
+      <ConfirmArchiveModal
         open={Boolean(deleteTarget)}
-        title={`Excluir Modalidade "${deleteTarget?.description || ''}"`}
-        description="A exclusão será bloqueada se existir admissão ou serviço bancário vinculado a esta modalidade."
+        title={`Arquivar Modalidade "${deleteTarget?.description || ''}"`}
+        description="A modalidade ficará inativa para novos cadastros. Admissões e serviços bancários vinculados serão preservados."
         busy={deleteBusy}
         error={deleteErr}
         onCancel={() => setDeleteTarget(null)}
@@ -1263,7 +1264,7 @@ export const ProductsCrudView: React.FC<{
     try {
       await apiFetch(`/api/cadastros/products/${deleteTarget.id}`, { method: 'DELETE' });
       setDeleteTarget(null);
-      setFeedback(`Produto "${deleteTarget.description}" excluído.`);
+      setFeedback(`Produto "${deleteTarget.description}" arquivado e inativado.`);
       await onRefresh();
     } catch (e) {
       setDeleteErr(e instanceof Error ? e.message : 'Erro ao excluir produto.');
@@ -1345,7 +1346,12 @@ export const ProductsCrudView: React.FC<{
                     <td className="py-3 px-4 font-mono font-semibold text-slate-700 dark:text-slate-200">
                       {p.type === 'MATERIAL' ? 'Material' : 'Serviço'}
                     </td>
-                    <td className="py-3 px-4 font-bold text-slate-900 dark:text-slate-100">{p.description}</td>
+                    <td className="py-3 px-4 font-bold text-slate-900 dark:text-slate-100">
+                      {p.description}
+                      <span className={`ml-2 text-[10px] ${p.active === false ? 'text-amber-700 dark:text-amber-300' : 'text-emerald-700 dark:text-emerald-300'}`}>
+                        {p.active === false ? 'Arquivado' : 'Ativo'}
+                      </span>
+                    </td>
                     <td className="py-3 px-4 font-mono text-slate-700 dark:text-slate-200">{p.unitName || '—'}</td>
                     <td className="py-3 px-4 text-right whitespace-nowrap">
                       <div className="inline-flex items-center gap-1">
@@ -1375,14 +1381,15 @@ export const ProductsCrudView: React.FC<{
                         </button>
                         <button
                           type="button"
+                          disabled={p.active === false}
                           onClick={() => {
                             setDeleteErr('');
                             setDeleteTarget(p);
                           }}
-                          className="rounded-md border border-red-200 p-1.5 text-red-600 hover:bg-red-50 dark:border-red-800/70 dark:text-red-400 dark:hover:bg-red-950/60"
-                          title="Excluir"
+                          className="rounded-md border border-amber-200 p-1.5 text-amber-700 hover:bg-amber-50 dark:border-amber-800/70 dark:text-amber-300 dark:hover:bg-amber-950/60"
+                          title="Arquivar"
                         >
-                          <Trash2 className="w-3.5 h-3.5" />
+                          <Archive className="w-3.5 h-3.5" />
                         </button>
                       </div>
                     </td>
@@ -1532,10 +1539,10 @@ export const ProductsCrudView: React.FC<{
         </div>
       )}
 
-      <ConfirmDeleteModal
+      <ConfirmArchiveModal
         open={Boolean(deleteTarget)}
-        title={`Excluir Produto "${deleteTarget?.description || ''}"`}
-        description="Tem certeza que deseja excluir este item do catálogo de produtos e serviços?"
+        title={`Arquivar Produto "${deleteTarget?.description || ''}"`}
+        description="O item ficará inativo no catálogo. Dados e vínculos serão preservados; você poderá reativá-lo pela edição."
         busy={deleteBusy}
         error={deleteErr}
         onCancel={() => setDeleteTarget(null)}
@@ -1659,7 +1666,7 @@ export const SeriesCrudView: React.FC<{
     try {
       await apiFetch(`/api/cadastros/series/${deleteTarget.id}`, { method: 'DELETE' });
       setDeleteTarget(null);
-      setFeedback(`Série "${deleteTarget.sigla}" excluída.`);
+      setFeedback(`Série "${deleteTarget.sigla}" arquivada e inativada.`);
       await onRefresh();
     } catch (e) {
       setDeleteErr(e instanceof Error ? e.message : 'Erro ao excluir série.');
@@ -1735,6 +1742,9 @@ export const SeriesCrudView: React.FC<{
                     <td className="py-3 px-4 font-mono font-extrabold text-slate-900 dark:text-slate-100">
                       {s.sigla}
                       {s.isDefault && <span className="ml-2 text-[10px] font-sans text-emerald-700 uppercase dark:text-emerald-300">Padrão</span>}
+                      <span className={`ml-2 text-[10px] font-sans ${s.active === false ? 'text-amber-700 dark:text-amber-300' : 'text-emerald-700 dark:text-emerald-300'}`}>
+                        {s.active === false ? 'Arquivada' : 'Ativa'}
+                      </span>
                     </td>
                     <td className="py-3 px-4 font-semibold text-slate-800 dark:text-slate-100">{s.description}</td>
                     <td className="py-3 px-4 font-mono tabular-nums text-slate-700 dark:text-slate-200">{s.generalNumber}</td>
@@ -1767,14 +1777,15 @@ export const SeriesCrudView: React.FC<{
                         </button>
                         <button
                           type="button"
+                          disabled={s.active === false}
                           onClick={() => {
                             setDeleteErr('');
                             setDeleteTarget(s);
                           }}
-                          className="rounded-md border border-red-200 p-1.5 text-red-600 hover:bg-red-50 dark:border-red-800/70 dark:text-red-400 dark:hover:bg-red-950/60"
-                          title="Excluir"
+                          className="rounded-md border border-amber-200 p-1.5 text-amber-700 hover:bg-amber-50 dark:border-amber-800/70 dark:text-amber-300 dark:hover:bg-amber-950/60"
+                          title="Arquivar"
                         >
-                          <Trash2 className="w-3.5 h-3.5" />
+                          <Archive className="w-3.5 h-3.5" />
                         </button>
                       </div>
                     </td>
@@ -1954,10 +1965,10 @@ export const SeriesCrudView: React.FC<{
         </form>
       )}
 
-      <ConfirmDeleteModal
+      <ConfirmArchiveModal
         open={Boolean(deleteTarget)}
-        title={`Excluir Série "${deleteTarget?.sigla || ''}"`}
-        description="A exclusão será bloqueada se existirem admissões utilizando esta sigla."
+        title={`Arquivar Série "${deleteTarget?.sigla || ''}"`}
+        description="A série ficará inativa para novos cadastros. Numeração, admissões e vínculos existentes serão preservados."
         busy={deleteBusy}
         error={deleteErr}
         onCancel={() => setDeleteTarget(null)}

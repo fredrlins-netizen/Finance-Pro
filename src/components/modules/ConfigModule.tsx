@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
   ArrowLeft,
+  Archive,
   BookOpen,
   Building2,
   ClipboardCheck,
@@ -24,7 +25,6 @@ import {
   ShieldAlert,
   Sliders,
   Sparkles,
-  Trash2,
   Upload,
   X,
 } from 'lucide-react';
@@ -47,7 +47,11 @@ import {
   Unit,
   UserGroup,
 } from '../../types.ts';
-import { ConfirmDeleteModal, EntityAuditModal } from './cadastros/CadastrosShared.tsx';
+import {
+  ConfirmArchiveModal,
+  EntityAuditAction,
+  EntityAuditModal,
+} from './cadastros/CadastrosShared.tsx';
 import {
   ConfigUazapiView,
   ConfigUnitsView,
@@ -239,7 +243,7 @@ export const ConfigModule: React.FC<ConfigModuleProps> = ({
     }>
   >([]);
   const [customFields, setCustomFields] = useState<
-    Array<{ id: number; module: string; fieldKey: string; label: string; fieldType: string; required?: boolean }>
+    Array<{ id: number; module: string; fieldKey: string; label: string; fieldType: string; required?: boolean; active?: boolean }>
   >([]);
   const [paymentCategories, setPaymentCategories] = useState<
     Array<{ id: number; name: string; providerCode: string; active?: boolean }>
@@ -286,11 +290,13 @@ export const ConfigModule: React.FC<ConfigModuleProps> = ({
   const [fieldKey, setFieldKey] = useState('');
   const [fieldLabel, setFieldLabel] = useState('');
   const [fieldType, setFieldType] = useState('text');
+  const [fieldActive, setFieldActive] = useState(true);
   const [deleteFieldId, setDeleteFieldId] = useState<number | null>(null);
 
   const [editCatId, setEditCatId] = useState<number | null>(null);
   const [catName, setCatName] = useState('');
   const [catProvider, setCatProvider] = useState('custom');
+  const [catActive, setCatActive] = useState(true);
   const [deleteCatId, setDeleteCatId] = useState<number | null>(null);
   const [deleteCatErr, setDeleteCatErr] = useState('');
 
@@ -379,6 +385,7 @@ export const ConfigModule: React.FC<ConfigModuleProps> = ({
           label: string;
           fieldType: string;
           required?: boolean;
+          active?: boolean;
         }>;
         paymentCategories: Array<{ id: number; name: string; providerCode: string; active?: boolean }>;
         settings: Record<string, Record<string, unknown>>;
@@ -479,6 +486,7 @@ export const ConfigModule: React.FC<ConfigModuleProps> = ({
         fieldKey: fieldKey.trim(),
         label: fieldLabel.trim(),
         fieldType,
+        active: fieldActive,
       };
       if (editFieldId) {
         await apiFetch(`/api/config/custom-fields/${editFieldId}`, {
@@ -496,6 +504,7 @@ export const ConfigModule: React.FC<ConfigModuleProps> = ({
       setEditFieldId(null);
       setFieldKey('');
       setFieldLabel('');
+      setFieldActive(true);
       await loadAll();
     } finally {
       setBusy(false);
@@ -507,7 +516,7 @@ export const ConfigModule: React.FC<ConfigModuleProps> = ({
     if (!catName.trim()) return;
     setBusy(true);
     try {
-      const payload = { name: catName.trim(), providerCode: catProvider.trim() || 'custom' };
+      const payload = { name: catName.trim(), providerCode: catProvider.trim() || 'custom', active: catActive };
       if (editCatId) {
         await apiFetch(`/api/config/payment-categories/${editCatId}`, {
           method: 'PUT',
@@ -524,6 +533,7 @@ export const ConfigModule: React.FC<ConfigModuleProps> = ({
       setEditCatId(null);
       setCatName('');
       setCatProvider('custom');
+      setCatActive(true);
       await loadAll();
     } finally {
       setBusy(false);
@@ -934,6 +944,11 @@ export const ConfigModule: React.FC<ConfigModuleProps> = ({
                       <td className="px-4 py-2.5 text-right whitespace-nowrap">
                         {isAdmin && (
                           <div className="inline-flex gap-1">
+                            <EntityAuditAction
+                              entityType="work_schedules"
+                              entityId={s.id}
+                              title={s.targetLabel}
+                            />
                             <button
                               type="button"
                               onClick={() => {
@@ -953,9 +968,11 @@ export const ConfigModule: React.FC<ConfigModuleProps> = ({
                             <button
                               type="button"
                               onClick={() => setDeleteSchedId(s.id)}
-                              className="rounded-md p-1.5 text-red-600 hover:bg-red-50 dark:text-red-400 dark:hover:bg-red-950/60"
+                              title="Arquivar regra"
+                              disabled={!s.active}
+                              className="rounded-md p-1.5 text-amber-700 hover:bg-amber-50 disabled:opacity-40 dark:text-amber-300 dark:hover:bg-amber-950/40"
                             >
-                              <Trash2 className="w-3.5 h-3.5" />
+                              <Archive className="w-3.5 h-3.5" />
                             </button>
                           </div>
                         )}
@@ -1079,17 +1096,17 @@ export const ConfigModule: React.FC<ConfigModuleProps> = ({
             </div>
           )}
 
-          <ConfirmDeleteModal
+          <ConfirmArchiveModal
             open={Boolean(deleteSchedId)}
-            title="Remover Regra de Horário?"
-            description="A janela selecionada será excluída do Quadro de Horários."
+            title="Arquivar Regra de Horário?"
+            description="A regra ficará inativa e continuará registrada para auditoria. Você poderá reativá-la pela edição."
             onCancel={() => setDeleteSchedId(null)}
             onConfirm={async () => {
               if (!deleteSchedId) return;
               await apiFetch(`/api/config/schedules/${deleteSchedId}`, { method: 'DELETE' });
               setDeleteSchedId(null);
               await loadAll();
-              showToast('Regra removida.');
+              showToast('Regra arquivada e inativada.');
             }}
           />
         </div>
@@ -1136,6 +1153,16 @@ export const ConfigModule: React.FC<ConfigModuleProps> = ({
                   placeholder="Rótulo visível"
                   className="rounded-lg border border-slate-200 px-3 py-2 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                 />
+                {editFieldId && (
+                  <label className="sm:col-span-2 inline-flex items-center gap-2 text-[11px] font-semibold text-slate-700 dark:text-slate-200">
+                    <input
+                      type="checkbox"
+                      checked={fieldActive}
+                      onChange={(e) => setFieldActive(e.target.checked)}
+                    />
+                    Campo ativo
+                  </label>
+                )}
                 <div className="sm:col-span-2 flex justify-end gap-2">
                   {editFieldId && (
                     <button
@@ -1144,6 +1171,7 @@ export const ConfigModule: React.FC<ConfigModuleProps> = ({
                         setEditFieldId(null);
                         setFieldKey('');
                         setFieldLabel('');
+                        setFieldActive(true);
                       }}
                       className="rounded-lg border border-slate-200 px-3 py-1.5 font-semibold text-slate-600 dark:border-slate-700 dark:text-slate-300"
                     >
@@ -1165,13 +1193,19 @@ export const ConfigModule: React.FC<ConfigModuleProps> = ({
               {customFields.map((f) => (
                 <div key={f.id} className="py-2.5 flex items-center justify-between gap-2">
                   <div>
-                    <div className="font-semibold text-slate-900 dark:text-slate-100">{f.label}</div>
+                    <div className="font-semibold text-slate-900 dark:text-slate-100">
+                      {f.label}
+                      <span className={`ml-2 text-[10px] ${f.active === false ? 'text-amber-700 dark:text-amber-300' : 'text-emerald-700 dark:text-emerald-300'}`}>
+                        {f.active === false ? 'Arquivado' : 'Ativo'}
+                      </span>
+                    </div>
                     <div className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
                       {f.module} · {f.fieldKey} ({f.fieldType})
                     </div>
                   </div>
                   {isAdmin && (
                     <div className="inline-flex gap-1">
+                      <EntityAuditAction entityType="custom_fields" entityId={f.id} title={f.label} />
                       <button
                         type="button"
                         onClick={() => {
@@ -1180,6 +1214,7 @@ export const ConfigModule: React.FC<ConfigModuleProps> = ({
                           setFieldKey(f.fieldKey);
                           setFieldLabel(f.label);
                           setFieldType(f.fieldType || 'text');
+                          setFieldActive(f.active !== false);
                         }}
                         className="rounded p-1.5 text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800"
                       >
@@ -1188,9 +1223,11 @@ export const ConfigModule: React.FC<ConfigModuleProps> = ({
                       <button
                         type="button"
                         onClick={() => setDeleteFieldId(f.id)}
-                        className="rounded p-1.5 text-red-600 hover:bg-red-50 dark:text-red-400 dark:hover:bg-red-950/60"
+                        title="Arquivar campo"
+                        disabled={f.active === false}
+                        className="rounded p-1.5 text-amber-700 hover:bg-amber-50 disabled:opacity-40 dark:text-amber-300 dark:hover:bg-amber-950/40"
                       >
-                        <Trash2 className="w-3.5 h-3.5" />
+                        <Archive className="w-3.5 h-3.5" />
                       </button>
                     </div>
                   )}
@@ -1219,6 +1256,16 @@ export const ConfigModule: React.FC<ConfigModuleProps> = ({
                   placeholder="Provedor (santander/pix)"
                   className="rounded-lg border border-slate-200 px-3 py-2 font-mono dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                 />
+                {editCatId && (
+                  <label className="sm:col-span-3 inline-flex items-center gap-2 text-[11px] font-semibold text-slate-700 dark:text-slate-200">
+                    <input
+                      type="checkbox"
+                      checked={catActive}
+                      onChange={(e) => setCatActive(e.target.checked)}
+                    />
+                    Categoria ativa
+                  </label>
+                )}
                 <div className="sm:col-span-3 flex justify-end gap-2">
                   {editCatId && (
                     <button
@@ -1227,6 +1274,7 @@ export const ConfigModule: React.FC<ConfigModuleProps> = ({
                         setEditCatId(null);
                         setCatName('');
                         setCatProvider('custom');
+                        setCatActive(true);
                       }}
                       className="rounded-lg border border-slate-200 px-3 py-1.5 font-semibold text-slate-600 dark:border-slate-700 dark:text-slate-300"
                     >
@@ -1250,15 +1298,20 @@ export const ConfigModule: React.FC<ConfigModuleProps> = ({
                   <div>
                     <span className="font-semibold text-slate-900 dark:text-slate-100">{c.name}</span>
                     <span className="font-mono text-[11px] text-slate-500 ml-2 dark:text-slate-400">· {c.providerCode}</span>
+                    <span className={`ml-2 text-[10px] ${c.active === false ? 'text-amber-700 dark:text-amber-300' : 'text-emerald-700 dark:text-emerald-300'}`}>
+                      {c.active === false ? 'Inativa' : 'Ativa'}
+                    </span>
                   </div>
                   {isAdmin && (
                     <div className="inline-flex gap-1">
+                      <EntityAuditAction entityType="payment_categories" entityId={c.id} title={c.name} />
                       <button
                         type="button"
                         onClick={() => {
                           setEditCatId(c.id);
                           setCatName(c.name);
                           setCatProvider(c.providerCode);
+                          setCatActive(c.active !== false);
                         }}
                         className="rounded p-1.5 text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800"
                       >
@@ -1266,13 +1319,15 @@ export const ConfigModule: React.FC<ConfigModuleProps> = ({
                       </button>
                       <button
                         type="button"
+                        disabled={c.active === false}
                         onClick={() => {
                           setDeleteCatErr('');
                           setDeleteCatId(c.id);
                         }}
-                        className="rounded p-1.5 text-red-600 hover:bg-red-50 dark:text-red-400 dark:hover:bg-red-950/60"
+                        title="Arquivar categoria"
+                        className="rounded p-1.5 text-amber-700 hover:bg-amber-50 disabled:opacity-40 dark:text-amber-300 dark:hover:bg-amber-950/40"
                       >
-                        <Trash2 className="w-3.5 h-3.5" />
+                        <Archive className="w-3.5 h-3.5" />
                       </button>
                     </div>
                   )}
@@ -1281,24 +1336,24 @@ export const ConfigModule: React.FC<ConfigModuleProps> = ({
             </div>
           </div>
 
-          <ConfirmDeleteModal
+          <ConfirmArchiveModal
             open={Boolean(deleteFieldId)}
-            title="Excluir Campo Customizado?"
-            description="O metadado do campo será removido da configuração do módulo."
+            title="Arquivar Campo Customizado?"
+            description="O campo ficará arquivado, mas seus dados e o registro de auditoria serão preservados. Você poderá reativá-lo pela edição."
             onCancel={() => setDeleteFieldId(null)}
             onConfirm={async () => {
               if (!deleteFieldId) return;
               await apiFetch(`/api/config/custom-fields/${deleteFieldId}`, { method: 'DELETE' });
               setDeleteFieldId(null);
               await loadAll();
-              showToast('Campo removido.');
+              showToast('Campo arquivado.');
             }}
           />
 
-          <ConfirmDeleteModal
+          <ConfirmArchiveModal
             open={Boolean(deleteCatId)}
-            title="Excluir Categoria de Pagamento?"
-            description="Categorias vinculadas a títulos financeiros existentes não podem ser excluídas."
+            title="Arquivar Categoria de Pagamento?"
+            description="A categoria será inativada para novos lançamentos. Títulos existentes e seus vínculos serão preservados."
             error={deleteCatErr}
             onCancel={() => setDeleteCatId(null)}
             onConfirm={async () => {
@@ -1307,9 +1362,9 @@ export const ConfigModule: React.FC<ConfigModuleProps> = ({
                 await apiFetch(`/api/config/payment-categories/${deleteCatId}`, { method: 'DELETE' });
                 setDeleteCatId(null);
                 await loadAll();
-                showToast('Categoria removida.');
+                showToast('Categoria arquivada e inativada.');
               } catch (err) {
-                setDeleteCatErr(err instanceof Error ? err.message : 'Erro ao excluir categoria.');
+                setDeleteCatErr(err instanceof Error ? err.message : 'Erro ao arquivar categoria.');
               }
             }}
           />

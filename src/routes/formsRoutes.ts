@@ -961,22 +961,27 @@ export function registerFormsRoutes(
         return res.status(403).json({ error: 'Acesso negado.' });
       }
 
-      await db.delete(customForms).where(eq(customForms.id, id));
+      const [archived] = await db
+        .update(customForms)
+        .set({ status: 'arquivado', updatedAt: new Date() })
+        .where(eq(customForms.id, id))
+        .returning();
+      if (!archived) return res.status(404).json({ error: 'Formulário não encontrado.' });
       await db.insert(auditLogs).values({
         userId: req.authUser!.id,
         userName: req.authUser!.name,
-        action: 'DELETE_FORM',
+        action: 'ARCHIVE_FORM',
         entityType: 'custom_forms',
         entityId: String(id),
-        details: { code: existing.code, title: existing.title },
+        details: { code: existing.code, title: existing.title, oldStatus: existing.status, newStatus: archived.status },
         unitId: existing.unitId || req.activeUnitId || 1,
       });
 
-      deps.broadcast('forms_updated', { action: 'deleted', formId: id });
-      res.json({ ok: true });
+      deps.broadcast('forms_updated', { action: 'archived', formId: id });
+      res.json({ ok: true, form: archived });
     } catch (err) {
       console.error('DELETE /api/forms/:id error:', err);
-      res.status(500).json({ error: sanitizeErrorMessage(err, 'Erro ao excluir formulário.') });
+      res.status(500).json({ error: sanitizeErrorMessage(err, 'Erro ao arquivar formulário.') });
     }
   });
 
@@ -1311,7 +1316,7 @@ export function registerFormsRoutes(
       const rows = await db
         .select()
         .from(formTemplates)
-        .where(sql`${formTemplates.menuIds} @> ${JSON.stringify([menuId])}::jsonb`)
+        .where(and(eq(formTemplates.isActive, true), sql`${formTemplates.menuIds} @> ${JSON.stringify([menuId])}::jsonb`))
         .orderBy(asc(formTemplates.name));
 
       res.json({ items: rows });
@@ -1513,6 +1518,7 @@ export function registerFormsRoutes(
         footer: string;
         menuIds: string[];
         docxTemplate: string | null;
+        isActive: boolean;
       }>;
 
       const name = String(body.name || '').trim();
@@ -1577,6 +1583,7 @@ export function registerFormsRoutes(
         footer: string;
         menuIds: string[];
         docxTemplate: string | null;
+        isActive: boolean;
       }>;
 
       let nextName = existing.name;
@@ -1609,6 +1616,7 @@ export function registerFormsRoutes(
           ...(body.docxTemplate !== undefined
             ? { docxTemplate: body.docxTemplate ? String(body.docxTemplate) : null }
             : {}),
+          isActive: body.isActive !== false,
           updatedAt: new Date(),
         })
         .where(eq(formTemplates.id, id))
@@ -1674,22 +1682,27 @@ export function registerFormsRoutes(
       const [existing] = await db.select().from(formTemplates).where(eq(formTemplates.id, id)).limit(1);
       if (!existing) return res.status(404).json({ error: 'Formulário não encontrado.' });
 
-      await db.delete(formTemplates).where(eq(formTemplates.id, id));
+      const [archived] = await db
+        .update(formTemplates)
+        .set({ isActive: false, updatedAt: new Date() })
+        .where(eq(formTemplates.id, id))
+        .returning();
+      if (!archived) return res.status(404).json({ error: 'Formulário não encontrado.' });
       await db.insert(auditLogs).values({
         userId: req.authUser!.id,
         userName: req.authUser!.name,
-        action: 'DELETE_FORM_TEMPLATE',
+        action: 'ARCHIVE_FORM_TEMPLATE',
         entityType: 'form_templates',
         entityId: id,
-        details: { name: existing.name },
+        details: { name: existing.name, oldStatus: existing.isActive ? 'ativo' : 'arquivado', newStatus: 'arquivado' },
         unitId: req.activeUnitId || 1,
       });
 
-      deps.broadcast('forms_updated', { action: 'template_deleted', templateId: id });
-      res.json({ success: true, message: 'Formulário excluído com sucesso' });
+      deps.broadcast('forms_updated', { action: 'template_archived', templateId: id });
+      res.json({ success: true, message: 'Formulário arquivado com sucesso', item: archived });
     } catch (err) {
       console.error('DELETE /api/form-templates/:id error:', err);
-      res.status(500).json({ error: 'Erro ao excluir modelo de formulário.' });
+      res.status(500).json({ error: 'Erro ao arquivar modelo de formulário.' });
     }
   });
 

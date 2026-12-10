@@ -172,6 +172,7 @@ export interface UserGroup {
   id: number;
   name: string;
   description: string;
+  active?: boolean;
   modulePermissions: Record<string, boolean>;
   fieldPermissions: Record<string, Record<string, 'edit' | 'read' | 'hidden'>>;
   documentPermissions?: DocumentPermissionGroupMatrix;
@@ -233,6 +234,7 @@ export interface AuditCritiqueRound {
   round: number;
   author: string;
   reason: string;
+  active?: boolean;
   createdAt: string;
   commercialResponse?: string;
   respondedBy?: string;
@@ -493,6 +495,7 @@ export interface ScheduleBlock {
   startAt: string;
   endAt: string;
   reason: string;
+  active?: boolean;
   createdBy: string;
 }
 
@@ -633,6 +636,7 @@ export interface ScheduleWaitlistItem {
   desiredDate: string;
   desiredTime: string;
   notes: string;
+  active?: boolean;
   createdBy: string;
   createdAt: string;
 }
@@ -829,6 +833,7 @@ export interface Negotiation {
   estimatedSavingsCents: number;
   targetDeadline: string;
   status: string;
+  active?: boolean;
   negotiationStatus?: NegotiationStatusType | string;
   contacts?: NegotiationContactItem[];
   proposals?: NegotiationProposalItem[];
@@ -923,6 +928,7 @@ export interface FinancialTitle {
   forecastDate?: string | null;
   paidAt: string | null;
   status: string;
+  archivedAt?: string | null;
   collectionStatus?: 'EM_DIA' | 'COBRAR' | 'NAO_COBRAR' | string;
   accountingType?: 'CONTABIL' | 'NAO_CONTABIL' | string;
   boletoProvider: string;
@@ -1072,6 +1078,7 @@ export interface CollectionNote {
   otherStatusDetail?: string;
   nextContactDate?: string;
   note: string;
+  active?: boolean;
   debtSnapshotJson?: CollectionDebtSnapshot | null;
   attachmentsJson?: CollectionNoteAttachment[];
   cancelRequest: CollectionCancelRequestInfo | null;
@@ -1215,6 +1222,7 @@ export interface HelpCenterTopic {
   summary: string;
   keywords: string[];
   htmlContent: string;
+  active?: boolean;
   updatedAt?: string;
 }
 
@@ -1364,6 +1372,7 @@ export interface ProductItem {
   description: string;
   unitId: number | null;
   unitName?: string;
+  active?: boolean;
 }
 
 export interface SeriesUnitNumberingItem {
@@ -1379,6 +1388,7 @@ export interface SeriesItem {
   description: string;
   generalNumber: number;
   isDefault: boolean;
+  active?: boolean;
   unitNumbering: SeriesUnitNumberingItem[];
 }
 
@@ -1567,6 +1577,7 @@ export interface CollectionReport {
   rowsJson: Array<Record<string, string | number>>;
   chartSeriesJson: CollectionReportChartPoint[];
   provider: string;
+  active?: boolean;
   createdByUserId?: number | null;
   createdByName: string;
   unitId?: number | null;
@@ -2066,6 +2077,7 @@ export interface FormTemplateItem {
   header: string;
   footer: string;
   menuIds: string[];
+  isActive?: boolean;
   docxTemplate?: string | null;
   createdAt: string;
   updatedAt: string;

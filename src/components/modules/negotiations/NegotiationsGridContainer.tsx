@@ -1,16 +1,18 @@
 import React from 'react';
 import {
   ArrowUpDown,
+  Archive,
   ChevronDown,
   ChevronRight,
   ExternalLink,
   Plus,
   Search,
-  Trash2,
+  RotateCcw,
   User,
 } from 'lucide-react';
 import { formatBRL, formatDateBR } from '../../../lib/api.ts';
 import type { BankItem, CollaboratorItem, Negotiation } from '../../../types.ts';
+import { EntityAuditAction } from '../cadastros/CadastrosShared.tsx';
 import { NEGOTIATION_STATUS_CONFIG } from './types.ts';
 
 export type NegotiationSortField =
@@ -56,6 +58,7 @@ interface NegotiationsGridContainerProps {
   onSelectNegotiation: (id: number) => void;
   onOpenClientModal: (neg: Negotiation) => void;
   onRequestDelete: (neg: Negotiation) => void;
+  onRestore: (neg: Negotiation) => void;
 }
 
 export const NegotiationsGridContainer: React.FC<NegotiationsGridContainerProps> = ({
@@ -82,6 +85,7 @@ export const NegotiationsGridContainer: React.FC<NegotiationsGridContainerProps>
   onSelectNegotiation,
   onOpenClientModal,
   onRequestDelete,
+  onRestore,
 }) => {
   const hasActiveFilter =
     Boolean(searchTerm) ||
@@ -337,6 +341,11 @@ export const NegotiationsGridContainer: React.FC<NegotiationsGridContainerProps>
                           <span className={`h-1.5 w-1.5 rounded-full ${stCfg.dotClass}`} />
                           {stCfg.label}
                         </span>
+                        {neg.active === false && (
+                          <span className="ml-1 rounded border border-amber-300 px-1.5 py-0.5 text-[10px] font-bold uppercase text-amber-700 dark:border-amber-700 dark:text-amber-300">
+                            Arquivada
+                          </span>
+                        )}
                       </td>
                       <td className="px-4 py-3 font-mono tabular-nums whitespace-nowrap">
                         {neg.nextContactDate ? (
@@ -369,14 +378,16 @@ export const NegotiationsGridContainer: React.FC<NegotiationsGridContainerProps>
                           >
                             <ExternalLink className="w-4 h-4" />
                           </button>
-                          <button
-                            type="button"
-                            onClick={() => onRequestDelete(neg)}
-                            className="rounded-md p-1.5 text-red-500 hover:bg-red-50 hover:text-red-700 dark:hover:bg-red-950/60"
-                            title="Excluir Negociação"
-                          >
-                            <Trash2 className="w-4 h-4" />
-                          </button>
+                          <EntityAuditAction entityType="negotiation" entityId={neg.id} title={`${neg.clientName} · ${neg.bankName}`} />
+                          {neg.active === false ? (
+                            <button type="button" onClick={() => onRestore(neg)} className="rounded-md p-1.5 text-emerald-700 hover:bg-emerald-50 dark:text-emerald-300 dark:hover:bg-emerald-950/60" title="Restaurar negociação">
+                              <RotateCcw className="w-4 h-4" />
+                            </button>
+                          ) : (
+                            <button type="button" onClick={() => onRequestDelete(neg)} className="rounded-md p-1.5 text-amber-700 hover:bg-amber-50 dark:text-amber-300 dark:hover:bg-amber-950/60" title="Arquivar negociação">
+                              <Archive className="w-4 h-4" />
+                            </button>
+                          )}
                         </div>
                       </td>
                     </tr>
@@ -457,14 +468,16 @@ export const NegotiationsGridContainer: React.FC<NegotiationsGridContainerProps>
                       >
                         Abrir Ficha
                       </button>
-                      <button
-                        type="button"
-                        onClick={() => onRequestDelete(neg)}
-                        className="rounded-lg border border-red-200 p-1.5 text-red-600 hover:bg-red-50 dark:border-red-800/70 dark:text-red-400 dark:hover:bg-red-950/60"
-                        title="Excluir"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
+                      <EntityAuditAction entityType="negotiation" entityId={neg.id} title={`${neg.clientName} · ${neg.bankName}`} />
+                      {neg.active === false ? (
+                        <button type="button" onClick={() => onRestore(neg)} className="rounded-lg border border-emerald-200 p-1.5 text-emerald-700 dark:border-emerald-800/70 dark:text-emerald-300" title="Restaurar">
+                          <RotateCcw className="w-3.5 h-3.5" />
+                        </button>
+                      ) : (
+                        <button type="button" onClick={() => onRequestDelete(neg)} className="rounded-lg border border-amber-200 p-1.5 text-amber-700 dark:border-amber-800/70 dark:text-amber-300" title="Arquivar">
+                          <Archive className="w-3.5 h-3.5" />
+                        </button>
+                      )}
                     </div>
                   </div>
                 </div>

@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  Archive,
   AppWindow,
   Check,
   Copy,
@@ -10,7 +11,6 @@ import {
   Play,
   Search,
   Sparkles,
-  Trash2,
   X,
 } from 'lucide-react';
 import type { CustomFormItem, CustomFormSettings } from '../../../types.ts';
@@ -403,10 +403,11 @@ export const FormCatalogContainer: React.FC<FormCatalogContainerProps> = ({
                         <button
                           type="button"
                           onClick={() => onDeleteForm(f)}
-                          title="Excluir formulário"
-                          className="rounded-md border border-slate-200 p-1.5 text-slate-500 hover:bg-red-50 hover:text-red-700 hover:border-red-200 dark:border-slate-700 dark:text-slate-400 dark:hover:bg-red-950/60"
+                          disabled={f.status === 'arquivado'}
+                          title="Arquivar formulário"
+                          className="rounded-md border border-amber-200 p-1.5 text-amber-700 hover:bg-amber-50 hover:text-amber-800 disabled:opacity-40 dark:border-amber-800/70 dark:text-amber-300 dark:hover:bg-amber-950/60"
                         >
-                          <Trash2 className="w-3.5 h-3.5" />
+                          <Archive className="w-3.5 h-3.5" />
                         </button>
                       </div>
                     </td>

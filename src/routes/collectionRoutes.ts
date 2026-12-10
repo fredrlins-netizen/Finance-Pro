@@ -159,11 +159,11 @@ export function registerCollectionRoutes(
         db
           .select()
           .from(financialTitles)
-          .where(eq(financialTitles.scope, 'RECEBER'))
+          .where(and(eq(financialTitles.scope, 'RECEBER'), isNull(financialTitles.archivedAt)))
           .orderBy(asc(financialTitles.dueDate), asc(financialTitles.id)),
         db.select().from(titleSettlements).orderBy(desc(titleSettlements.settlementDate), desc(titleSettlements.id)),
         db.select().from(clients).orderBy(asc(clients.fullName)),
-        db.select().from(paymentCategories),
+        db.select().from(paymentCategories).where(eq(paymentCategories.active, true)),
         db
           .select({
             id: users.id,
@@ -207,9 +207,9 @@ export function registerCollectionRoutes(
         db.select().from(systemSettings).where(eq(systemSettings.key, 'gotalk_config')).limit(1),
       ]);
 
-      const cases = allowedUnits === null ? rawCases : rawCases.filter((c) => allowUnit(c.unitId));
       const receberTitles = allowedUnits === null ? rawReceberTitles : rawReceberTitles.filter((t) => allowUnit(t.unitId));
       const receberTitleIdSet = new Set(receberTitles.map((t) => t.id));
+      const cases = rawCases.filter((c) => allowUnit(c.unitId) && receberTitleIdSet.has(c.titleId));
       const settlements = allowedUnits === null ? rawSettlements : rawSettlements.filter((s) => receberTitleIdSet.has(s.titleId));
       const allClients = allowedUnits === null ? rawAllClients : rawAllClients.filter((c) => allowUnit(c.unitId));
       const docs = allowedUnits === null ? rawDocs : rawDocs.filter((d) => allowUnit(d.unitId));
@@ -1450,6 +1450,7 @@ export function registerCollectionRoutes(
         debtSnapshotJson: CollectionDebtSnapshot | null;
         attachmentsJson: CollectionNoteAttachment[];
         cancelRequest: CollectionCancelRequestInfo | null;
+        active: boolean;
       }>;
       if (b.note !== undefined && !String(b.note).trim()) {
         return res.status(400).json({ error: 'O texto da nota não pode ser vazio.' });
@@ -1482,6 +1483,7 @@ export function registerCollectionRoutes(
           ...(b.debtSnapshotJson !== undefined ? { debtSnapshotJson: b.debtSnapshotJson } : {}),
           ...(b.attachmentsJson !== undefined ? { attachmentsJson: b.attachmentsJson } : {}),
           ...(b.cancelRequest !== undefined ? { cancelRequest: b.cancelRequest } : {}),
+          active: b.active !== false,
           updatedAt: new Date(),
         })
         .where(eq(collectionNotes.id, id))
@@ -1525,20 +1527,25 @@ export function registerCollectionRoutes(
         return res.status(403).json({ error: 'Sem permissão para excluir notas desta unidade.' });
       }
 
-      await db.delete(collectionNotes).where(eq(collectionNotes.id, id));
+      const [archived] = await db
+        .update(collectionNotes)
+        .set({ active: false, updatedAt: new Date() })
+        .where(eq(collectionNotes.id, id))
+        .returning();
+      if (!archived) return res.status(404).json({ error: 'Nota não encontrada.' });
 
       await db.insert(auditLogs).values({
         userId: req.authUser?.id ?? null,
         userName: req.authUser?.name || 'Sistema',
-        action: 'COLLECTION_NOTE_DELETED',
+        action: 'COLLECTION_NOTE_ARCHIVED',
         entityType: existing.titleId ? 'CONTA_RECEBER' : 'NOTA_COBRANCA',
         entityId: String(existing.titleId || existing.id),
         details: {
           changes: [
             {
-              field: 'Exclusão de Nota de Cobrança',
+              field: 'Arquivamento de Nota de Cobrança',
               from: `${existing.channel} · ${existing.negotiationStatus} — ${existing.note.slice(0, 100)}`,
-              to: 'REMOVIDA',
+              to: 'ARQUIVADA',
             },
           ],
           noteId: existing.id,
@@ -1546,11 +1553,11 @@ export function registerCollectionRoutes(
         unitId: existing.unitId || req.activeUnitId || 1,
       });
 
-      deps.broadcast('collection:note', { action: 'deleted', id });
-      res.json({ ok: true });
+      deps.broadcast('collection:note', { action: 'archived', id });
+      res.json({ ok: true, note: archived });
     } catch (error) {
       console.error('DELETE /api/collection-notes/:id error:', error);
-      res.status(500).json({ error: 'Não foi possível excluir a solicitação.' });
+      res.status(500).json({ error: 'Não foi possível arquivar a solicitação.' });
     }
   });
 
@@ -2365,11 +2372,47 @@ export function registerCollectionRoutes(
       if (!isUnitPermitted(req, existing.unitId)) {
         return res.status(403).json({ error: 'Sem permissão para excluir relatórios desta unidade.' });
       }
-      await db.delete(collectionReports).where(eq(collectionReports.id, id));
-      res.json({ ok: true });
+      const [archived] = await db
+        .update(collectionReports)
+        .set({ active: false })
+        .where(eq(collectionReports.id, id))
+        .returning();
+      await db.insert(auditLogs).values({
+        userId: req.authUser?.id ?? null,
+        userName: req.authUser?.name || 'Sistema',
+        action: 'COLLECTION_REPORT_ARCHIVED',
+        entityType: 'collection_reports',
+        entityId: String(id),
+        details: { changes: [{ field: 'Status', from: 'Ativo', to: 'Arquivado' }] },
+        unitId: existing.unitId || req.activeUnitId || 1,
+      });
+      res.json({ ok: true, report: archived });
     } catch (error) {
       console.error('DELETE /api/collection/coordinator/reports/:id error:', error);
-      res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao remover relatório salvo.') });
+      res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao arquivar relatório salvo.') });
+    }
+  });
+
+  app.post('/api/collection/coordinator/reports/:id/restore', requireAuth, requireModule('collection'), async (req: AuthRequest, res) => {
+    try {
+      const id = parsePositiveIntId(req.params.id);
+      if (!id) return res.status(400).json({ error: 'ID de relatório inválido.' });
+      const [existing] = await db.select().from(collectionReports).where(eq(collectionReports.id, id)).limit(1);
+      if (!existing) return res.status(404).json({ error: 'Relatório não encontrado.' });
+      if (!isUnitPermitted(req, existing.unitId)) return res.status(403).json({ error: 'Unidade não autorizada.' });
+      const [restored] = await db.update(collectionReports).set({ active: true }).where(eq(collectionReports.id, id)).returning();
+      await db.insert(auditLogs).values({
+        userId: req.authUser?.id ?? null,
+        userName: req.authUser?.name || 'Sistema',
+        action: 'COLLECTION_REPORT_RESTORED',
+        entityType: 'collection_reports',
+        entityId: String(id),
+        details: { changes: [{ field: 'Status', from: 'Arquivado', to: 'Ativo' }] },
+        unitId: existing.unitId || req.activeUnitId || 1,
+      });
+      res.json({ ok: true, report: restored });
+    } catch (error) {
+      res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao restaurar relatório salvo.') });
     }
   });
 

@@ -474,7 +474,7 @@ export function registerAppointmentsRoutes(
     startAt: Date;
     endAt: Date;
   }): Promise<{ blocked: boolean; reason?: string }> {
-    const blocks = await db.select().from(scheduleBlocks);
+    const blocks = await db.select().from(scheduleBlocks).where(eq(scheduleBlocks.active, true));
     const targetDateKey = toDateKey(params.startAt);
     const weekday = params.startAt.getDay();
     const reqStartMin = timeToMinutes(toTimeKey(params.startAt));
@@ -1180,12 +1180,43 @@ export function registerAppointmentsRoutes(
         return res.status(403).json({ error: 'Unidade não autorizada para remover bloqueio.' });
       }
 
-      await db.delete(scheduleBlocks).where(eq(scheduleBlocks.id, id));
-      await logScheduleAudit(req, 'SCHEDULE_BLOCK_DELETE', 'schedule_block', id, { reason: rows[0].reason }, rows[0].unitId);
-      deps.broadcast('appointments:update', { blockDeletedId: id });
-      res.json({ ok: true });
+      const [archived] = await db.update(scheduleBlocks).set({ active: false }).where(eq(scheduleBlocks.id, id)).returning();
+      if (!archived) return res.status(404).json({ error: 'Bloqueio não encontrado.' });
+      await logScheduleAudit(
+        req,
+        'SCHEDULE_BLOCK_ARCHIVED',
+        'schedule_block',
+        id,
+        { changes: [{ field: 'Status', from: 'Ativo', to: 'Arquivado' }] },
+        rows[0].unitId
+      );
+      deps.broadcast('appointments:update', { blockArchivedId: id });
+      res.json({ ok: true, block: archived });
     } catch (error) {
       res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao remover bloqueio.') });
+    }
+  });
+
+  app.patch('/api/appointments/blocks/:id/restore', requireAuth, requireModule('appointments'), async (req: AuthRequest, res) => {
+    try {
+      const id = parsePositiveIntId(req.params.id);
+      if (!id) return res.status(400).json({ error: 'ID de bloqueio inválido.' });
+      const [existing] = await db.select().from(scheduleBlocks).where(eq(scheduleBlocks.id, id)).limit(1);
+      if (!existing) return res.status(404).json({ error: 'Bloqueio não encontrado.' });
+      if (!isUnitPermitted(req, existing.unitId)) return res.status(403).json({ error: 'Unidade não autorizada.' });
+      const [restored] = await db.update(scheduleBlocks).set({ active: true }).where(eq(scheduleBlocks.id, id)).returning();
+      await logScheduleAudit(
+        req,
+        'SCHEDULE_BLOCK_RESTORED',
+        'schedule_block',
+        id,
+        { changes: [{ field: 'Status', from: 'Arquivado', to: 'Ativo' }] },
+        existing.unitId
+      );
+      deps.broadcast('appointments:update', { blockRestoredId: id });
+      res.json({ ok: true, block: restored });
+    } catch (error) {
+      res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao restaurar bloqueio.') });
     }
   });
 
@@ -1305,11 +1336,49 @@ export function registerAppointmentsRoutes(
         return res.status(403).json({ error: 'Unidade não autorizada.' });
       }
 
-      await db.delete(scheduleWaitlist).where(eq(scheduleWaitlist.id, id));
-      await logScheduleAudit(req, 'WAITLIST_DELETE', 'waitlist', id, {}, rows[0].unitId);
-      res.json({ ok: true });
+      const [archived] = await db
+        .update(scheduleWaitlist)
+        .set({ active: false, updatedAt: new Date() })
+        .where(eq(scheduleWaitlist.id, id))
+        .returning();
+      if (!archived) return res.status(404).json({ error: 'Registro da fila não encontrado.' });
+      await logScheduleAudit(
+        req,
+        'WAITLIST_ARCHIVED',
+        'waitlist',
+        id,
+        { changes: [{ field: 'Status', from: 'Ativo', to: 'Arquivado' }] },
+        rows[0].unitId
+      );
+      res.json({ ok: true, item: archived });
     } catch (error) {
       res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao remover da fila de espera.') });
+    }
+  });
+
+  app.patch('/api/appointments/waitlist/:id/restore', requireAuth, requireModule('appointments'), async (req: AuthRequest, res) => {
+    try {
+      const id = parsePositiveIntId(req.params.id);
+      if (!id) return res.status(400).json({ error: 'ID da fila de espera inválido.' });
+      const [existing] = await db.select().from(scheduleWaitlist).where(eq(scheduleWaitlist.id, id)).limit(1);
+      if (!existing) return res.status(404).json({ error: 'Registro da fila não encontrado.' });
+      if (!isUnitPermitted(req, existing.unitId)) return res.status(403).json({ error: 'Unidade não autorizada.' });
+      const [restored] = await db
+        .update(scheduleWaitlist)
+        .set({ active: true, updatedAt: new Date() })
+        .where(eq(scheduleWaitlist.id, id))
+        .returning();
+      await logScheduleAudit(
+        req,
+        'WAITLIST_RESTORED',
+        'waitlist',
+        id,
+        { changes: [{ field: 'Status', from: 'Arquivado', to: 'Ativo' }] },
+        existing.unitId
+      );
+      res.json({ ok: true, item: restored });
+    } catch (error) {
+      res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao restaurar registro da fila.') });
     }
   });
 

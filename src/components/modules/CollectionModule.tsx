@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  Archive,
   ArrowDown,
   ArrowUp,
   ArrowUpDown,
@@ -16,8 +17,8 @@ import {
   PhoneCall,
   QrCode,
   RefreshCw,
+  RotateCcw,
   Search,
-  Trash2,
   User,
   UserCog,
   X,
@@ -55,7 +56,6 @@ import {
   AuditHistoryModal,
   ClientDetailModal,
   computeAgingDays,
-  ConfirmDeleteModal,
   EditTitleModal,
   formatDueDateLocalBR,
   getAgingBucket,
@@ -72,7 +72,7 @@ import {
   computeTitleFinancialBreakdown,
 } from './CollectionOperationalModals.tsx';
 import { ManualPixAllocationModal } from './CollectionPixModals.tsx';
-import { EntityAuditModal } from './cadastros/CadastrosShared.tsx';
+import { ConfirmArchiveModal, EntityAuditAction, EntityAuditModal } from './cadastros/CadastrosShared.tsx';
 import { SantanderPaymentModal } from './finance/SantanderPaymentModal.tsx';
 
 interface CollectionModuleProps {
@@ -765,10 +765,10 @@ export const CollectionModule: React.FC<CollectionModuleProps> = ({
       await apiFetch(`/api/financial-titles/${deletingTitle.id}`, { method: 'DELETE' });
       if (sidePanelTitleId === deletingTitle.id) setSidePanelTitleId(null);
       setDeletingTitle(null);
-      await loadOperationalData('Título excluído permanentemente.');
+      await loadOperationalData('Título arquivado com segurança.');
     } catch (err) {
       setDeletingTitle(null);
-      setErrToast(err instanceof Error ? err.message : 'Não foi possível excluir o título.');
+      setErrToast(err instanceof Error ? err.message : 'Não foi possível arquivar o título.');
     } finally {
       setDeleteTitleBusy(false);
     }
@@ -781,12 +781,24 @@ export const CollectionModule: React.FC<CollectionModuleProps> = ({
     try {
       await apiFetch(`/api/collection-notes/${deletingCancelNote.id}`, { method: 'DELETE' });
       setDeletingCancelNote(null);
-      await loadOperationalData('Solicitação de cancelamento removida.');
+      await loadOperationalData('Solicitação de cancelamento arquivada.');
     } catch (err) {
       setDeletingCancelNote(null);
-      setErrToast(err instanceof Error ? err.message : 'Erro ao remover solicitação.');
+      setErrToast(err instanceof Error ? err.message : 'Erro ao arquivar solicitação.');
     } finally {
       setDeleteCancelBusy(false);
+    }
+  };
+
+  const handleRestoreCancelRequest = async (note: CollectionNote) => {
+    try {
+      await apiFetch(`/api/collection-notes/${note.id}`, {
+        method: 'PUT',
+        body: JSON.stringify({ active: true }),
+      });
+      await loadOperationalData('Solicitação de cancelamento restaurada.');
+    } catch (error) {
+      setErrToast(error instanceof Error ? error.message : 'Erro ao restaurar solicitação.');
     }
   };
 
@@ -1110,8 +1122,16 @@ export const CollectionModule: React.FC<CollectionModuleProps> = ({
                               {reqNote.note}
                             </p>
                           )}
+                          {reqNote.active === false && (
+                            <span className="text-[10px] font-semibold text-amber-700 dark:text-amber-300">Arquivada</span>
+                          )}
                         </div>
                         <div className="flex items-center gap-1.5 shrink-0">
+                          <EntityAuditAction
+                            entityType="collection_notes"
+                            entityId={reqNote.id}
+                            title={`Solicitação de cancelamento · ${reqNote.collaboratorName}`}
+                          />
                           {linkedAdm && canVerFicha && (
                             <button
                               type="button"
@@ -1131,14 +1151,24 @@ export const CollectionModule: React.FC<CollectionModuleProps> = ({
                             <Eye className="w-3 h-3" />
                             Ver Cliente
                           </button>
-                          {canExcluir && (
+                          {canExcluir && reqNote.active === false && (
+                            <button
+                              type="button"
+                              onClick={() => void handleRestoreCancelRequest(reqNote)}
+                              className="p-1 text-emerald-700 hover:bg-emerald-50 dark:text-emerald-300 dark:hover:bg-emerald-950/40"
+                              title="Restaurar solicitação arquivada"
+                            >
+                              <RotateCcw className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                          {canExcluir && reqNote.active !== false && (
                             <button
                               type="button"
                               onClick={() => setDeletingCancelNote(reqNote)}
-                              className="p-1 text-slate-400 hover:text-red-600 dark:text-slate-400"
-                              title="Excluir solicitação"
+                              className="p-1 text-amber-700 hover:bg-amber-50 dark:text-amber-300 dark:hover:bg-amber-950/40"
+                              title="Arquivar solicitação"
                             >
-                              <Trash2 className="w-3.5 h-3.5" />
+                              <Archive className="w-3.5 h-3.5" />
                             </button>
                           )}
                         </div>
@@ -1758,11 +1788,11 @@ export const CollectionModule: React.FC<CollectionModuleProps> = ({
                                 {canExcluir && (
                                   <button
                                     type="button"
-                                    title="Excluir Título (permitido apenas quando Cancelado)"
+                                    title="Arquivar Título (permitido apenas quando Cancelado)"
                                     onClick={() => setDeletingTitle(t)}
                                     className="p-1.5 rounded-md text-slate-400 hover:bg-red-50 hover:text-red-600 dark:text-slate-400 dark:hover:bg-red-950/60"
                                   >
-                                    <Trash2 className="w-3.5 h-3.5" />
+                                    <Archive className="w-3.5 h-3.5" />
                                   </button>
                                 )}
                               </div>
@@ -1979,12 +2009,12 @@ export const CollectionModule: React.FC<CollectionModuleProps> = ({
         onClose={() => setSectorAuditOpen(false)}
       />
 
-      <ConfirmDeleteModal
+      <ConfirmArchiveModal
         open={Boolean(deletingTitle)}
-        title="Excluir Título"
-        message={
+        title="Arquivar Título"
+        description={
           deletingTitle
-            ? `Excluir o título "${deletingTitle.documentNumber || deletingTitle.titleCode}" de ${
+            ? `Arquivar o título "${deletingTitle.documentNumber || deletingTitle.titleCode}" de ${
                 clientMap.get(deletingTitle.clientId)?.fullName ||
                 deletingTitle.clientName ||
                 'Cliente'
@@ -1996,10 +2026,10 @@ export const CollectionModule: React.FC<CollectionModuleProps> = ({
         onConfirm={handleConfirmDeleteTitle}
       />
 
-      <ConfirmDeleteModal
+      <ConfirmArchiveModal
         open={Boolean(deletingCancelNote)}
-        title="Excluir Solicitação de Cancelamento"
-        message="Deseja excluir esta solicitação de cancelamento? A ação será gravada no log de auditoria."
+        title="Arquivar Solicitação de Cancelamento"
+        description="A solicitação deixará a fila ativa, mas seus dados e registros de auditoria permanecerão preservados. Você poderá restaurá-la."
         busy={deleteCancelBusy}
         onCancel={() => setDeletingCancelNote(null)}
         onConfirm={handleConfirmDeleteCancelRequest}

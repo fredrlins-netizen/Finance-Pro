@@ -4,6 +4,7 @@ import {
   AlignJustify,
   AlignLeft,
   AlignRight,
+  Archive,
   AppWindow,
   ArrowDown,
   ArrowLeft,
@@ -41,7 +42,6 @@ import {
   Sparkles,
   Strikethrough,
   Table2,
-  Trash2,
   Underline,
   Undo2,
   Variable,
@@ -69,7 +69,7 @@ import {
   subscribePortalBranding,
 } from '../../../lib/portalBrandingCache.ts';
 import type { FormTemplateItem, PortalBrandingConfig } from '../../../types.ts';
-import { ConfirmDeleteModal } from '../CollectionCoordinatorModalViews.tsx';
+import { ConfirmArchiveModal, EntityAuditAction } from '../cadastros/CadastrosShared.tsx';
 
 type ActiveZone = 'header' | 'body' | 'footer';
 type SidebarTab = 'variables' | 'routines';
@@ -722,11 +722,10 @@ export const FormTemplatesManagerContainer: React.FC<FormTemplatesManagerContain
     setDeleting(true);
     try {
       await apiFetch(`/api/form-templates/${deleteTarget.id}`, { method: 'DELETE' });
-      const deletedId = deleteTarget.id;
+      const archivedId = deleteTarget.id;
       setDeleteTarget(null);
-      setItems((prev) => prev.filter((it) => it.id !== deletedId));
-      setTotal((t) => Math.max(0, t - 1));
-      notify('Formulário excluído com sucesso.');
+      setItems((prev) => prev.map((it) => it.id === archivedId ? { ...it, isActive: false } : it));
+      notify('Modelo arquivado; conteúdo e histórico preservados.');
     } catch (err) {
       setListError(err instanceof Error ? err.message : 'Erro ao excluir modelo.');
     } finally {
@@ -2301,12 +2300,14 @@ export const FormTemplatesManagerContainer: React.FC<FormTemplatesManagerContain
                             </button>
                             <button
                               type="button"
+                              disabled={tpl.isActive === false}
                               onClick={() => setDeleteTarget(tpl)}
-                              title="Excluir"
-                              className="rounded-lg p-1.5 text-slate-600 hover:bg-red-50 hover:text-red-700 dark:text-slate-300 dark:hover:bg-red-950/60"
+                              title="Arquivar"
+                              className="rounded-lg p-1.5 text-amber-700 hover:bg-amber-50 hover:text-amber-800 disabled:opacity-40 dark:text-amber-300 dark:hover:bg-amber-950/60"
                             >
-                              <Trash2 className="w-4 h-4" />
+                              <Archive className="w-4 h-4" />
                             </button>
+                            <EntityAuditAction entityType="form_templates" entityId={tpl.id} title={tpl.name} />
                           </div>
                         </td>
                       </tr>
@@ -2326,7 +2327,12 @@ export const FormTemplatesManagerContainer: React.FC<FormTemplatesManagerContain
                 >
                   <div className="flex items-start justify-between gap-2">
                     <div>
-                      <div className="text-xs font-bold text-slate-900 dark:text-slate-100">{tpl.name}</div>
+                    <div className="text-xs font-bold text-slate-900 dark:text-slate-100">
+                      {tpl.name}
+                      <span className={`ml-2 text-[10px] ${tpl.isActive === false ? 'text-amber-700 dark:text-amber-300' : 'text-emerald-700 dark:text-emerald-300'}`}>
+                        {tpl.isActive === false ? 'Arquivado' : 'Ativo'}
+                      </span>
+                    </div>
                       <div className="text-[11px] text-slate-500 mt-0.5 dark:text-slate-400">{tpl.description || '—'}</div>
                     </div>
                     <span className="text-[10px] font-mono text-slate-400 dark:text-slate-400">
@@ -2347,9 +2353,10 @@ export const FormTemplatesManagerContainer: React.FC<FormTemplatesManagerContain
                     <button type="button" onClick={() => void handleDuplicate(tpl)} className="rounded border border-slate-200 px-2.5 py-1 text-[11px] font-semibold text-slate-700 dark:border-slate-700 dark:text-slate-200">
                       Duplicar
                     </button>
-                    <button type="button" onClick={() => setDeleteTarget(tpl)} className="rounded border border-red-200 px-2.5 py-1 text-[11px] font-semibold text-red-700 dark:border-red-800/70 dark:text-red-300">
-                      Excluir
+                    <button type="button" disabled={tpl.isActive === false} onClick={() => setDeleteTarget(tpl)} className="rounded border border-amber-200 px-2.5 py-1 text-[11px] font-semibold text-amber-800 disabled:opacity-40 dark:border-amber-800/70 dark:text-amber-300">
+                      Arquivar
                     </button>
+                    <EntityAuditAction entityType="form_templates" entityId={tpl.id} title={tpl.name} />
                   </div>
                 </div>
               ))}
@@ -2412,12 +2419,12 @@ export const FormTemplatesManagerContainer: React.FC<FormTemplatesManagerContain
 
       {modalOptionsDialog}
 
-      <ConfirmDeleteModal
+      <ConfirmArchiveModal
         open={Boolean(deleteTarget)}
-        title="Excluir Modelo A4"
-        message={
+        title="Arquivar Modelo A4"
+        description={
           deleteTarget
-            ? `Deseja realmente excluir o modelo "${deleteTarget.name}"? Ele deixará de aparecer nas rotinas vinculadas.`
+            ? `O modelo "${deleteTarget.name}" ficará fora das novas rotinas vinculadas. Conteúdo, dados e histórico serão preservados.`
             : ''
         }
         busy={deleting}

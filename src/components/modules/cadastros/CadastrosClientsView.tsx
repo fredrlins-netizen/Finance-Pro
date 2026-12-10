@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  Archive,
   ArrowDownUp,
   ArrowLeft,
   Ban,
@@ -45,7 +46,7 @@ import {
   AdmissionQuickViewerModal,
   BlockClientModal,
   BRAZILIAN_UFS,
-  DeleteClientModal,
+  ConfirmArchiveModal,
   EntityAuditModal,
   formatCepMask,
   formatCpfCnpjMask,
@@ -185,6 +186,8 @@ export const CadastrosClientsView: React.FC<CadastrosClientsViewProps> = ({
   const [auditTarget, setAuditTarget] = useState<{ id: number; label: string } | null>(null);
   const [blockTarget, setBlockTarget] = useState<ClientRow | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<ClientRow | null>(null);
+  const [archiveBusy, setArchiveBusy] = useState(false);
+  const [archiveError, setArchiveError] = useState('');
   const [maritalModalOpen, setMaritalModalOpen] = useState(false);
   const [viewerAdmission, setViewerAdmission] = useState<Admission | null>(null);
 
@@ -571,6 +574,23 @@ export const CadastrosClientsView: React.FC<CadastrosClientsViewProps> = ({
     }
   };
 
+  const handleArchiveClient = async () => {
+    if (!deleteTarget) return;
+    setArchiveBusy(true);
+    setArchiveError('');
+    try {
+      await apiFetch(`/api/cadastros/clients/${deleteTarget.id}`, { method: 'DELETE' });
+      setFeedback(`Cliente "${deleteTarget.fullName}" arquivado; dados e vínculos preservados.`);
+      setDeleteTarget(null);
+      await loadList();
+      onCatalogUpdated?.();
+    } catch (err) {
+      setArchiveError(err instanceof Error ? err.message : 'Erro ao arquivar cliente.');
+    } finally {
+      setArchiveBusy(false);
+    }
+  };
+
   const toggleSort = (k: typeof sortKey) => {
     if (sortKey === k) setSortDir((d) => (d === 'asc' ? 'desc' : 'asc'));
     else {
@@ -697,6 +717,7 @@ export const CadastrosClientsView: React.FC<CadastrosClientsViewProps> = ({
                     <option value="ativo">Ativo</option>
                     <option value="suspenso">Suspenso</option>
                     <option value="cancelado">Bloqueado/Cancelado</option>
+                    <option value="arquivado">Arquivado</option>
                   </select>
                 </div>
                 <div>
@@ -795,7 +816,7 @@ export const CadastrosClientsView: React.FC<CadastrosClientsViewProps> = ({
                     </tr>
                   ) : (
                     rows.map((c) => {
-                      const isBlocked = c.status === 'suspenso' || c.status === 'cancelado';
+                      const isBlocked = c.status === 'suspenso' || c.status === 'cancelado' || c.status === 'arquivado';
                       const docsTotal = Number(c.docsCount || 0);
                       const hasDocs = docsTotal > 0;
                       return (
@@ -919,11 +940,15 @@ export const CadastrosClientsView: React.FC<CadastrosClientsViewProps> = ({
                               </button>
                               <button
                                 type="button"
-                                title="Excluir Cliente"
-                                onClick={() => setDeleteTarget(c)}
-                                className="rounded-md border border-red-200 p-1.5 text-red-600 hover:bg-red-50 dark:border-red-800/70 dark:text-red-400 dark:hover:bg-red-950/60"
+                                disabled={c.status === 'arquivado'}
+                                title="Arquivar Cliente"
+                                onClick={() => {
+                                  setArchiveError('');
+                                  setDeleteTarget(c);
+                                }}
+                                className="rounded-md border border-amber-200 p-1.5 text-amber-700 hover:bg-amber-50 disabled:opacity-40 dark:border-amber-800/70 dark:text-amber-300 dark:hover:bg-amber-950/60"
                               >
-                                <Trash2 className="w-3.5 h-3.5" />
+                                <Archive className="w-3.5 h-3.5" />
                               </button>
                             </div>
                           </td>
@@ -1773,22 +1798,14 @@ export const CadastrosClientsView: React.FC<CadastrosClientsViewProps> = ({
         }}
       />
 
-      <DeleteClientModal
+      <ConfirmArchiveModal
         open={Boolean(deleteTarget)}
-        client={deleteTarget}
-        clientDocs={deleteTarget ? allDocs.filter((d) => d.clientId === deleteTarget.id) : []}
-        onClose={() => setDeleteTarget(null)}
-        onGoToDocs={() => {
-          if (deleteTarget) {
-            resetForm(deleteTarget, false);
-            setFormTab('documentos');
-          }
-        }}
-        onDeleted={() => {
-          setFeedback('Cliente excluído com sucesso.');
-          loadList();
-          onCatalogUpdated?.();
-        }}
+        title={`Arquivar cliente "${deleteTarget?.fullName || ''}"?`}
+        description="O cliente ficará indisponível para novos lançamentos; documentos, admissões, títulos, processos e demais vínculos serão preservados."
+        busy={archiveBusy}
+        error={archiveError}
+        onCancel={() => setDeleteTarget(null)}
+        onConfirm={() => void handleArchiveClient()}
       />
 
       <AdmissionQuickViewerModal

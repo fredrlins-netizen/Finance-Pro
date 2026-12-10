@@ -171,6 +171,7 @@ export function findBlockingEntryForSlot(params: {
   const weekday = dt.getDay();
 
   for (const blk of params.blocks) {
+    if (blk.active === false) continue;
     const matchesCollab =
       (params.collaboratorId && blk.collaboratorId === params.collaboratorId) ||
       (params.consultantUserId && blk.consultantId === params.consultantUserId);

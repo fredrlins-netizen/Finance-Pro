@@ -544,24 +544,25 @@ export function registerBackupRoutes(
       const id = parsePositiveIntId(req.params.id);
       if (!id) return res.status(400).json({ error: 'ID de agendamento inválido.' });
 
-      const [deleted] = await db
-        .delete(backupSchedules)
+      const [archived] = await db
+        .update(backupSchedules)
+        .set({ active: false, updatedAt: new Date() })
         .where(eq(backupSchedules.id, id))
         .returning();
-      if (!deleted) return res.status(404).json({ error: 'Agendamento não localizado.' });
+      if (!archived) return res.status(404).json({ error: 'Agendamento não localizado.' });
 
       await db.insert(auditLogs).values({
         userId: req.authUser!.id,
         userName: req.authUser!.name,
-        action: 'BACKUP_SCHEDULE_DELETED',
+        action: 'BACKUP_SCHEDULE_ARCHIVED',
         entityType: 'backup_schedule',
         entityId: String(id),
-        details: { name: deleted.name },
+        details: { name: archived.name, oldStatus: 'ativo', newStatus: 'inativo' },
       });
 
-      res.json({ ok: true });
+      res.json({ ok: true, schedule: archived });
     } catch (error) {
-      res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao excluir agendamento.') });
+      res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao arquivar agendamento.') });
     }
   });
 }

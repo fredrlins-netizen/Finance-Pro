@@ -5,6 +5,7 @@ import {
   ChevronDown,
   ChevronRight,
   Copy,
+  Archive,
   Edit3,
   Eye,
   FileText,
@@ -28,7 +29,11 @@ import {
   GotalkOperatorPublic,
   Unit,
 } from '../../../types.ts';
-import { ConfirmDeleteModal, formatPhoneMask } from '../cadastros/CadastrosShared.tsx';
+import {
+  ConfirmArchiveModal,
+  EntityAuditAction,
+  formatPhoneMask,
+} from '../cadastros/CadastrosShared.tsx';
 
 export interface GotalkStatusSummary {
   configured: boolean;
@@ -1290,6 +1295,7 @@ export const ConfigGotalkView: React.FC<{
                           <td className="px-4 py-2.5 text-right whitespace-nowrap">
                             {isAdmin && (
                               <div className="inline-flex gap-1">
+                                <EntityAuditAction entityType="gotalk_channels" entityId={ch.id} title={ch.name} />
                                 <button
                                   type="button"
                                   onClick={() => openEditChannel(ch)}
@@ -1299,10 +1305,12 @@ export const ConfigGotalkView: React.FC<{
                                 </button>
                                 <button
                                   type="button"
+                                  disabled={!ch.isActive}
                                   onClick={() => setDeleteChTarget(ch)}
-                                  className="rounded-md p-1.5 text-red-600 hover:bg-red-50 dark:text-red-400 dark:hover:bg-red-950/60"
+                                  title="Arquivar canal"
+                                  className="rounded-md p-1.5 text-amber-700 hover:bg-amber-50 disabled:opacity-40 dark:text-amber-300 dark:hover:bg-amber-950/40"
                                 >
-                                  <Trash2 className="w-3.5 h-3.5" />
+                                  <Archive className="w-3.5 h-3.5" />
                                 </button>
                               </div>
                             )}
@@ -2002,10 +2010,10 @@ export const ConfigGotalkView: React.FC<{
         </div>
       )}
 
-      <ConfirmDeleteModal
+      <ConfirmArchiveModal
         open={Boolean(deleteChTarget)}
-        title={`Remover Canal GoTalk · ${deleteChTarget?.name || ''}`}
-        description="As conversas históricas vinculadas a este canal serão preservadas sem perda de mensagens."
+        title={`Arquivar Canal GoTalk · ${deleteChTarget?.name || ''}`}
+        description="O canal ficará inativo; conversas, mensagens e vínculos permanecem preservados. Você poderá reativá-lo pelo status da linha."
         busy={deleteChBusy}
         onCancel={() => setDeleteChTarget(null)}
         onConfirm={async () => {
@@ -2013,7 +2021,7 @@ export const ConfigGotalkView: React.FC<{
           setDeleteChBusy(true);
           try {
             await apiFetch(`/api/config/gotalk/channels/${deleteChTarget.id}`, { method: 'DELETE' });
-            onToast(`Canal "${deleteChTarget.name}" removido.`);
+            onToast(`Canal "${deleteChTarget.name}" arquivado e inativado.`);
             setDeleteChTarget(null);
             await onRefreshConfig();
           } finally {

@@ -1143,27 +1143,32 @@ export function registerCompanyLegalRoutes(app: Express, deps: CompanyLegalRoute
         return res.status(403).json({ error: 'Sem permissão para excluir processo desta unidade.' });
       }
 
-      await db.transaction(async (tx) => {
-        await tx.delete(companyLegalProcesses).where(eq(companyLegalProcesses.id, id));
-        await tx.insert(auditLogs).values({
-          userId: req.authUser!.id,
-          userName: req.authUser!.name,
-          action: 'PROCESS_DELETED',
-          entityType: 'company_legal_process',
-          entityId: String(id),
-          details: {
-            description: `Processo ${existing.processNumber} excluído.`,
-            processNumber: existing.processNumber,
-          },
-          unitId: existing.unitId,
-        });
+      const [archived] = await db
+        .update(companyLegalProcesses)
+        .set({ status: 'ARQUIVADO', updatedAt: new Date() })
+        .where(eq(companyLegalProcesses.id, id))
+        .returning();
+      if (!archived) return res.status(404).json({ error: 'Processo não encontrado.' });
+      await db.insert(auditLogs).values({
+        userId: req.authUser!.id,
+        userName: req.authUser!.name,
+        action: 'PROCESS_ARCHIVED',
+        entityType: 'company_legal_process',
+        entityId: String(id),
+        details: {
+          description: `Processo ${existing.processNumber} arquivado.`,
+          processNumber: existing.processNumber,
+          oldStatus: existing.status,
+          newStatus: archived.status,
+        },
+        unitId: existing.unitId,
       });
 
-      broadcast('company_legal:invalidate', { action: 'deleted', id });
-      res.json({ success: true, message: 'Processo excluído com sucesso.' });
+      broadcast('company_legal:invalidate', { action: 'archived', id });
+      res.json({ success: true, message: 'Processo arquivado com sucesso.', process: archived });
     } catch (error) {
       console.error('DELETE /api/company-legal/processes/:id error:', error);
-      res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao excluir processo.') });
+      res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao arquivar processo.') });
     }
   });
 
