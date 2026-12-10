@@ -15,6 +15,7 @@ import {
 } from '../db/schema.ts';
 import { type AuthRequest, requireAdmin, requireAuth } from '../middleware/auth.ts';
 import { parsePositiveIntId, sanitizeErrorMessage } from '../utils/validation.ts';
+import { limitFolderName, limitFolderSegments } from '../utils/folderNameLimit.ts';
 import { resolveTrustedPublicOrigin } from '../utils/networkSecurity.ts';
 import { migrationHasPending, migrationObjectKey, R2_PART_BYTES, validPartNumbers, validateTransferSize } from '../utils/r2TransferPolicy.ts';
 import {
@@ -528,6 +529,9 @@ export function registerMigrationRoutes(
         incScanned++;
         incBytes += Number(f.sizeBytes || 0);
         const safeName = sanitizeFileName(f.fileName);
+        // Pastas com mais de 250 caracteres são encurtadas para 249 (corte da direita para a esquerda).
+        f.unitFolderName = limitFolderName(String(f.unitFolderName || ''));
+        if (typeof f.contractFolderName === 'string') f.contractFolderName = limitFolderName(f.contractFolderName);
 
         let segments: string[];
         if (Array.isArray(f.pathSegmentsFromUnit) && f.pathSegmentsFromUnit.length > 0) {
@@ -550,6 +554,7 @@ export function registerMigrationRoutes(
           segments = [safeName];
         }
         if (segments.length === 0) segments = [safeName];
+        segments = limitFolderSegments(segments);
 
         // 1. Security check: block executables & active scripts only
         const secErr = validateUploadFile(safeName, f.mimeType || 'application/octet-stream', Math.max(1, Number(f.sizeBytes || 1)));

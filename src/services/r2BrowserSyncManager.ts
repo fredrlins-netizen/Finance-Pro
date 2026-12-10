@@ -1,4 +1,5 @@
 import { apiFetch, getActiveUnitHeader, getAuthToken } from '../lib/api.ts';
+import { limitFolderName, limitFolderSegments } from '../utils/folderNameLimit.ts';
 import {
   clearSessionCheckpoint,
   hashBrowserFile,
@@ -930,8 +931,12 @@ export async function startBrowserFolderSync(params: StartBrowserFolderSyncParam
 
           if (pathSegmentsFromUnit.length === 0) pathSegmentsFromUnit = [f.name];
 
-          const folderParts = parts.slice(1, -1);
-          const displayFolderPath = folderParts.length > 0 ? folderParts.join('/') : selectedRootName;
+          // Pastas com mais de 250 caracteres viram 249 (corte da direita para a esquerda) antes do envio ao R2.
+          unitFolderName = limitFolderName(unitFolderName);
+          pathSegmentsFromUnit = limitFolderSegments(pathSegmentsFromUnit);
+
+          const folderParts = parts.slice(1, -1).map(limitFolderName);
+          const displayFolderPath = folderParts.length > 0 ? folderParts.join('/') : limitFolderName(selectedRootName);
           lastRelInChunk = rel;
           lastFolderInChunk = displayFolderPath;
           upsertProcessingEntry(rel, displayFolderPath, f.name, 'hashing', f.size);
