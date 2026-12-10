@@ -133,7 +133,31 @@ const IGNORED_BROWSER_NAMES = new Set(['thumbs.db', 'desktop.ini', '.ds_store'])
 
 function shouldIgnoreBrowserName(name: string): boolean {
   const lower = String(name || '').toLowerCase();
-  return !lower || lower.startsWith('.') || IGNORED_BROWSER_NAMES.has(lower);
+  if (!lower || lower.startsWith('.') || lower.startsWith('~$') || IGNORED_BROWSER_NAMES.has(lower)) {
+    return true;
+  }
+  return /\.(?:tmp|temp|crdownload|part|lnk)$/i.test(lower);
+}
+
+function formatFsAccessError(err: unknown, isDirectory: boolean): string {
+  const raw = err instanceof Error ? err.message : String(err || '');
+  const name = err instanceof DOMException || err instanceof Error ? err.name : '';
+  if (name === 'NotFoundError' || /could not be found/i.test(raw)) {
+    return isDirectory
+      ? 'Subpasta inacessível no Windows (caminho longo acima de 260 caracteres, nome truncado 8.3/SMB ou pasta movida durante a leitura).'
+      : 'Arquivo inacessível no Windows (caminho longo acima de 260 caracteres, nome truncado 8.3/SMB ou arquivo movido/removido durante a leitura).';
+  }
+  if (name === 'NotAllowedError' || name === 'SecurityError') {
+    return isDirectory
+      ? 'Sem permissão de leitura nesta subpasta no Windows.'
+      : 'Sem permissão de leitura neste arquivo no Windows.';
+  }
+  if (name === 'NotReadableError') {
+    return isDirectory
+      ? 'Subpasta temporariamente ilegível (bloqueada ou desconexão momentânea na rede).'
+      : 'Arquivo bloqueado por outro programa ou falha momentânea de leitura no disco/rede.';
+  }
+  return raw || (isDirectory ? 'Falha ao abrir subpasta local.' : 'Falha ao ler arquivo local.');
 }
 
 export async function inspectDirectoryHandleRoot(
@@ -142,14 +166,62 @@ export async function inspectDirectoryHandleRoot(
   const immediateSubfolders: string[] = [];
   let hasRootFiles = false;
   if (dirHandle.entries) {
-    for await (const [name, handle] of dirHandle.entries()) {
-      if (shouldIgnoreBrowserName(name)) continue;
-      if (handle.kind === 'directory') immediateSubfolders.push(name);
-      else if (handle.kind === 'file') hasRootFiles = true;
+    try {
+      for await (const [name, handle] of dirHandle.entries()) {
+        if (shouldIgnoreBrowserName(name)) continue;
+        if (handle.kind === 'directory') immediateSubfolders.push(name);
+        else if (handle.kind === 'file') hasRootFiles = true;
+      }
+    } catch {
+      // Se falhar ao inspecionar a raiz, o streaming lida item a item
     }
   }
   immediateSubfolders.sort((a, b) => a.localeCompare(b, 'pt-BR', { numeric: true, sensitivity: 'base' }));
   return { rootName: dirHandle.name || 'Pasta selecionada', immediateSubfolders, hasRootFiles };
+}
+
+async function readDirectoryEntriesResilient(
+  dirHandle: BrowserDirectoryEntry,
+  shouldCancel: () => boolean
+): Promise<{ files: Array<[string, BrowserDirectoryEntry]>; dirs: Array<[string, BrowserDirectoryEntry]> }> {
+  let lastErr: unknown = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    if (shouldCancel()) return { files: [], dirs: [] };
+    try {
+      const files: Array<[string, BrowserDirectoryEntry]> = [];
+      const dirs: Array<[string, BrowserDirectoryEntry]> = [];
+      if (dirHandle.entries) {
+        for await (const [name, handle] of dirHandle.entries()) {
+          if (shouldCancel()) return { files: [], dirs: [] };
+          if (shouldIgnoreBrowserName(name)) continue;
+          if (handle.kind === 'directory') dirs.push([name, handle]);
+          else if (handle.kind === 'file') files.push([name, handle]);
+        }
+      }
+      return { files, dirs };
+    } catch (err) {
+      lastErr = err;
+      if (attempt === 0) {
+        await new Promise((r) => setTimeout(r, 400));
+      }
+    }
+  }
+  throw lastErr;
+}
+
+async function readFileHandleResilient(handle: BrowserDirectoryEntry): Promise<File> {
+  let lastErr: unknown = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      return await handle.getFile!();
+    } catch (err) {
+      lastErr = err;
+      if (attempt === 0) {
+        await new Promise((r) => setTimeout(r, 400));
+      }
+    }
+  }
+  throw lastErr;
 }
 
 async function* walkBrowserDirectoryHandle(
@@ -161,32 +233,54 @@ async function* walkBrowserDirectoryHandle(
     onFolderDiscovered: (folderRel: string) => void;
     onTopSubfolderStart?: (folderName: string, index: number, total: number) => void;
     onSkippedRootFile: (fileName: string, sizeBytes: number) => void;
+    onAccessError?: (info: { folderPath: string; fileName: string; relativePath: string; reason: string }) => void;
   }
 ): AsyncGenerator<BrowserSyncSourceItem> {
   if (!dirHandle.entries) return;
-  const files: Array<[string, BrowserDirectoryEntry]> = [];
-  const dirs: Array<[string, BrowserDirectoryEntry]> = [];
-  for await (const [name, handle] of dirHandle.entries()) {
-    if (options.shouldCancel()) return;
-    if (shouldIgnoreBrowserName(name)) continue;
-    if (handle.kind === 'directory') dirs.push([name, handle]);
-    else if (handle.kind === 'file') files.push([name, handle]);
+  let files: Array<[string, BrowserDirectoryEntry]> = [];
+  let dirs: Array<[string, BrowserDirectoryEntry]> = [];
+  try {
+    const listed = await readDirectoryEntriesResilient(dirHandle, options.shouldCancel);
+    files = listed.files;
+    dirs = listed.dirs;
+  } catch (err) {
+    const folderRel = pathPrefix.length > 1 ? pathPrefix.slice(1).join('/') : pathPrefix[0] || '(raiz)';
+    options.onAccessError?.({
+      folderPath: folderRel,
+      fileName: pathPrefix[pathPrefix.length - 1] || '(pasta)',
+      relativePath: pathPrefix.join('/'),
+      reason: formatFsAccessError(err, true),
+    });
+    return;
   }
+
   const cmp = (a: [string, BrowserDirectoryEntry], b: [string, BrowserDirectoryEntry]) =>
     a[0].localeCompare(b[0], 'pt-BR', { numeric: true, sensitivity: 'base' });
   files.sort(cmp);
   dirs.sort(cmp);
 
+  const currentFolderRel = pathPrefix.length > 1 ? pathPrefix.slice(1).join('/') : pathPrefix[0] || '(raiz)';
+
   for (const [name, handle] of files) {
     if (options.shouldCancel()) return;
     const nextPath = [...pathPrefix, name];
     if (handle.getFile) {
-      const file = await handle.getFile();
-      if (options.subfoldersOnly && nextPath.length < 3) {
-        options.onSkippedRootFile(name, file.size);
+      try {
+        const file = await readFileHandleResilient(handle);
+        if (options.subfoldersOnly && nextPath.length < 3) {
+          options.onSkippedRootFile(name, file.size);
+          continue;
+        }
+        yield { file, relativePath: nextPath.join('/') };
+      } catch (err) {
+        options.onAccessError?.({
+          folderPath: currentFolderRel,
+          fileName: name,
+          relativePath: nextPath.join('/'),
+          reason: formatFsAccessError(err, false),
+        });
         continue;
       }
-      yield { file, relativePath: nextPath.join('/') };
     }
   }
 
@@ -201,7 +295,16 @@ async function* walkBrowserDirectoryHandle(
     if (nextPath.length >= 2) {
       options.onFolderDiscovered(nextPath.slice(1).join('/'));
     }
-    yield* walkBrowserDirectoryHandle(handle, nextPath, options);
+    try {
+      yield* walkBrowserDirectoryHandle(handle, nextPath, options);
+    } catch (err) {
+      options.onAccessError?.({
+        folderPath: nextPath.length > 1 ? nextPath.slice(1).join('/') : name,
+        fileName: name,
+        relativePath: nextPath.join('/'),
+        reason: formatFsAccessError(err, true),
+      });
+    }
   }
 }
 
@@ -848,7 +951,7 @@ export async function startBrowserFolderSync(params: StartBrowserFolderSyncParam
             });
           } catch (hashErr) {
             if (isAbortError(hashErr) || shouldCancel()) throw hashErr;
-            const reason = hashErr instanceof Error ? hashErr.message : 'Falha ao ler arquivo local.';
+            const reason = formatFsAccessError(hashErr, false);
             counters.failed++;
             counters.lastError = reason;
             recordIssue('failed', displayFolderPath, f.name, rel, f.size, reason);
@@ -1228,6 +1331,12 @@ export async function startBrowserFolderSync(params: StartBrowserFolderSyncParam
             sizeBytes,
             'Arquivo solto na pasta raiz (opção de enviar somente subpastas marcada).'
           );
+        },
+        onAccessError: ({ folderPath, fileName, relativePath, reason }) => {
+          counters.failed++;
+          counters.lastError = `${fileName}: ${reason}`;
+          recordIssue('failed', folderPath, fileName, relativePath, 0, reason);
+          upsertProcessingEntry(relativePath, folderPath, fileName, 'erro', 0);
         },
       })) {
         if (shouldCancel()) break;
