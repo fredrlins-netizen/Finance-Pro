@@ -103,7 +103,10 @@ export const R2MigrationFloatingBanner: React.FC<R2MigrationFloatingBannerProps>
             </div>
             <div className="font-mono text-[10px] text-slate-300 truncate">
               {syncState.batchCode ? `${syncState.batchCode} · ` : ''}
-              {syncState.rootLabel} · {pct}% ({syncState.processedFiles}/{syncState.totalFiles})
+              {syncState.rootLabel} ·{' '}
+              {syncState.totalKnown
+                ? `${pct}% (${syncState.processedFiles}/${syncState.totalFiles})`
+                : `${syncState.processedFiles} processado(s)`}
             </div>
           </div>
         </div>
@@ -133,8 +136,8 @@ export const R2MigrationFloatingBanner: React.FC<R2MigrationFloatingBannerProps>
       {/* Progress Bar (always visible even when minimized) */}
       <div className="px-3.5 pt-2.5 pb-2 space-y-2">
         <progress
-          value={syncState.processedFiles}
-          max={Math.max(1, syncState.totalFiles)}
+          value={syncState.totalKnown ? syncState.processedFiles : undefined}
+          max={syncState.totalKnown ? Math.max(1, syncState.totalFiles) : undefined}
           className="w-full h-2 accent-emerald-600 rounded-full overflow-hidden"
         />
 
@@ -144,7 +147,9 @@ export const R2MigrationFloatingBanner: React.FC<R2MigrationFloatingBannerProps>
               <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
               Inatividade suspensa durante esta rotina
             </span>
-            <span className="font-mono tabular-nums shrink-0">{pct}%</span>
+            <span className="font-mono tabular-nums shrink-0">
+              {syncState.totalKnown ? `${pct}%` : `${syncState.processedFiles} arq.`}
+            </span>
           </div>
         )}
 

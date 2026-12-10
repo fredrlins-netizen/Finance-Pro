@@ -64,7 +64,9 @@ export interface BrowserSyncProgress {
   subfoldersCount: number;
   skippedRootFiles: number;
   totalFiles: number;
+  totalKnown: boolean;
   processedFiles: number;
+  uploadedBytes: number;
   created: number;
   updated: number;
   moved: number;
@@ -80,6 +82,71 @@ export interface BrowserSyncProgress {
   startedAt: number;
   finishedAt: number | null;
   lastUpdatedAt: number;
+}
+
+export interface BrowserDirectoryEntry {
+  kind: 'file' | 'directory';
+  name: string;
+  getFile?: () => Promise<File>;
+  entries?: () => AsyncIterableIterator<[string, BrowserDirectoryEntry]>;
+}
+
+export interface BrowserSyncSourceItem {
+  file: File;
+  relativePath: string;
+}
+
+const IGNORED_BROWSER_NAMES = new Set(['thumbs.db', 'desktop.ini', '.ds_store']);
+
+function shouldIgnoreBrowserName(name: string): boolean {
+  const lower = String(name || '').toLowerCase();
+  return !lower || lower.startsWith('.') || IGNORED_BROWSER_NAMES.has(lower);
+}
+
+export async function inspectDirectoryHandleRoot(
+  dirHandle: BrowserDirectoryEntry
+): Promise<{ rootName: string; immediateSubfolders: string[]; hasRootFiles: boolean }> {
+  const immediateSubfolders: string[] = [];
+  let hasRootFiles = false;
+  if (dirHandle.entries) {
+    for await (const [name, handle] of dirHandle.entries()) {
+      if (shouldIgnoreBrowserName(name)) continue;
+      if (handle.kind === 'directory') immediateSubfolders.push(name);
+      else if (handle.kind === 'file') hasRootFiles = true;
+    }
+  }
+  return { rootName: dirHandle.name || 'Pasta selecionada', immediateSubfolders, hasRootFiles };
+}
+
+async function* walkBrowserDirectoryHandle(
+  dirHandle: BrowserDirectoryEntry,
+  pathPrefix: string[],
+  options: {
+    subfoldersOnly: boolean;
+    shouldCancel: () => boolean;
+    onFolderDiscovered: (folderRel: string) => void;
+    onSkippedRootFile: () => void;
+  }
+): AsyncGenerator<BrowserSyncSourceItem> {
+  if (!dirHandle.entries) return;
+  for await (const [name, handle] of dirHandle.entries()) {
+    if (options.shouldCancel()) return;
+    if (shouldIgnoreBrowserName(name)) continue;
+    const nextPath = [...pathPrefix, name];
+    if (handle.kind === 'directory') {
+      if (nextPath.length >= 2) {
+        options.onFolderDiscovered(nextPath.slice(1).join('/'));
+      }
+      yield* walkBrowserDirectoryHandle(handle, nextPath, options);
+    } else if (handle.kind === 'file' && handle.getFile) {
+      if (options.subfoldersOnly && nextPath.length < 3) {
+        options.onSkippedRootFile();
+        continue;
+      }
+      const file = await handle.getFile();
+      yield { file, relativePath: nextPath.join('/') };
+    }
+  }
 }
 
 export function sanitizeWindowsPath(rawPath: string): string {
@@ -385,7 +452,9 @@ export async function cancelBrowserFolderSync(explicitBatchId?: number | null): 
 }
 
 export interface StartBrowserFolderSyncParams {
-  filesToUpload: File[];
+  filesToUpload?: File[];
+  directoryHandle?: BrowserDirectoryEntry;
+  subfoldersOnly?: boolean;
   selectedRootName: string;
   subfoldersCount: number;
   skippedRootFiles: number;
@@ -401,7 +470,9 @@ export interface StartBrowserFolderSyncParams {
 
 export async function startBrowserFolderSync(params: StartBrowserFolderSyncParams): Promise<void> {
   const {
-    filesToUpload,
+    filesToUpload = [],
+    directoryHandle,
+    subfoldersOnly = false,
     selectedRootName,
     subfoldersCount,
     skippedRootFiles,
@@ -415,7 +486,8 @@ export async function startBrowserFolderSync(params: StartBrowserFolderSyncParam
     onBatchCreated,
   } = params;
 
-  if (filesToUpload.length === 0) return;
+  const isStreamingDir = Boolean(directoryHandle);
+  if (!isStreamingDir && filesToUpload.length === 0) return;
   if (currentSyncState?.running) {
     onToast?.('Já existe um envio R2 em andamento em segundo plano.');
     return;
@@ -428,7 +500,7 @@ export async function startBrowserFolderSync(params: StartBrowserFolderSyncParam
       const createdRes = await apiFetch<{ batch: MigrationBatchSummary }>('/api/migration/batches', {
         method: 'POST',
         body: JSON.stringify({
-          title: selectedRootName ? `Subpastas: ${selectedRootName}` : 'Sincronização de Subpastas',
+          title: selectedRootName ? `Envio Direto: ${selectedRootName}` : 'Envio Direto R2',
           syncMode,
           sourceRootPath: selectedRootName || sanitizeWindowsPath(fallbackSourcePath),
           targetUnitIds: explicitUnitId ? [explicitUnitId] : [],
@@ -465,8 +537,10 @@ export async function startBrowserFolderSync(params: StartBrowserFolderSyncParam
     rootLabel: selectedRootName || 'Pasta selecionada',
     subfoldersCount,
     skippedRootFiles,
-    totalFiles: filesToUpload.length,
+    totalFiles: isStreamingDir ? 0 : filesToUpload.length,
+    totalKnown: !isStreamingDir,
     processedFiles: 0,
+    uploadedBytes: 0,
     created: 0,
     updated: 0,
     moved: 0,
@@ -523,8 +597,14 @@ export async function startBrowserFolderSync(params: StartBrowserFolderSyncParam
     commitState();
   };
 
-  commitState();
+  commitState(true);
   notifyActivityStamp();
+
+  const handleBeforeUnload = (e: BeforeUnloadEvent) => {
+    e.preventDefault();
+    e.returnValue = '';
+  };
+  window.addEventListener('beforeunload', handleBeforeUnload);
 
   // Keep backend session alive while migration runs even without mouse/keyboard input
   const keepAliveTimer = window.setInterval(() => {
@@ -533,328 +613,380 @@ export async function startBrowserFolderSync(params: StartBrowserFolderSyncParam
   }, 90_000);
 
   const CHUNK_SIZE = 25;
-  const PART_SIZE = 8 * 1024 * 1024;
   const token = getAuthToken();
   let r2CorsBlocked = false;
   let chunkIndex = 0;
   let lastUiRefreshAt = Date.now();
 
-  try {
-    for (let offset = 0; offset < filesToUpload.length; offset += CHUNK_SIZE) {
-      if (shouldCancel()) break;
-      chunkIndex++;
-      const slice = filesToUpload.slice(offset, offset + CHUNK_SIZE);
+  const processChunk = async (slice: BrowserSyncSourceItem[]) => {
+    if (shouldCancel() || slice.length === 0) return;
+    chunkIndex++;
 
-      try {
-        const manifest: Array<{
-          unitFolderName: string;
-          pathSegmentsFromUnit: string[];
-          fileName: string;
-          legacySourcePath: string;
-          displayFolderPath: string;
-          mimeType: string;
-          sizeBytes: number;
-          sha256Hash: string;
-          _file: File;
-        }> = [];
+    try {
+      const manifest: Array<{
+        unitFolderName: string;
+        pathSegmentsFromUnit: string[];
+        fileName: string;
+        legacySourcePath: string;
+        displayFolderPath: string;
+        mimeType: string;
+        sizeBytes: number;
+        sha256Hash: string;
+        _file: File;
+      }> = [];
 
-        for (const f of slice) {
-          if (shouldCancel()) break;
-          const rel = f.webkitRelativePath || f.name;
-          const parts = rel.split('/').filter(Boolean);
-          const childUnitMatch =
-            parts.length >= 3 ? matchUnitFromFolderName(parts[1], targetUnits) : null;
+      for (const item of slice) {
+        if (shouldCancel()) break;
+        const f = item.file;
+        const rel = item.relativePath || f.webkitRelativePath || f.name;
+        const parts = rel.split('/').filter(Boolean);
+        const childUnitMatch =
+          parts.length >= 3 ? matchUnitFromFolderName(parts[1], targetUnits) : null;
 
-          let unitFolderName = selectedRootName;
-          let pathSegmentsFromUnit: string[] = parts.length >= 2 ? parts.slice(1) : [f.name];
+        let unitFolderName = selectedRootName;
+        let pathSegmentsFromUnit: string[] = parts.length >= 2 ? parts.slice(1) : [f.name];
 
-          if (childUnitMatch && parts.length >= 3) {
-            unitFolderName = parts[1];
-            pathSegmentsFromUnit = parts.slice(2);
-          } else if (fallbackUnit) {
-            unitFolderName = fallbackUnit.code;
-            pathSegmentsFromUnit = parts.length >= 2 ? parts.slice(1) : [f.name];
-          }
-
-          if (pathSegmentsFromUnit.length === 0) pathSegmentsFromUnit = [f.name];
-
-          const folderParts = parts.slice(1, -1);
-          const displayFolderPath = folderParts.length > 0 ? folderParts.join('/') : selectedRootName;
-          upsertProcessingEntry(rel, displayFolderPath, f.name, 'hashing', f.size);
-
-          const sha256Hash = await computeBrowserSha256(f);
-          manifest.push({
-            unitFolderName,
-            pathSegmentsFromUnit,
-            fileName: f.name,
-            legacySourcePath: rel,
-            displayFolderPath,
-            mimeType: guessBrowserMime(f),
-            sizeBytes: f.size,
-            sha256Hash,
-            _file: f,
-          });
+        if (childUnitMatch && parts.length >= 3) {
+          unitFolderName = parts[1];
+          pathSegmentsFromUnit = parts.slice(2);
+        } else if (fallbackUnit) {
+          unitFolderName = fallbackUnit.code;
+          pathSegmentsFromUnit = parts.length >= 2 ? parts.slice(1) : [f.name];
         }
 
-        if (shouldCancel() || manifest.length === 0) break;
+        if (pathSegmentsFromUnit.length === 0) pathSegmentsFromUnit = [f.name];
 
-        for (const item of manifest) {
-          upsertProcessingEntry(
-            item.legacySourcePath,
-            item.displayFolderPath,
-            item.fileName,
-            'verificando',
-            item.sizeBytes
-          );
-        }
+        const folderParts = parts.slice(1, -1);
+        const displayFolderPath = folderParts.length > 0 ? folderParts.join('/') : selectedRootName;
+        upsertProcessingEntry(rel, displayFolderPath, f.name, 'hashing', f.size);
 
-        const diffRes = await apiFetchWithRetry<{
-          decisions: Array<{
-            legacySourcePath: string;
-            action: string;
-            itemId?: number;
-            uploadMode?: 'r2_multipart' | 'r2_presigned' | 'server_fallback';
-            presignedPutUrl?: string;
-            objectKey?: string;
-            uploadId?: string;
-            storageUri?: string;
-            deduplicatedInstant?: boolean;
-          }>;
-        }>(
-          `/api/migration/batches/${targetBatch.id}/manifest-diff`,
-          {
-            method: 'POST',
-            body: JSON.stringify({
-              sourceRootPath: selectedRootName || targetBatch.sourceRootPath,
-              dryRun,
-              resumable: true,
-              fallbackUnitId: fallbackUnit?.id,
-              preferServerFallback: r2CorsBlocked,
-              files: manifest.map(({ _file, displayFolderPath: _dfp, ...rest }) => rest),
-            }),
-          },
-          { maxAttempts: 4, shouldCancel, signal }
-        );
-
-        const uploadQueue: Array<{
-          decision: (typeof diffRes.decisions)[number];
-          source: (typeof manifest)[number];
-        }> = [];
-
-        for (const d of diffRes.decisions || []) {
-          const source = manifest.find((m) => m.legacySourcePath === d.legacySourcePath);
-          if (d.action === 'unchanged') {
-            counters.deduplicated++;
-            if (source) {
-              upsertProcessingEntry(
-                source.legacySourcePath,
-                source.displayFolderPath,
-                source.fileName,
-                'deduplicado',
-                source.sizeBytes
-              );
-            }
-          } else if (d.action === 'update_path') {
-            counters.moved++;
-            if (source) {
-              upsertProcessingEntry(
-                source.legacySourcePath,
-                source.displayFolderPath,
-                source.fileName,
-                'concluido',
-                source.sizeBytes
-              );
-            }
-          } else if (d.action === 'blocked_ext') {
-            counters.blocked++;
-          } else if (d.action === 'unmatched_unit' || d.action === 'unmatched_contract') {
-            counters.unmatched++;
-          } else if (d.action === 'create' || d.action === 'update_content') {
-            if (dryRun || d.deduplicatedInstant) {
-              if (d.action === 'update_content') counters.updated++;
-              else counters.created++;
-              if (source) {
-                upsertProcessingEntry(
-                  source.legacySourcePath,
-                  source.displayFolderPath,
-                  source.fileName,
-                  d.deduplicatedInstant ? 'deduplicado' : 'concluido',
-                  source.sizeBytes
-                );
-              }
-            } else if (source) {
-              uploadQueue.push({ decision: d, source });
-            }
-          }
-        }
-
-        if (!dryRun && uploadQueue.length > 0) {
-          const committedItems: Array<{
-            itemId: number;
-            storageUri?: string;
-            success: boolean;
-            errorMessage?: string;
-          }> = [];
-          let cursor = 0;
-          const workerCount = Math.min(2, uploadQueue.length);
-          await Promise.all(
-            Array.from({ length: workerCount }, async () => {
-              while (cursor < uploadQueue.length && !shouldCancel()) {
-                const entry = uploadQueue[cursor++];
-                const { decision, source } = entry;
-                const itemId = Number(decision.itemId || 0);
-                upsertProcessingEntry(
-                  source.legacySourcePath,
-                  source.displayFolderPath,
-                  source.fileName,
-                  'enviando',
-                  source.sizeBytes
-                );
-                try {
-                  if (
-                    decision.uploadMode === 'r2_multipart'
-                  ) {
-                    await transferBrowserR2File({
-                      file: source._file, hash: source.sha256Hash,
-                      batchId: targetBatch!.id, itemId, signal,
-                    });
-                  } else if (
-                    decision.uploadMode === 'r2_presigned' &&
-                    decision.presignedPutUrl &&
-                    !r2CorsBlocked
-                  ) {
-                    let directOk = false;
-                    try {
-                      const putResp = await fetchWithRetry(
-                        decision.presignedPutUrl,
-                        {
-                          method: 'PUT',
-                          headers: { 'content-type': source.mimeType || 'application/octet-stream' },
-                          body: source._file,
-                        },
-                        { maxAttempts: 3, shouldCancel, signal }
-                      );
-                      if (!putResp.ok) throw new Error(`R2 PutObject HTTP ${putResp.status}`);
-                      committedItems.push({ itemId, storageUri: decision.storageUri, success: true });
-                      directOk = true;
-                    } catch (directErr) {
-                      if (isAbortError(directErr)) throw directErr;
-                      if (isNetworkOrCorsTypeError(directErr)) {
-                        r2CorsBlocked = true;
-                      }
-                      if (source._file.size <= 28 * 1024 * 1024) {
-                        const fbResp = await fetchWithRetry(
-                          `/api/migration/batches/${targetBatch!.id}/upload-fallback/${itemId}`,
-                          {
-                            method: 'PUT',
-                            headers: {
-                              'x-unit-id': String(getActiveUnitHeader()),
-                              ...(token ? { Authorization: `Bearer ${token}` } : {}),
-                              'content-type': source.mimeType || 'application/octet-stream',
-                            },
-                            body: source._file,
-                          },
-                          { maxAttempts: 4, shouldCancel, signal }
-                        );
-                        if (!fbResp.ok) {
-                          const errData = await fbResp.json().catch(() => ({}));
-                          throw new Error(
-                            (errData as { error?: string }).error || `Upload HTTP ${fbResp.status}`
-                          );
-                        }
-                        directOk = true;
-                      } else {
-                        throw directErr;
-                      }
-                    }
-                    if (!directOk) throw new Error('Falha no envio do arquivo.');
-                  } else {
-                    const fbResp = await fetchWithRetry(
-                      `/api/migration/batches/${targetBatch!.id}/upload-fallback/${itemId}`,
-                      {
-                        method: 'PUT',
-                        headers: {
-                          'x-unit-id': String(getActiveUnitHeader()),
-                          ...(token ? { Authorization: `Bearer ${token}` } : {}),
-                          'content-type': source.mimeType || 'application/octet-stream',
-                        },
-                        body: source._file,
-                      },
-                      { maxAttempts: 4, shouldCancel, signal }
-                    );
-                    if (!fbResp.ok) {
-                      const errData = await fbResp.json().catch(() => ({}));
-                      throw new Error(
-                        (errData as { error?: string }).error || `Upload HTTP ${fbResp.status}`
-                      );
-                    }
-                  }
-
-                  if (decision.action === 'update_content') counters.updated++;
-                  else counters.created++;
-
-                  upsertProcessingEntry(
-                    source.legacySourcePath,
-                    source.displayFolderPath,
-                    source.fileName,
-                    'concluido',
-                    source.sizeBytes
-                  );
-                } catch (err) {
-                  if (isAbortError(err) || shouldCancel()) {
-                    return;
-                  }
-                  counters.failed++;
-                  counters.lastError = err instanceof Error ? err.message : String(err);
-                  committedItems.push({
-                    itemId,
-                    success: false,
-                    errorMessage: counters.lastError,
-                  });
-                  upsertProcessingEntry(
-                    source.legacySourcePath,
-                    source.displayFolderPath,
-                    source.fileName,
-                    'erro',
-                    source.sizeBytes
-                  );
-                }
-              }
-            })
-          );
-
-          const needCommit = committedItems.filter((c) => c.storageUri || !c.success);
-          if (needCommit.length > 0 && !shouldCancel()) {
-            await apiFetchWithRetry(
-              `/api/migration/batches/${targetBatch.id}/commit-items`,
-              {
-                method: 'POST',
-                body: JSON.stringify({ items: needCommit }),
-              },
-              { maxAttempts: 4, shouldCancel, signal }
-            );
-          }
-        }
-      } catch (chunkErr) {
-        if (isAbortError(chunkErr) || shouldCancel()) break;
-        counters.failed += slice.length;
-        counters.lastError = chunkErr instanceof Error ? chunkErr.message : String(chunkErr);
+        const sha256Hash = await computeBrowserSha256(f);
+        manifest.push({
+          unitFolderName,
+          pathSegmentsFromUnit,
+          fileName: f.name,
+          legacySourcePath: rel,
+          displayFolderPath,
+          mimeType: guessBrowserMime(f),
+          sizeBytes: f.size,
+          sha256Hash,
+          _file: f,
+        });
       }
 
-      if (shouldCancel()) break;
+      if (shouldCancel() || manifest.length === 0) return;
 
-      counters.processedFiles = Math.min(offset + slice.length, filesToUpload.length);
-      commitState();
-      notifyActivityStamp();
+      for (const item of manifest) {
+        upsertProcessingEntry(
+          item.legacySourcePath,
+          item.displayFolderPath,
+          item.fileName,
+          'verificando',
+          item.sizeBytes
+        );
+      }
 
-      const now = Date.now();
-      if (
-        chunkIndex % 4 === 0 ||
-        now - lastUiRefreshAt >= 3500 ||
-        counters.processedFiles >= filesToUpload.length
-      ) {
-        lastUiRefreshAt = now;
-        emitBatchUpdate(targetBatch.id, false);
+      const diffRes = await apiFetchWithRetry<{
+        decisions: Array<{
+          legacySourcePath: string;
+          action: string;
+          itemId?: number;
+          uploadMode?: 'r2_multipart' | 'r2_presigned' | 'server_fallback';
+          presignedPutUrl?: string;
+          objectKey?: string;
+          uploadId?: string;
+          storageUri?: string;
+          deduplicatedInstant?: boolean;
+        }>;
+      }>(
+        `/api/migration/batches/${targetBatch!.id}/manifest-diff`,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            sourceRootPath: selectedRootName || targetBatch!.sourceRootPath,
+            dryRun,
+            resumable: true,
+            fallbackUnitId: fallbackUnit?.id,
+            preferServerFallback: r2CorsBlocked,
+            files: manifest.map(({ _file, displayFolderPath: _dfp, ...rest }) => rest),
+          }),
+        },
+        { maxAttempts: 4, shouldCancel, signal }
+      );
+
+      const uploadQueue: Array<{
+        decision: (typeof diffRes.decisions)[number];
+        source: (typeof manifest)[number];
+      }> = [];
+
+      for (const d of diffRes.decisions || []) {
+        const source = manifest.find((m) => m.legacySourcePath === d.legacySourcePath);
+        if (d.action === 'unchanged') {
+          counters.deduplicated++;
+          if (source) {
+            upsertProcessingEntry(
+              source.legacySourcePath,
+              source.displayFolderPath,
+              source.fileName,
+              'deduplicado',
+              source.sizeBytes
+            );
+          }
+        } else if (d.action === 'update_path') {
+          counters.moved++;
+          if (source) {
+            upsertProcessingEntry(
+              source.legacySourcePath,
+              source.displayFolderPath,
+              source.fileName,
+              'concluido',
+              source.sizeBytes
+            );
+          }
+        } else if (d.action === 'blocked_ext') {
+          counters.blocked++;
+        } else if (d.action === 'unmatched_unit' || d.action === 'unmatched_contract') {
+          counters.unmatched++;
+        } else if (d.action === 'create' || d.action === 'update_content') {
+          if (dryRun || d.deduplicatedInstant) {
+            if (d.action === 'update_content') counters.updated++;
+            else counters.created++;
+            if (source) {
+              upsertProcessingEntry(
+                source.legacySourcePath,
+                source.displayFolderPath,
+                source.fileName,
+                d.deduplicatedInstant ? 'deduplicado' : 'concluido',
+                source.sizeBytes
+              );
+            }
+          } else if (source) {
+            uploadQueue.push({ decision: d, source });
+          }
+        }
+      }
+
+      if (!dryRun && uploadQueue.length > 0) {
+        const committedItems: Array<{
+          itemId: number;
+          storageUri?: string;
+          success: boolean;
+          errorMessage?: string;
+        }> = [];
+        let cursor = 0;
+        const workerCount = Math.min(2, uploadQueue.length);
+        await Promise.all(
+          Array.from({ length: workerCount }, async () => {
+            while (cursor < uploadQueue.length && !shouldCancel()) {
+              const entry = uploadQueue[cursor++];
+              const { decision, source } = entry;
+              const itemId = Number(decision.itemId || 0);
+              upsertProcessingEntry(
+                source.legacySourcePath,
+                source.displayFolderPath,
+                source.fileName,
+                'enviando',
+                source.sizeBytes
+              );
+              try {
+                if (decision.uploadMode === 'r2_multipart') {
+                  await transferBrowserR2File({
+                    file: source._file,
+                    hash: source.sha256Hash,
+                    batchId: targetBatch!.id,
+                    itemId,
+                    signal,
+                  });
+                } else if (
+                  decision.uploadMode === 'r2_presigned' &&
+                  decision.presignedPutUrl &&
+                  !r2CorsBlocked
+                ) {
+                  let directOk = false;
+                  try {
+                    const putResp = await fetchWithRetry(
+                      decision.presignedPutUrl,
+                      {
+                        method: 'PUT',
+                        headers: { 'content-type': source.mimeType || 'application/octet-stream' },
+                        body: source._file,
+                      },
+                      { maxAttempts: 3, shouldCancel, signal }
+                    );
+                    if (!putResp.ok) throw new Error(`R2 PutObject HTTP ${putResp.status}`);
+                    committedItems.push({ itemId, storageUri: decision.storageUri, success: true });
+                    directOk = true;
+                  } catch (directErr) {
+                    if (isAbortError(directErr)) throw directErr;
+                    if (isNetworkOrCorsTypeError(directErr)) {
+                      r2CorsBlocked = true;
+                    }
+                    if (source._file.size <= 28 * 1024 * 1024) {
+                      const fbResp = await fetchWithRetry(
+                        `/api/migration/batches/${targetBatch!.id}/upload-fallback/${itemId}`,
+                        {
+                          method: 'PUT',
+                          headers: {
+                            'x-unit-id': String(getActiveUnitHeader()),
+                            ...(token ? { Authorization: `Bearer ${token}` } : {}),
+                            'content-type': source.mimeType || 'application/octet-stream',
+                          },
+                          body: source._file,
+                        },
+                        { maxAttempts: 4, shouldCancel, signal }
+                      );
+                      if (!fbResp.ok) {
+                        const errData = await fbResp.json().catch(() => ({}));
+                        throw new Error(
+                          (errData as { error?: string }).error || `Upload HTTP ${fbResp.status}`
+                        );
+                      }
+                      directOk = true;
+                    } else {
+                      throw directErr;
+                    }
+                  }
+                  if (!directOk) throw new Error('Falha no envio do arquivo.');
+                } else {
+                  const fbResp = await fetchWithRetry(
+                    `/api/migration/batches/${targetBatch!.id}/upload-fallback/${itemId}`,
+                    {
+                      method: 'PUT',
+                      headers: {
+                        'x-unit-id': String(getActiveUnitHeader()),
+                        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+                        'content-type': source.mimeType || 'application/octet-stream',
+                      },
+                      body: source._file,
+                    },
+                    { maxAttempts: 4, shouldCancel, signal }
+                  );
+                  if (!fbResp.ok) {
+                    const errData = await fbResp.json().catch(() => ({}));
+                    throw new Error(
+                      (errData as { error?: string }).error || `Upload HTTP ${fbResp.status}`
+                    );
+                  }
+                }
+
+                counters.uploadedBytes += source.sizeBytes;
+                if (decision.action === 'update_content') counters.updated++;
+                else counters.created++;
+
+                upsertProcessingEntry(
+                  source.legacySourcePath,
+                  source.displayFolderPath,
+                  source.fileName,
+                  'concluido',
+                  source.sizeBytes
+                );
+              } catch (err) {
+                if (isAbortError(err) || shouldCancel()) {
+                  return;
+                }
+                counters.failed++;
+                counters.lastError = err instanceof Error ? err.message : String(err);
+                committedItems.push({
+                  itemId,
+                  success: false,
+                  errorMessage: counters.lastError,
+                });
+                upsertProcessingEntry(
+                  source.legacySourcePath,
+                  source.displayFolderPath,
+                  source.fileName,
+                  'erro',
+                  source.sizeBytes
+                );
+              }
+            }
+          })
+        );
+
+        const needCommit = committedItems.filter((c) => c.storageUri || !c.success);
+        if (needCommit.length > 0 && !shouldCancel()) {
+          await apiFetchWithRetry(
+            `/api/migration/batches/${targetBatch!.id}/commit-items`,
+            {
+              method: 'POST',
+              body: JSON.stringify({ items: needCommit }),
+            },
+            { maxAttempts: 4, shouldCancel, signal }
+          );
+        }
+      }
+    } catch (chunkErr) {
+      if (isAbortError(chunkErr) || shouldCancel()) return;
+      counters.failed += slice.length;
+      counters.lastError = chunkErr instanceof Error ? chunkErr.message : String(chunkErr);
+    }
+
+    if (shouldCancel()) return;
+
+    counters.processedFiles += slice.length;
+    if (counters.totalFiles < counters.processedFiles) {
+      counters.totalFiles = counters.processedFiles;
+    }
+    commitState(true);
+    notifyActivityStamp();
+
+    const now = Date.now();
+    if (
+      chunkIndex % 4 === 0 ||
+      now - lastUiRefreshAt >= 3500 ||
+      (counters.totalKnown && counters.processedFiles >= counters.totalFiles)
+    ) {
+      lastUiRefreshAt = now;
+      emitBatchUpdate(targetBatch!.id, false);
+    }
+  };
+
+  try {
+    if (directoryHandle) {
+      const discoveredFolders = new Set<string>();
+      let buffer: BrowserSyncSourceItem[] = [];
+      for await (const item of walkBrowserDirectoryHandle(directoryHandle, [selectedRootName || directoryHandle.name], {
+        subfoldersOnly,
+        shouldCancel,
+        onFolderDiscovered: (folderRel) => {
+          if (!discoveredFolders.has(folderRel)) {
+            discoveredFolders.add(folderRel);
+            counters.subfoldersCount = discoveredFolders.size;
+            commitState();
+          }
+        },
+        onSkippedRootFile: () => {
+          counters.skippedRootFiles++;
+        },
+      })) {
+        if (shouldCancel()) break;
+        counters.totalFiles++;
+        buffer.push(item);
+        if (buffer.length >= CHUNK_SIZE) {
+          const toRun = buffer;
+          buffer = [];
+          await processChunk(toRun);
+        }
+      }
+      if (!shouldCancel() && buffer.length > 0) {
+        await processChunk(buffer);
+      }
+      counters.totalKnown = true;
+      if (counters.totalFiles === 0 && !shouldCancel()) {
+        onToast?.(
+          counters.skippedRootFiles > 0
+            ? `A pasta "${selectedRootName}" possui apenas ${counters.skippedRootFiles} arquivo(s) na raiz. Desmarque a opção de ignorar raiz para enviá-los.`
+            : 'Nenhum arquivo válido encontrado na pasta selecionada.'
+        );
+      }
+    } else {
+      for (let offset = 0; offset < filesToUpload.length; offset += CHUNK_SIZE) {
+        if (shouldCancel()) break;
+        const slice = filesToUpload.slice(offset, offset + CHUNK_SIZE).map((file) => ({
+          file,
+          relativePath: file.webkitRelativePath || (selectedRootName ? `${selectedRootName}/${file.name}` : file.name),
+        }));
+        await processChunk(slice);
       }
     }
 
@@ -910,6 +1042,7 @@ export async function startBrowserFolderSync(params: StartBrowserFolderSyncParam
       onToast?.(counters.lastError);
     }
   } finally {
+    window.removeEventListener('beforeunload', handleBeforeUnload);
     window.clearInterval(keepAliveTimer);
     activeAbortController = null;
     counters.running = false;

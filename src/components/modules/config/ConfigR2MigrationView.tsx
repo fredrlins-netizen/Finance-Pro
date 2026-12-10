@@ -25,10 +25,12 @@ import {
 } from 'lucide-react';
 import { apiFetch, getActiveUnitHeader, getAuthToken, parseJsonResponse } from '../../../lib/api.ts';
 import {
+  BrowserDirectoryEntry,
   cancelBrowserFolderSync,
   detectUnitTailFolder,
   dismissR2SyncBanner,
   getR2SyncSnapshot,
+  inspectDirectoryHandleRoot,
   LookupTargetUnit,
   matchUnitFromFolderName,
   MigrationBatchSummary as MigrationBatch,
@@ -81,6 +83,7 @@ interface BucketStats {
 
 interface PendingFolderPick {
   files: File[];
+  directoryHandle?: BrowserDirectoryEntry;
   rootName: string;
   immediateSubfolders: string[];
   subfoldersCount: number;
@@ -143,15 +146,15 @@ function getBatchHumanStatus(status: string): { label: string; description: stri
   switch (status) {
     case 'aguardando_agente':
       return {
-        label: 'Etapa 2 Pendente — Aguardando execução no servidor Windows',
+        label: 'Sessão pronta para envio direto',
         description:
-          'A sessão já foi criada aqui no sistema, mas o computador onde estão os arquivos ainda não iniciou o envio. Baixe o Programa (.mjs) e o Atalho (.bat) ao lado e execute lá no Windows.',
+          'A sessão está pronta. Clique em "Selecionar Pasta e Enviar Agora" no topo desta tela para subir suas pastas, subpastas e arquivos diretamente para o R2.',
       };
     case 'em_andamento':
       return {
         label: 'Sincronização em andamento para o R2',
         description:
-          'O envio está lendo suas pastas, identificando Unidade e Contrato e gravando os arquivos no cofre com atualização automática.',
+          'O envio está lendo suas pastas e subpastas gradualmente, identificando Unidade e Contrato e gravando os arquivos no cofre com retomada automática.',
       };
     case 'concluido':
       return {
@@ -163,7 +166,7 @@ function getBatchHumanStatus(status: string): { label: string; description: stri
       return {
         label: 'Concluído com pendências de vínculo',
         description:
-          'O envio terminou, porém alguns arquivos ficaram sem contrato identificado. Use o botão "Vincular Pasta" na tabela abaixo.',
+          'O envio terminou, porém alguns arquivos ficaram sem contrato identificado ou pendentes. Use o botão "Vincular Pasta" na tabela abaixo ou selecione a mesma pasta para retomar.',
       };
     case 'cancelado':
       return {
@@ -216,6 +219,7 @@ export const ConfigR2MigrationView: React.FC<ConfigR2MigrationViewProps> = ({ ws
 
   // Direct Browser Folder Sync (background singleton manager — survives route/screen switches)
   const dirInputRef = useRef<HTMLInputElement | null>(null);
+  const filesInputRef = useRef<HTMLInputElement | null>(null);
   const [browserDryRun, setBrowserDryRun] = useState(false);
   const [browserSubfoldersOnly, setBrowserSubfoldersOnly] = useState(false);
   const [browserTargetUnitId, setBrowserTargetUnitId] = useState<string>('auto');
@@ -464,7 +468,7 @@ export const ConfigR2MigrationView: React.FC<ConfigR2MigrationViewProps> = ({ ws
 
   const getCleanCommandForBatch = (batch: MigrationBatch): string => {
     const dirArg = sanitizeWindowsPath(batch.sourceRootPath || newSourcePath || DEFAULT_WINDOWS_ROOT);
-    return `node invicta-r2-sync-${batch.batchCode}.mjs --dir "${dirArg}" --concurrency 6`;
+    return `node invicta-r2-sync-${batch.batchCode}.mjs --dir "${dirArg}" --concurrency 2`;
   };
 
   const handleCopyCommand = (batch: MigrationBatch) => {
@@ -575,15 +579,18 @@ export const ConfigR2MigrationView: React.FC<ConfigR2MigrationViewProps> = ({ ws
   };
 
   const runBrowserFolderSync = async (params: {
-    filesToUpload: File[];
+    filesToUpload?: File[];
+    directoryHandle?: BrowserDirectoryEntry;
     selectedRootName: string;
     subfoldersCount: number;
     skippedRootFiles: number;
     explicitUnitId: number | null;
   }) => {
     if (dirInputRef.current) dirInputRef.current.value = '';
+    if (filesInputRef.current) filesInputRef.current.value = '';
     await startBrowserFolderSync({
       ...params,
+      subfoldersOnly: browserSubfoldersOnly,
       targetUnits,
       selectedBatch,
       syncMode: newSyncMode,
@@ -593,6 +600,108 @@ export const ConfigR2MigrationView: React.FC<ConfigR2MigrationViewProps> = ({ ws
       onBatchCreated: (created) => {
         setSelectedBatchId(created.id);
       },
+    });
+  };
+
+  const handlePickDirectorySmart = async () => {
+    const win = window as unknown as {
+      showDirectoryPicker?: (opts?: { mode?: 'read' | 'readwrite' }) => Promise<BrowserDirectoryEntry>;
+    };
+    if (typeof win.showDirectoryPicker === 'function') {
+      try {
+        const dirHandle = await win.showDirectoryPicker({ mode: 'read' });
+        const inspected = await inspectDirectoryHandleRoot(dirHandle);
+        const selectedRootName = inspected.rootName;
+        const immediateSubfolders = inspected.immediateSubfolders;
+        const rootUnitMatch = selectedRootName ? matchUnitFromFolderName(selectedRootName, targetUnits) : null;
+        const explicitUnitId =
+          browserTargetUnitId !== 'auto' && Number(browserTargetUnitId) > 0 ? Number(browserTargetUnitId) : null;
+
+        if (browserSubfoldersOnly && immediateSubfolders.length === 0) {
+          onToast(
+            inspected.hasRootFiles
+              ? `A pasta "${selectedRootName}" possui apenas arquivos soltos na raiz. Desmarque a opção de ignorar raiz para enviá-los.`
+              : 'Nenhuma subpasta encontrada na pasta selecionada.'
+          );
+          return;
+        }
+
+        if (!explicitUnitId && !rootUnitMatch && targetUnits.length > 1) {
+          const hasUnmatchedSubfolder =
+            immediateSubfolders.length === 0 ||
+            immediateSubfolders.some((sub) => !matchUnitFromFolderName(sub, targetUnits));
+          if (hasUnmatchedSubfolder) {
+            const activeHeader = getActiveUnitHeader();
+            const defaultPick =
+              targetUnits.find((u) => u.id === activeHeader)?.id || targetUnits[0]?.id || 0;
+            setPendingFolderPick({
+              files: [],
+              directoryHandle: dirHandle,
+              rootName: selectedRootName,
+              immediateSubfolders,
+              subfoldersCount: immediateSubfolders.length,
+              totalSubfolderFiles: 0,
+              skippedRootFiles: 0,
+              selectedUnitId: defaultPick ? String(defaultPick) : '',
+            });
+            return;
+          }
+        }
+
+        setPendingFolderPick(null);
+        await runBrowserFolderSync({
+          directoryHandle: dirHandle,
+          selectedRootName,
+          subfoldersCount: immediateSubfolders.length,
+          skippedRootFiles: 0,
+          explicitUnitId,
+        });
+        return;
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') return;
+        // Fallback para seletor nativo (ex.: iframe ou navegador sem permissão para File System Access API)
+      }
+    }
+    dirInputRef.current?.click();
+  };
+
+  const handleBrowserLooseFilesSelected = async (fileList: FileList | null) => {
+    if (!fileList || fileList.length === 0) return;
+    const ignoredNames = new Set(['thumbs.db', 'desktop.ini', '.ds_store']);
+    const validFiles = Array.from(fileList).filter((f) => {
+      const lower = f.name.toLowerCase();
+      return !lower.startsWith('.') && !ignoredNames.has(lower);
+    });
+    if (validFiles.length === 0) {
+      onToast('Nenhum arquivo válido selecionado.');
+      if (filesInputRef.current) filesInputRef.current.value = '';
+      return;
+    }
+    const explicitUnitId =
+      browserTargetUnitId !== 'auto' && Number(browserTargetUnitId) > 0 ? Number(browserTargetUnitId) : null;
+    if (!explicitUnitId && targetUnits.length > 1) {
+      const activeHeader = getActiveUnitHeader();
+      const defaultPick =
+        targetUnits.find((u) => u.id === activeHeader)?.id || targetUnits[0]?.id || 0;
+      setPendingFolderPick({
+        files: validFiles,
+        rootName: 'Arquivos Avulsos',
+        immediateSubfolders: [],
+        subfoldersCount: 0,
+        totalSubfolderFiles: validFiles.length,
+        skippedRootFiles: 0,
+        selectedUnitId: defaultPick ? String(defaultPick) : '',
+      });
+      if (filesInputRef.current) filesInputRef.current.value = '';
+      return;
+    }
+    setPendingFolderPick(null);
+    await runBrowserFolderSync({
+      filesToUpload: validFiles,
+      selectedRootName: 'Arquivos Avulsos',
+      subfoldersCount: 0,
+      skippedRootFiles: 0,
+      explicitUnitId,
     });
   };
 
@@ -808,267 +917,19 @@ export const ConfigR2MigrationView: React.FC<ConfigR2MigrationViewProps> = ({ ws
         </div>
       </div>
 
-      {/* Plain-Language Guide: Quando usar quem? + Qual caminho usar? */}
-      <div className="rounded-xl border-2 border-slate-300 bg-white p-4 text-black shadow-xs">
-        <div className="flex items-center gap-2 border-b border-slate-200 pb-2 mb-3">
-          <Info className="w-4 h-4 text-blue-700 shrink-0" />
-          <h3 className="font-display text-sm font-bold text-black">
-            Guia Rápido: Quando usar cada quadro e qual pasta informar?
-          </h3>
-        </div>
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 text-xs leading-relaxed text-black">
-          <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 space-y-1.5">
-            <div className="font-bold text-black">
-              1. Quadro da Esquerda — &quot;Enviar Pastas do Windows para o R2&quot;
-            </div>
-            <p className="text-black">
-              <strong>Quando usar:</strong> Sempre que você quiser subir ou atualizar documentos das pastas do computador para o cofre R2.
-            </p>
-            <p className="text-black">
-              <strong>Como funciona a pasta de origem:</strong> Ao selecionar a pasta de origem, o sistema ignora o invólucro externo e foca na criação das <strong>subpastas e do conteúdo delas</strong>:
-            </p>
-            <div className="rounded border border-emerald-300 bg-emerald-50 px-2.5 py-1.5 font-mono text-[11px] text-black space-y-0.5">
-              <div>
-                <strong>Multi-filiais:</strong> {DEFAULT_WINDOWS_ROOT} (cria subpastas por filial)
-              </div>
-              <div className="text-emerald-900">
-                <strong>Filial ou pasta direta:</strong> {DEFAULT_WINDOWS_ROOT}\FOR - FORTALEZA - CE (cria subpastas ADMINISTRAÇÃO, CLIENTES...)
-              </div>
-            </div>
-            <p className="text-[11px] text-black">
-              O sistema identifica automaticamente a Unidade, percorre todas as subpastas (ADMINISTRATIVO, COMERCIAL, modelos e dossiês), separa clientes pelo contrato e preserva a árvore completa.
-            </p>
-          </div>
-
-          <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 space-y-1.5">
-            <div className="font-bold text-black">
-              2. Quadro da Direita — &quot;Selos de Segurança e Consulta de Códigos&quot;
-            </div>
-            <p className="text-black">
-              <strong>Quando usar:</strong> Apenas <strong>depois</strong> que os clientes já estiverem importados ou após terminar o envio das pastas, se quiser criar ou conferir um código único de rastreio (ex.: <span className="font-mono font-semibold">INV-FOR-DOSS-...</span>).
-            </p>
-            <p className="text-black">
-              <strong>Para subir pastas agora:</strong> você <strong>não precisa mexer no quadro da direita</strong> — use apenas o quadro da esquerda e os botões do painel de progresso logo abaixo.
-            </p>
-          </div>
-        </div>
-      </div>
-
-      {/* Left: Upload Windows Folders | Right: HMAC Seals */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-        <form
-          onSubmit={handleCreateBatch}
-          className="lg:col-span-7 rounded-xl border border-slate-200 bg-white p-4 space-y-3 dark:border-slate-700 dark:bg-slate-900"
-        >
-          <div className="flex items-center justify-between border-b border-slate-100 pb-2.5 dark:border-slate-800">
-            <div className="flex items-center gap-2">
-              <FolderSync className="w-4 h-4 text-slate-800 dark:text-slate-100" />
-              <h3 className="font-display text-sm font-bold text-slate-900 dark:text-slate-100">
-                1. Enviar Pastas do Windows para o Cofre R2
-              </h3>
-            </div>
-            <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400">Passo 1 de 3</span>
-          </div>
-
-          <p className="text-slate-700 leading-relaxed dark:text-slate-300">
-            Informe a <strong>pasta-mãe das filiais</strong> no servidor Windows. O programa lê todas as subpastas, identifica a Unidade e o Contrato de cada cliente, evita arquivos repetidos e envia somente o que for novo ou alterado.
-          </p>
-
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-            <div className="sm:col-span-2">
-              <label className="block font-semibold text-slate-800 mb-1 dark:text-slate-200">
-                Nome deste envio (para sua organização)
-              </label>
-              <input
-                type="text"
-                required
-                value={newTitle}
-                onChange={(e) => setNewTitle(e.target.value)}
-                className="w-full rounded-lg border border-slate-200 px-3 py-2 text-slate-900 dark:border-slate-700 dark:text-slate-100 dark:bg-slate-950"
-              />
-            </div>
-            <div>
-              <label className="block font-semibold text-slate-800 mb-1 dark:text-slate-200">
-                O que enviar?
-              </label>
-              <select
-                value={newSyncMode}
-                onChange={(e) => setNewSyncMode(e.target.value as 'incremental' | 'mirror_review')}
-                className="w-full rounded-lg border border-slate-200 px-2.5 py-2 font-semibold text-slate-800 dark:border-slate-700 dark:text-slate-100 dark:bg-slate-950"
-              >
-                <option value="incremental">Novos e Alterados (Recomendado)</option>
-                <option value="mirror_review">Espelho Completo (Com Revisão)</option>
-              </select>
-            </div>
-          </div>
-
-          <div className="space-y-2">
-            <div className="flex flex-col sm:flex-row sm:items-end gap-2.5">
-              <div className="flex-1">
-                <label className="block font-semibold text-slate-800 mb-1 dark:text-slate-200">
-                  Pasta-mãe das Unidades no Windows (sem entrar na pasta da filial)
-                </label>
-                <input
-                  type="text"
-                  value={newSourcePath}
-                  onChange={(e) => setNewSourcePath(e.target.value)}
-                  placeholder={DEFAULT_WINDOWS_ROOT}
-                  className="w-full rounded-lg border border-slate-200 px-3 py-2 font-mono text-slate-900 dark:border-slate-700 dark:text-slate-100 dark:bg-slate-950"
-                />
-              </div>
-              <button
-                type="submit"
-                disabled={busy}
-                className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-slate-900 px-4 py-2 font-semibold text-white hover:bg-slate-800 whitespace-nowrap dark:bg-emerald-600 dark:hover:bg-emerald-500"
-              >
-                <Plus className="w-3.5 h-3.5" />
-                Criar Sessão de Envio
-              </button>
-            </div>
-
-            {tailUnitWarning && (
-              <div className="rounded-lg border border-blue-200 bg-blue-50 px-3 py-2 text-xs text-blue-950 dark:border-blue-800/70 dark:bg-blue-950/40 dark:text-blue-200">
-                <strong>Filial identificada diretamente no caminho:</strong>{' '}
-                <span className="font-mono font-bold">{tailUnitWarning.matchedUnitLabel}</span>. Ao executar o envio, o sistema focará em criar as <strong>subpastas internas</strong> (ex.: ADMINISTRAÇÃO, COMERCIAL, clientes) e o conteúdo delas nesta unidade.
-              </div>
-            )}
-          </div>
-        </form>
-
-        {/* Integrative HMAC Standardization & Resolver */}
-        <div className="lg:col-span-5 rounded-xl border border-slate-200 bg-white p-4 space-y-3 dark:border-slate-700 dark:bg-slate-900">
-          <div className="flex items-center justify-between border-b border-slate-100 pb-2.5 dark:border-slate-800">
-            <div className="flex items-center gap-2">
-              <ShieldCheck className="w-4 h-4 text-emerald-700 dark:text-emerald-300" />
-              <h3 className="font-display text-sm font-bold text-slate-900 dark:text-slate-100">
-                2. Selos de Segurança e Consulta de Códigos
-              </h3>
-            </div>
-            <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400">Opcional / Pós-carga</span>
-          </div>
-
-          <p className="text-slate-700 leading-relaxed dark:text-slate-300">
-            Use este bloco <strong>após subir arquivos ou importar planilhas/PDFs</strong> para gerar códigos únicos protegidos (sem expor caminhos de pastas) ou localizar rapidamente a quem pertence um código.
-          </p>
-
-          <div className="flex flex-wrap items-center gap-2">
-            <select
-              value={sealUnitFilter}
-              onChange={(e) => setSealUnitFilter(e.target.value)}
-              className="rounded-lg border border-slate-200 px-2.5 py-1.5 font-semibold text-slate-800 dark:border-slate-700 dark:text-slate-100 dark:bg-slate-950"
-            >
-              <option value="all">Todas as Unidades</option>
-              {targetUnits.map((u) => (
-                <option key={u.id} value={String(u.id)}>
-                  {u.code} · {u.name}
-                </option>
-              ))}
-            </select>
-            <label className="inline-flex items-center gap-1.5 cursor-pointer text-slate-700 dark:text-slate-200">
-              <input
-                type="checkbox"
-                checked={sealOverwrite}
-                onChange={(e) => setSealOverwrite(e.target.checked)}
-              />
-              <span>Recriar códigos existentes</span>
-            </label>
-            <button
-              type="button"
-              disabled={busy}
-              onClick={handleSealIntegrativeCodes}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-700 px-3 py-1.5 font-semibold text-white hover:bg-emerald-800 whitespace-nowrap ml-auto"
-            >
-              <KeyRound className="w-3.5 h-3.5" />
-              Aplicar Selos nos Faltantes
-            </button>
-          </div>
-
-          <form onSubmit={handleTestIntegrativeCode} className="pt-2 border-t border-slate-100 space-y-2 dark:border-slate-800">
-            <label className="block font-semibold text-slate-800 dark:text-slate-200">
-              Consultar / Conferir um Código Gerado
-            </label>
-            <div className="flex gap-2">
-              <input
-                type="text"
-                value={hmacQueryCode}
-                onChange={(e) => setHmacQueryCode(e.target.value)}
-                placeholder="Ex: INV-FOR-DOSS-000001-A1B2C3D4"
-                className="flex-1 rounded-lg border border-slate-200 px-3 py-1.5 font-mono uppercase text-slate-900 dark:border-slate-700 dark:text-slate-100 dark:bg-slate-950"
-              />
-              <button
-                type="submit"
-                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 font-semibold text-slate-800 hover:bg-slate-100 whitespace-nowrap dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:hover:bg-slate-700"
-              >
-                <Search className="w-3.5 h-3.5" />
-                Consultar Código
-              </button>
-            </div>
-            {hmacResolveError && (
-              <div className="rounded border border-red-200 bg-red-50 px-2.5 py-1.5 text-[11px] text-red-700 dark:border-red-800/70 dark:bg-red-950/50 dark:text-red-300">
-                {hmacResolveError}
-              </div>
-            )}
-            {hmacResolveResult && (
-              <div className="rounded-lg border border-emerald-200 bg-emerald-50/70 p-2.5 text-[11px] space-y-1 dark:border-emerald-800/70 dark:bg-emerald-950/50">
-                <div className="flex items-center justify-between font-semibold text-emerald-900 dark:text-emerald-300">
-                  <span className="inline-flex items-center gap-1">
-                    <CheckCircle2 className="w-3.5 h-3.5" />
-                    Código Válido e Autêntico ({String(hmacResolveResult.type)})
-                  </span>
-                  {hmacResolveResult.type === 'DOC' && (
-                    <button
-                      type="button"
-                      onClick={() =>
-                        handleDownloadByIntegrativeCode(String(hmacResolveResult.integrativeCode))
-                      }
-                      className="underline font-semibold text-emerald-800 dark:text-emerald-300"
-                    >
-                      Baixar Arquivo
-                    </button>
-                  )}
-                </div>
-                <pre className="font-mono text-[10px] text-slate-800 overflow-x-auto max-h-24 dark:text-slate-200">
-                  {JSON.stringify(hmacResolveResult, null, 2)}
-                </pre>
-              </div>
-            )}
-          </form>
-        </div>
-      </div>
-
-      {/* Direct Browser Folder Sync — always available even when no batch exists yet */}
-      <p className="rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm text-amber-950 dark:bg-amber-950 dark:text-amber-100">
-        Para bases de 70 GB, prefira o Agente Windows (.mjs + .bat), com Node.js 22 ou superior.
-        Ele envia dois arquivos simultaneamente, salva checkpoints na origem e retoma blocos recebidos pelo R2.
-        Baixe a versão atualizada e execute no computador que contém as pastas. Mantenha esse computador ligado.
-        No navegador, a aba precisa permanecer aberta; após uma queda, selecione a mesma pasta e o mesmo lote para retomar.
-        Os arquivos originais não são excluídos.
-      </p>
-      <div className="rounded-xl border-2 border-emerald-400 bg-emerald-50/70 p-4 text-black space-y-3 dark:border-emerald-700 dark:bg-emerald-950/30 dark:text-slate-100">
+      {/* PRIMARY: Envio Direto de Pastas, Subpastas e Arquivos pelo Navegador */}
+      <div className="rounded-xl border-2 border-emerald-500/80 bg-emerald-50/70 p-4 text-black space-y-3 dark:border-emerald-700 dark:bg-emerald-950/30 dark:text-slate-100">
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
           <div>
-            <div className="font-display text-xs font-bold text-slate-900 dark:text-emerald-200">
-              Envio Direto pelo Navegador — Selecionar Pasta de Origem (Foco em Subpastas e Conteúdo)
+            <div className="flex items-center gap-2 font-display text-sm font-bold text-slate-900 dark:text-emerald-200">
+              <CloudUpload className="w-4 h-4 text-emerald-700 dark:text-emerald-300 shrink-0" />
+              <span>Enviar Pastas, Subpastas e Arquivos Diretamente para o R2</span>
             </div>
-            <p className="text-[11px] text-slate-700 mt-0.5 leading-relaxed dark:text-slate-300">
-              Ao selecionar a pasta de origem no seu computador, o sistema mantém apenas a estrutura de <strong>subpastas e seus conteúdos</strong> no cofre <strong>{bucketStats?.bucketName || 'bucketdainvicta'}</strong> (sem duplicar a pasta externa selecionada), vincula clientes/admissões automaticamente e atualiza os contadores em tempo real.
+            <p className="text-[11px] text-slate-700 mt-1 leading-relaxed dark:text-slate-300">
+              Selecione a pasta raiz (ou uma pasta de filial) diretamente por esta tela. O sistema percorre <strong>todas as pastas, subpastas e arquivos gradualmente</strong> (sem carregar tudo na memória), identifica Unidade e Contrato, evita duplicidades por SHA-256 e retoma automaticamente em caso de queda — preservando sempre os arquivos originais no seu computador.
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2 shrink-0">
-            <select
-              value={browserTargetUnitId}
-              disabled={Boolean(browserSync?.running)}
-              onChange={(e) => setBrowserTargetUnitId(e.target.value)}
-              title="Unidade de destino caso as subpastas não tenham prefixo de filial"
-              className="rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-[11px] font-semibold text-slate-800 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
-            >
-              <option value="auto">Unidade: Detectar automaticamente</option>
-              {targetUnits.map((u) => (
-                <option key={u.id} value={String(u.id)}>
-                  Enviar subpastas para: {u.code} · {u.name}
-                </option>
-              ))}
-            </select>
             <input
               ref={dirInputRef}
               type="file"
@@ -1077,26 +938,98 @@ export const ConfigR2MigrationView: React.FC<ConfigR2MigrationViewProps> = ({ ws
               className="hidden"
               onChange={(e) => handleBrowserFolderSelected(e.target.files)}
             />
+            <input
+              ref={filesInputRef}
+              type="file"
+              multiple
+              className="hidden"
+              onChange={(e) => handleBrowserLooseFilesSelected(e.target.files)}
+            />
             {browserSync?.running ? (
               <button
                 type="button"
                 disabled={browserSync.cancelling}
                 onClick={() => void cancelBrowserFolderSync()}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-red-700 px-3.5 py-2 text-xs font-semibold text-white hover:bg-red-800 disabled:opacity-60 whitespace-nowrap shrink-0"
+                className="inline-flex items-center gap-1.5 rounded-lg bg-red-700 px-4 py-2 text-xs font-semibold text-white hover:bg-red-800 disabled:opacity-60 whitespace-nowrap shrink-0"
               >
                 <Square className="w-3.5 h-3.5" />
                 {browserSync.cancelling ? 'Cancelando Processo...' : 'Cancelar Processo'}
               </button>
             ) : (
-              <button
-                type="button"
-                onClick={() => dirInputRef.current?.click()}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-700 px-3.5 py-2 text-xs font-semibold text-white hover:bg-emerald-800 whitespace-nowrap shrink-0"
-              >
-                <FolderOpen className="w-3.5 h-3.5" />
-                Selecionar Pasta de Origem e Enviar
-              </button>
+              <>
+                <button
+                  type="button"
+                  onClick={() => void handlePickDirectorySmart()}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-700 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-800 shadow-xs whitespace-nowrap shrink-0"
+                >
+                  <FolderOpen className="w-4 h-4" />
+                  Selecionar Pasta e Enviar Agora
+                </button>
+                <button
+                  type="button"
+                  onClick={() => filesInputRef.current?.click()}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-700/40 bg-white px-3 py-2 text-xs font-semibold text-emerald-900 hover:bg-emerald-50 whitespace-nowrap shrink-0 dark:border-emerald-700 dark:bg-slate-900 dark:text-emerald-200 dark:hover:bg-slate-800"
+                >
+                  <FileText className="w-3.5 h-3.5" />
+                  Selecionar Arquivos
+                </button>
+              </>
             )}
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5 pt-1 border-t border-emerald-200/80 dark:border-emerald-800/60">
+          <div>
+            <label className="block text-[11px] font-semibold text-slate-800 mb-1 dark:text-slate-200">
+              Unidade de destino
+            </label>
+            <select
+              value={browserTargetUnitId}
+              disabled={Boolean(browserSync?.running)}
+              onChange={(e) => setBrowserTargetUnitId(e.target.value)}
+              className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-slate-800 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+            >
+              <option value="auto">Detectar automaticamente pelo nome da pasta</option>
+              {targetUnits.map((u) => (
+                <option key={u.id} value={String(u.id)}>
+                  Enviar para: {u.code} · {u.name}
+                </option>
+              ))}
+            </select>
+          </div>
+          <div>
+            <label className="block text-[11px] font-semibold text-slate-800 mb-1 dark:text-slate-200">
+              Modo de envio
+            </label>
+            <select
+              value={newSyncMode}
+              disabled={Boolean(browserSync?.running)}
+              onChange={(e) => setNewSyncMode(e.target.value as 'incremental' | 'mirror_review')}
+              className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-slate-800 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+            >
+              <option value="incremental">Novos e Alterados (Recomendado)</option>
+              <option value="mirror_review">Espelho Completo (Com Revisão)</option>
+            </select>
+          </div>
+          <div>
+            <label className="block text-[11px] font-semibold text-slate-800 mb-1 dark:text-slate-200">
+              Sessão de envio (para retomar ou iniciar nova)
+            </label>
+            <div className="flex gap-1.5">
+              <select
+                value={selectedBatchId ? String(selectedBatchId) : 'new'}
+                disabled={Boolean(browserSync?.running)}
+                onChange={(e) => setSelectedBatchId(e.target.value === 'new' ? null : Number(e.target.value))}
+                className="flex-1 min-w-0 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-slate-800 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+              >
+                <option value="new">+ Criar nova sessão automaticamente</option>
+                {batches.map((b) => (
+                  <option key={b.id} value={String(b.id)}>
+                    {b.batchCode} · {b.title}
+                  </option>
+                ))}
+              </select>
+            </div>
           </div>
         </div>
 
@@ -1108,7 +1041,7 @@ export const ConfigR2MigrationView: React.FC<ConfigR2MigrationViewProps> = ({ ws
               disabled={Boolean(browserSync?.running)}
               onChange={(e) => setBrowserSubfoldersOnly(e.target.checked)}
             />
-            <span>Concentrar apenas nas subpastas e no conteúdo delas (ignorar arquivos soltos na raiz)</span>
+            <span>Ignorar arquivos soltos na raiz (enviar apenas subpastas)</span>
           </label>
           <label className="inline-flex items-center gap-1.5 cursor-pointer">
             <input
@@ -1117,27 +1050,34 @@ export const ConfigR2MigrationView: React.FC<ConfigR2MigrationViewProps> = ({ ws
               disabled={Boolean(browserSync?.running)}
               onChange={(e) => setBrowserDryRun(e.target.checked)}
             />
-            <span>Apenas simular (sem gravar)</span>
+            <span>Apenas simular (sem gravar no R2)</span>
           </label>
-          {selectedBatch && (
-            <span className="ml-auto font-mono text-[11px] text-slate-600 dark:text-slate-300">
-              Sessão ativa: <strong>{selectedBatch.batchCode}</strong>
-            </span>
-          )}
+          <span className="ml-auto text-[11px] font-normal text-slate-600 dark:text-slate-300">
+            Mantenha esta aba aberta durante o envio; em caso de queda, selecione a mesma pasta e sessão para retomar.
+          </span>
         </div>
 
         {pendingFolderPick && (
           <div className="rounded-lg border-2 border-amber-400 bg-white p-3.5 text-slate-900 space-y-2.5 dark:border-amber-700 dark:bg-slate-900 dark:text-slate-100">
             <div className="font-display text-xs font-bold">
-              Confirmar Unidade de Destino para as Subpastas de &quot;{pendingFolderPick.rootName}&quot;
+              Confirmar Unidade de Destino para &quot;{pendingFolderPick.rootName}&quot;
             </div>
             <p className="text-[11px] text-slate-700 leading-relaxed dark:text-slate-300">
-              Foram detectadas <strong>{pendingFolderPick.subfoldersCount} subpasta(s)</strong> (
-              <strong>{pendingFolderPick.totalSubfolderFiles} arquivo(s)</strong>
-              {pendingFolderPick.skippedRootFiles > 0
-                ? `, mais ${pendingFolderPick.skippedRootFiles} solto(s) na raiz ignorado(s)`
-                : ''}
-              ) sem prefixo de filial no nome. Selecione abaixo em qual Unidade essas subpastas devem ser criadas:
+              {pendingFolderPick.directoryHandle ? (
+                <>
+                  Foram encontradas <strong>{pendingFolderPick.subfoldersCount} subpasta(s)</strong> na raiz sem prefixo de filial no nome (os arquivos serão lidos gradualmente durante o envio).
+                </>
+              ) : (
+                <>
+                  Foram detectadas <strong>{pendingFolderPick.subfoldersCount} subpasta(s)</strong> (
+                  <strong>{pendingFolderPick.totalSubfolderFiles} arquivo(s)</strong>
+                  {pendingFolderPick.skippedRootFiles > 0
+                    ? `, mais ${pendingFolderPick.skippedRootFiles} solto(s) na raiz ignorado(s)`
+                    : ''}
+                  ) sem prefixo de filial no nome.
+                </>
+              )}{' '}
+              Selecione abaixo em qual Unidade esses itens devem ser gravados:
             </p>
             {pendingFolderPick.immediateSubfolders.length > 0 && (
               <div className="flex flex-wrap gap-1.5">
@@ -1178,6 +1118,7 @@ export const ConfigR2MigrationView: React.FC<ConfigR2MigrationViewProps> = ({ ws
                   setPendingFolderPick(null);
                   await runBrowserFolderSync({
                     filesToUpload: pick.files,
+                    directoryHandle: pick.directoryHandle,
                     selectedRootName: pick.rootName,
                     subfoldersCount: pick.subfoldersCount,
                     skippedRootFiles: pick.skippedRootFiles,
@@ -1187,7 +1128,7 @@ export const ConfigR2MigrationView: React.FC<ConfigR2MigrationViewProps> = ({ ws
                 className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-700 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-emerald-800"
               >
                 <FolderOpen className="w-3.5 h-3.5" />
-                Criar Subpastas e Enviar Agora
+                Confirmar Unidade e Enviar Agora
               </button>
               <button
                 type="button"
@@ -1213,7 +1154,7 @@ export const ConfigR2MigrationView: React.FC<ConfigR2MigrationViewProps> = ({ ws
                       ? 'Cancelando'
                       : browserSync.dryRun
                       ? 'Simulação em andamento'
-                      : 'Enviando em 2º plano'
+                      : 'Enviando diretamente para o R2'
                     : browserSync.cancelled
                     ? 'Processo Cancelado'
                     : 'Processo Concluído'}{' '}
@@ -1229,11 +1170,20 @@ export const ConfigR2MigrationView: React.FC<ConfigR2MigrationViewProps> = ({ ws
 
               <div className="flex items-center gap-2">
                 <span className="font-bold">
-                  {browserSync.processedFiles} / {browserSync.totalFiles} arquivos (
-                  {browserSync.totalFiles > 0
-                    ? Math.round((browserSync.processedFiles / browserSync.totalFiles) * 100)
-                    : 0}
-                  %)
+                  {browserSync.totalKnown ? (
+                    <>
+                      {browserSync.processedFiles} / {browserSync.totalFiles} arquivos (
+                      {browserSync.totalFiles > 0
+                        ? Math.round((browserSync.processedFiles / browserSync.totalFiles) * 100)
+                        : 0}
+                      %)
+                    </>
+                  ) : (
+                    <>
+                      {browserSync.processedFiles} processado(s) · {browserSync.totalFiles} descoberto(s)
+                    </>
+                  )}
+                  {browserSync.uploadedBytes > 0 ? ` · ${formatBytes(browserSync.uploadedBytes)}` : ''}
                 </span>
                 {browserSync.running ? (
                   <button
@@ -1259,8 +1209,8 @@ export const ConfigR2MigrationView: React.FC<ConfigR2MigrationViewProps> = ({ ws
             </div>
 
             <progress
-              value={browserSync.processedFiles}
-              max={Math.max(1, browserSync.totalFiles)}
+              value={browserSync.totalKnown ? browserSync.processedFiles : undefined}
+              max={browserSync.totalKnown ? Math.max(1, browserSync.totalFiles) : undefined}
               className="w-full h-2.5 accent-emerald-700 rounded-full overflow-hidden"
             />
 
@@ -1353,6 +1303,109 @@ export const ConfigR2MigrationView: React.FC<ConfigR2MigrationViewProps> = ({ ws
         )}
       </div>
 
+      {/* Selos de Segurança e Consulta de Códigos (Pós-carga / Opcional) */}
+      <div className="rounded-xl border border-slate-200 bg-white p-4 space-y-3 dark:border-slate-700 dark:bg-slate-900">
+        <div className="flex items-center justify-between border-b border-slate-100 pb-2.5 dark:border-slate-800">
+          <div className="flex items-center gap-2">
+            <ShieldCheck className="w-4 h-4 text-emerald-700 dark:text-emerald-300" />
+            <h3 className="font-display text-sm font-bold text-slate-900 dark:text-slate-100">
+              Selos de Segurança e Consulta de Códigos
+            </h3>
+          </div>
+          <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400">Opcional / Pós-carga</span>
+        </div>
+
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 items-start">
+          <div className="space-y-2">
+            <p className="text-slate-700 leading-relaxed dark:text-slate-300">
+              Use após subir arquivos ou importar planilhas/PDFs para gerar códigos únicos protegidos (sem expor caminhos de pastas).
+            </p>
+            <div className="flex flex-wrap items-center gap-2">
+              <select
+                value={sealUnitFilter}
+                onChange={(e) => setSealUnitFilter(e.target.value)}
+                className="rounded-lg border border-slate-200 px-2.5 py-1.5 font-semibold text-slate-800 dark:border-slate-700 dark:text-slate-100 dark:bg-slate-950"
+              >
+                <option value="all">Todas as Unidades</option>
+                {targetUnits.map((u) => (
+                  <option key={u.id} value={String(u.id)}>
+                    {u.code} · {u.name}
+                  </option>
+                ))}
+              </select>
+              <label className="inline-flex items-center gap-1.5 cursor-pointer text-slate-700 dark:text-slate-200">
+                <input
+                  type="checkbox"
+                  checked={sealOverwrite}
+                  onChange={(e) => setSealOverwrite(e.target.checked)}
+                />
+                <span>Recriar existentes</span>
+              </label>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={handleSealIntegrativeCodes}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-700 px-3 py-1.5 font-semibold text-white hover:bg-emerald-800 whitespace-nowrap"
+              >
+                <KeyRound className="w-3.5 h-3.5" />
+                Aplicar Selos nos Faltantes
+              </button>
+            </div>
+          </div>
+
+          <form onSubmit={handleTestIntegrativeCode} className="space-y-2">
+            <label className="block font-semibold text-slate-800 dark:text-slate-200">
+              Consultar / Conferir um Código Gerado
+            </label>
+            <div className="flex gap-2">
+              <input
+                type="text"
+                value={hmacQueryCode}
+                onChange={(e) => setHmacQueryCode(e.target.value)}
+                placeholder="Ex: INV-FOR-DOSS-000001-A1B2C3D4"
+                className="flex-1 rounded-lg border border-slate-200 px-3 py-1.5 font-mono uppercase text-slate-900 dark:border-slate-700 dark:text-slate-100 dark:bg-slate-950"
+              />
+              <button
+                type="submit"
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 font-semibold text-slate-800 hover:bg-slate-100 whitespace-nowrap dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:hover:bg-slate-700"
+              >
+                <Search className="w-3.5 h-3.5" />
+                Consultar Código
+              </button>
+            </div>
+            {hmacResolveError && (
+              <div className="rounded border border-red-200 bg-red-50 px-2.5 py-1.5 text-[11px] text-red-700 dark:border-red-800/70 dark:bg-red-950/50 dark:text-red-300">
+                {hmacResolveError}
+              </div>
+            )}
+            {hmacResolveResult && (
+              <div className="rounded-lg border border-emerald-200 bg-emerald-50/70 p-2.5 text-[11px] space-y-1 dark:border-emerald-800/70 dark:bg-emerald-950/50">
+                <div className="flex items-center justify-between font-semibold text-emerald-900 dark:text-emerald-300">
+                  <span className="inline-flex items-center gap-1">
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                    Código Válido e Autêntico ({String(hmacResolveResult.type)})
+                  </span>
+                  {hmacResolveResult.type === 'DOC' && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        handleDownloadByIntegrativeCode(String(hmacResolveResult.integrativeCode))
+                      }
+                      className="underline font-semibold text-emerald-800 dark:text-emerald-300"
+                    >
+                      Baixar Arquivo
+                    </button>
+                  )}
+                </div>
+                <pre className="font-mono text-[10px] text-slate-800 overflow-x-auto max-h-24 dark:text-slate-200">
+                  {JSON.stringify(hmacResolveResult, null, 2)}
+                </pre>
+              </div>
+            )}
+          </form>
+        </div>
+      </div>
+
       {/* Selected Batch Windows Agent Runner, Progress Tracker & Live Telemetry */}
       {selectedBatch && (
         <div className="rounded-xl border border-slate-200 bg-white p-4 space-y-4 dark:border-slate-700 dark:bg-slate-900">
@@ -1373,34 +1426,16 @@ export const ConfigR2MigrationView: React.FC<ConfigR2MigrationViewProps> = ({ ws
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                onClick={() => handleDownloadAgentFile(selectedBatch, 'mjs')}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-700 px-3 py-1.5 font-semibold text-white hover:bg-emerald-800 whitespace-nowrap"
-              >
-                <Download className="w-3.5 h-3.5" />
-                1º Baixar Programa (.mjs)
-              </button>
-              <button
-                type="button"
-                onClick={() => handleDownloadAgentFile(selectedBatch, 'bat')}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-semibold text-black hover:bg-slate-100 whitespace-nowrap"
-              >
-                <Download className="w-3.5 h-3.5" />
-                2º Baixar Atalho (.bat)
-              </button>
-              <button
-                type="button"
-                onClick={() => handleCopyCommand(selectedBatch)}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 font-semibold text-slate-800 hover:bg-slate-100 whitespace-nowrap dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:hover:bg-slate-700"
-              >
-                {copiedKey === `cmd-${selectedBatch.id}` ? (
-                  <Check className="w-3.5 h-3.5 text-emerald-700 dark:text-emerald-300" />
-                ) : (
-                  <Copy className="w-3.5 h-3.5" />
-                )}
-                Copiar Comando
-              </button>
+              {!browserSync?.running && (
+                <button
+                  type="button"
+                  onClick={() => void handlePickDirectorySmart()}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-700 px-3 py-1.5 font-semibold text-white hover:bg-emerald-800 whitespace-nowrap"
+                >
+                  <FolderOpen className="w-3.5 h-3.5" />
+                  Enviar / Retomar Pasta nesta Sessão
+                </button>
+              )}
               {(selectedBatch.status === 'aguardando_agente' || selectedBatch.status === 'em_andamento') && (
                 <button
                   type="button"
@@ -1460,7 +1495,7 @@ export const ConfigR2MigrationView: React.FC<ConfigR2MigrationViewProps> = ({ ws
                 <div className="font-bold text-black">
                   Etapa 1 · Sessão Criada ({progressMetrics.step1Done ? 'OK' : 'Pendente'})
                 </div>
-                <div className="text-black">Token e código {selectedBatch.batchCode} prontos.</div>
+                <div className="text-black">Sessão {selectedBatch.batchCode} pronta para envio.</div>
               </div>
 
               <div
@@ -1471,13 +1506,13 @@ export const ConfigR2MigrationView: React.FC<ConfigR2MigrationViewProps> = ({ ws
                 }`}
               >
                 <div className="font-bold text-black">
-                  Etapa 2 · Execução no Windows (
-                  {progressMetrics.step2Done ? 'Conectado' : 'Aguardando você iniciar'})
+                  Etapa 2 · Leitura de Pastas e Subpastas (
+                  {progressMetrics.step2Done ? 'Iniciada' : 'Aguardando pasta'})
                 </div>
                 <div className="text-black">
                   {progressMetrics.step2Done
-                    ? 'O computador Windows já iniciou a leitura da pasta.'
-                    : 'Use o botão verde acima ou execute os 2 arquivos (.mjs e .bat) no servidor Windows.'}
+                    ? 'Leitura das pastas, subpastas e arquivos em andamento ou concluída.'
+                    : 'Clique em "Selecionar Pasta e Enviar Agora" no topo para iniciar.'}
                 </div>
               </div>
 
@@ -1517,45 +1552,50 @@ export const ConfigR2MigrationView: React.FC<ConfigR2MigrationViewProps> = ({ ws
             </div>
           )}
 
-          {/* High-Contrast Box — Windows CLI Mode (.mjs / .bat) */}
-          <div className="rounded-lg border-2 border-slate-300 bg-white p-4 text-black space-y-2.5">
-            <div className="font-display text-xs font-bold text-black">
-              Alternativa via Prompt/CLI Windows (.mjs / .bat — Somente URL Publicada sem Proxy Google):
-            </div>
-
-            {isAiStudioProxyHost && (
-              <div className="rounded-md border border-red-300 bg-red-50 px-3 py-2.5 text-[11px] leading-relaxed text-red-950">
-                <strong>Causa do erro de HTML no Windows neste endereço ({window.location.hostname}):</strong>{' '}
-                os links de pré-visualização (<span className="font-mono">ais-dev-*</span> / <span className="font-mono">ais-pre-*</span>) possuem bloqueio de login Google na entrada do proxy. Quando o terminal Windows executa o <span className="font-mono">.bat/.mjs</span> sem o cookie do navegador, o Google intercepta a requisição antes de chegar no servidor e devolve uma página HTML de login.
-                <br />
-                <strong>Recomendação nesta tela:</strong> utilize o botão verde{' '}
-                <strong>&quot;Selecionar Pasta de Origem e Enviar&quot;</strong> acima (usa sua sessão já autenticada, sem erro HTML, com reenvio automático em caso de oscilação e suporte completo a subpastas). O <span className="font-mono">.bat/.mjs</span> só deve ser usado após publicar em domínio próprio/público ou passando <span className="font-mono">--cookie</span>.
+          {/* Opção Avançada Recolhida — Agente Windows (.mjs / .bat) */}
+          <details className="rounded-lg border border-slate-200 bg-slate-50/70 p-3 text-slate-800 dark:border-slate-700 dark:bg-slate-950/50 dark:text-slate-200">
+            <summary className="cursor-pointer font-display text-xs font-bold select-none">
+              Opção Avançada: Agente Windows via Terminal (.mjs / .bat) — uso opcional fora do navegador
+            </summary>
+            <div className="mt-3 space-y-2.5 text-xs">
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => handleDownloadAgentFile(selectedBatch, 'mjs')}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 font-semibold text-white hover:bg-slate-800 whitespace-nowrap dark:bg-emerald-700 dark:hover:bg-emerald-600"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  1º Baixar Programa (.mjs)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleDownloadAgentFile(selectedBatch, 'bat')}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-semibold text-black hover:bg-slate-100 whitespace-nowrap"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  2º Baixar Atalho (.bat)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleCopyCommand(selectedBatch)}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 font-semibold text-slate-800 hover:bg-slate-100 whitespace-nowrap dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:hover:bg-slate-700"
+                >
+                  {copiedKey === `cmd-${selectedBatch.id}` ? (
+                    <Check className="w-3.5 h-3.5 text-emerald-700 dark:text-emerald-300" />
+                  ) : (
+                    <Copy className="w-3.5 h-3.5" />
+                  )}
+                  Copiar Comando
+                </button>
               </div>
-            )}
-
-            <p className="text-[11px] leading-relaxed text-black">
-              O script Windows já inclui codificação <span className="font-mono font-semibold">UTF-8 (chcp 65001)</span> para nomes de pastas com acentos, reenvio automático por lote e diagnóstico imediato de bloqueio HTML. Caso queira usar no domínio de pré-visualização avançado, é necessário passar <span className="font-mono font-semibold">--cookie &quot;...&quot;</span> ou <span className="font-mono font-semibold">--server &lt;url_publica&gt;</span>.
-            </p>
-            <ol className="list-decimal list-inside space-y-1 text-xs leading-relaxed text-black">
-              <li>
-                Baixe os dois arquivos acima (<strong>1º Programa .mjs</strong> e <strong>2º Atalho .bat</strong>) na mesma pasta no servidor Windows.
-              </li>
-              <li>
-                Dê duplo clique em <span className="font-mono font-semibold">executar-{selectedBatch.batchCode}.bat</span> (caminho padrão: <span className="font-mono font-semibold">{sanitizeWindowsPath(selectedBatch.sourceRootPath || DEFAULT_WINDOWS_ROOT)}</span>).
-              </li>
-              <li>
-                Comando equivalente sem barra invertida no final:
-              </li>
-            </ol>
-
-            <div className="rounded-md border border-slate-300 bg-slate-100 px-3 py-2.5 font-mono text-xs font-bold text-black select-all overflow-x-auto">
-              {getCleanCommandForBatch(selectedBatch)}
+              <div className="rounded-md border border-slate-300 bg-white px-3 py-2 font-mono text-[11px] font-bold text-black select-all overflow-x-auto dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100">
+                {getCleanCommandForBatch(selectedBatch)}
+              </div>
+              <p className="text-[11px] text-slate-600 dark:text-slate-400">
+                Requer Node.js 22+ no Windows. Para enviar diretamente sem terminal, use o botão verde <strong>&quot;Selecionar Pasta e Enviar Agora&quot;</strong> no topo desta tela.
+              </p>
             </div>
-
-            <div className="text-[11px] leading-relaxed text-black">
-              <strong>Observação sobre --dry-run:</strong> o parâmetro <span className="font-mono font-semibold">--dry-run</span> apenas simula no terminal e não grava dados nem altera a numeração na tela do sistema. Para envio definitivo, rode sem <span className="font-mono font-semibold">--dry-run</span>.
-            </div>
-          </div>
+          </details>
 
           {/* Live Counters */}
           <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
@@ -1677,7 +1717,7 @@ export const ConfigR2MigrationView: React.FC<ConfigR2MigrationViewProps> = ({ ws
                 {!itemsLoading && items.length === 0 && (
                   <tr>
                     <td colSpan={6} className="px-3 py-6 text-center text-slate-600 dark:text-slate-300">
-                      Nenhum arquivo apareceu aqui ainda porque a execução no servidor Windows não foi iniciada. Assim que você rodar o atalho <span className="font-mono">.bat</span> no Windows, os arquivos aparecerão automaticamente nesta lista.
+                      Nenhum arquivo enviado nesta sessão ainda. Clique em <strong>Selecionar Pasta e Enviar Agora</strong> no topo desta tela para iniciar a subida direta das pastas, subpastas e arquivos.
                     </td>
                   </tr>
                 )}
