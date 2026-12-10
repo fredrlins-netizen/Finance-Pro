@@ -90,6 +90,7 @@ import { startBackupScheduler } from './src/services/backupScheduler.ts';
 import {
   consultSenatranPossuidorDetalhes,
   getInfosimplesSafeStatus,
+  isInfosimplesConfiguredForUnit,
   sanitizeRenavam,
   sanitizeVehiclePlate,
 } from './src/services/infosimples.ts';
@@ -5369,6 +5370,7 @@ async function startServer() {
       placa,
       renavam,
       cnpj: params.cnpjOverride,
+      unitId: proc.unitId,
       queryType: params.queryType,
       loginCpf: params.loginCpf,
       loginSenha: params.loginSenha,
@@ -5546,6 +5548,7 @@ async function startServer() {
         const unit = unitMap.get(proc.unitId);
         const intervalHours = Math.max(0, Number(unit?.renajudCheckIntervalHours ?? 24));
         if (!opts?.forceAll && intervalHours <= 0) continue;
+        if (!opts?.forceAll && !(await isInfosimplesConfiguredForUnit(proc.unitId))) continue;
 
         if (!opts?.forceAll && proc.renajudLastCheckedAt) {
           const elapsedMs = nowMs - new Date(proc.renajudLastCheckedAt).getTime();

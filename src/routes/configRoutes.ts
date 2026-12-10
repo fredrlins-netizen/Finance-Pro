@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import multer from 'multer';
 import type { Express, Request } from 'express';
 import { asc, count, desc, eq, isNull, sql } from 'drizzle-orm';
 import { db } from '../db/index.ts';
@@ -67,7 +68,12 @@ import {
   saveGotalkPersistedCredentials,
   saveUazapiGlobalPersistedConfig,
 } from '../services/messagingConfigPersistence.ts';
-import { getInfosimplesSafeStatus, saveInfosimplesConfig } from '../services/infosimples.ts';
+import {
+  getInfosimplesSafeStatus,
+  getUnitInfosimplesCertificateStatus,
+  saveInfosimplesConfig,
+  saveUnitInfosimplesCertificate,
+} from '../services/infosimples.ts';
 import type { PortalBrandingConfig } from '../types.ts';
 import {
   activateProductionModeAndPurge,
@@ -93,6 +99,29 @@ export const DEFAULT_PORTAL_BRANDING: PortalBrandingConfig = {
   headerText: '#0F172A',
   canvasBg: '#F8FAFC',
   canvasBackgroundImageUrl: '',
+};
+
+const unitInfosimplesCertificateUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 5 * 1024 * 1024 },
+});
+
+const parseUnitInfosimplesCertificateUpload = (
+  req: Request,
+  res: import('express').Response,
+  next: import('express').NextFunction
+) => {
+  unitInfosimplesCertificateUpload.single('certificate')(req, res, (error) => {
+    if (error instanceof multer.MulterError) {
+      const message =
+        error.code === 'LIMIT_FILE_SIZE'
+          ? 'O certificado A1 deve ter no máximo 5 MB.'
+          : 'Não foi possível receber o arquivo do certificado A1.';
+      return res.status(400).json({ error: message });
+    }
+    if (error) return res.status(400).json({ error: 'Arquivo de certificado A1 inválido.' });
+    next();
+  });
 };
 
 const DEFAULT_HELP_TOPICS = [
@@ -528,6 +557,62 @@ export function registerConfigRoutes(
       res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao salvar unidade.') });
     }
   });
+
+  app.get('/api/config/units/:id/infosimples-certificate', requireAuth, requireAdmin, async (req: AuthRequest, res) => {
+    try {
+      const unitId = parsePositiveIntId(req.params.id);
+      if (!unitId) return res.status(400).json({ error: 'ID de unidade inválido.' });
+      const [unit] = await db.select({ id: units.id }).from(units).where(eq(units.id, unitId)).limit(1);
+      if (!unit) return res.status(404).json({ error: 'Unidade não encontrada.' });
+      res.json(await getUnitInfosimplesCertificateStatus(unitId));
+    } catch (error) {
+      res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao consultar certificado A1 da unidade.') });
+    }
+  });
+
+  app.put(
+    '/api/config/units/:id/infosimples-certificate',
+    requireAuth,
+    requireAdmin,
+    parseUnitInfosimplesCertificateUpload,
+    async (req: AuthRequest, res) => {
+      try {
+        const unitId = parsePositiveIntId(req.params.id);
+        if (!unitId) return res.status(400).json({ error: 'ID de unidade inválido.' });
+        const [unit] = await db.select({ id: units.id }).from(units).where(eq(units.id, unitId)).limit(1);
+        if (!unit) return res.status(404).json({ error: 'Unidade não encontrada.' });
+
+        const file = req.file;
+        const fileName = String(file?.originalname || '');
+        const password = typeof req.body?.password === 'string' ? req.body.password : '';
+        if (!file || !/\.(?:pfx|p12)$/i.test(fileName)) {
+          return res.status(400).json({ error: 'Selecione um arquivo .pfx ou .p12.' });
+        }
+        if (file.buffer.length < 64 || file.buffer[0] !== 0x30) {
+          return res.status(400).json({ error: 'O arquivo selecionado não parece ser um certificado PKCS#12 válido.' });
+        }
+        if (!password.trim()) {
+          return res.status(400).json({ error: 'Informe a senha do certificado A1.' });
+        }
+
+        const safeFileName = fileName.replace(/[^A-Za-z0-9_.-]/g, '_').slice(0, 120);
+        await saveUnitInfosimplesCertificate({
+          unitId,
+          certificate: file.buffer,
+          password,
+          fileName: safeFileName,
+          updatedBy: req.authUser?.name || req.authUser?.email || 'Administrador',
+        });
+        await logConfigAudit(req, 'INFOSIMPLES_CERTIFICATE_UPLOADED', 'unit', unitId, {
+          hasCertificate: true,
+          fileName: safeFileName,
+        }, unitId);
+        res.json({ ok: true, ...(await getUnitInfosimplesCertificateStatus(unitId)) });
+      } catch (error) {
+        res.status(400).json({ error: sanitizeErrorMessage(error, 'Erro ao armazenar certificado A1 da unidade.') });
+      }
+    }
+  );
 
   app.delete('/api/config/units/:id', requireAuth, requireAdmin, async (req: AuthRequest, res) => {
     try {

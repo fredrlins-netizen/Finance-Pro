@@ -1,6 +1,18 @@
+import {
+  createCipheriv,
+  createDecipheriv,
+  createHash,
+  pbkdf2Sync,
+  randomBytes,
+} from 'node:crypto';
 import { eq } from 'drizzle-orm';
 import { db } from '../db/index.ts';
-import { type SenatranPossuidorSnapshot, systemSettings } from '../db/schema.ts';
+import {
+  type SenatranPossuidorSnapshot,
+  systemSettings,
+  unitInfosimplesCredentials,
+  units,
+} from '../db/schema.ts';
 import { decryptUazapiToken, encryptUazapiToken } from './uazapi.ts';
 
 export const INFOSIMPLES_SETTINGS_KEY = 'infosimples_senatran_config';
@@ -29,6 +41,8 @@ export interface InfosimplesSafeStatus {
   hasToken: boolean;
   hasGovBrLogin: boolean;
   hasPkcs12: boolean;
+  hasUnitCertificates: boolean;
+  hasCryptoKey: boolean;
   queryType: SenatranQueryType;
   endpointUrl: string;
   possuidorEndpointUrl: string;
@@ -50,6 +64,118 @@ interface ResolvedInfosimplesCreds {
   source: 'database' | 'env' | 'mixed' | 'none';
   updatedAt: string | null;
   updatedBy: string | null;
+}
+
+function deriveUnitCredentialKey(): Buffer {
+  const secret = process.env.SESSION_SECRET?.trim();
+  if (!secret) {
+    throw new Error('SESSION_SECRET precisa estar configurada para armazenar certificados com segurança.');
+  }
+  return createHash('sha256')
+    .update('financepro:infosimples-unit-certificate:v1:')
+    .update(secret)
+    .digest();
+}
+
+function encryptUnitCredential(plaintext: string): string {
+  const key = deriveUnitCredentialKey();
+  const iv = randomBytes(12);
+  const cipher = createCipheriv('aes-256-gcm', key, iv);
+  const encrypted = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()]);
+  return [iv.toString('hex'), cipher.getAuthTag().toString('hex'), encrypted.toString('hex')].join(':');
+}
+
+function decryptUnitCredential(stored: string): string {
+  const [ivHex, tagHex, dataHex] = stored.split(':');
+  if (!ivHex || !tagHex || !dataHex) throw new Error('Certificado A1 armazenado em formato inválido.');
+  const decipher = createDecipheriv('aes-256-gcm', deriveUnitCredentialKey(), Buffer.from(ivHex, 'hex'));
+  decipher.setAuthTag(Buffer.from(tagHex, 'hex'));
+  return Buffer.concat([decipher.update(Buffer.from(dataHex, 'hex')), decipher.final()]).toString('utf8');
+}
+
+function encryptInfoSimplesParameter(plaintext: string, passphrase: string): string {
+  const salt = randomBytes(16);
+  const nonce = randomBytes(12);
+  const key = pbkdf2Sync(passphrase, salt, 100_000, 32, 'sha256');
+  const cipher = createCipheriv('aes-256-gcm', key, nonce, { authTagLength: 16 });
+  const ciphertext = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()]);
+  const payload = Buffer.concat([salt, nonce, ciphertext, cipher.getAuthTag()]);
+  return payload.toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+}
+
+export async function getUnitInfosimplesCertificateStatus(unitId: number) {
+  const [row] = await db
+    .select({
+      fileName: unitInfosimplesCredentials.fileName,
+      updatedAt: unitInfosimplesCredentials.updatedAt,
+      updatedBy: unitInfosimplesCredentials.updatedBy,
+    })
+    .from(unitInfosimplesCredentials)
+    .where(eq(unitInfosimplesCredentials.unitId, unitId))
+    .limit(1);
+  return {
+    hasCertificate: Boolean(row),
+    fileName: row?.fileName || null,
+    updatedAt: row?.updatedAt?.toISOString() || null,
+    updatedBy: row?.updatedBy || null,
+  };
+}
+
+export async function getUnitInfosimplesCertificateForUse(unitId: number) {
+  const [row] = await db
+    .select()
+    .from(unitInfosimplesCredentials)
+    .where(eq(unitInfosimplesCredentials.unitId, unitId))
+    .limit(1);
+  if (!row) return null;
+  return {
+    fileName: row.fileName,
+    certificateBase64: decryptUnitCredential(row.pkcs12CertEncrypted),
+    password: decryptUnitCredential(row.pkcs12PassEncrypted),
+  };
+}
+
+export async function saveUnitInfosimplesCertificate(params: {
+  unitId: number;
+  certificate: Buffer;
+  password: string;
+  fileName: string;
+  updatedBy: string;
+}): Promise<void> {
+  const certificateBase64 = params.certificate.toString('base64');
+  const now = new Date();
+  await db
+    .insert(unitInfosimplesCredentials)
+    .values({
+      unitId: params.unitId,
+      pkcs12CertEncrypted: encryptUnitCredential(certificateBase64),
+      pkcs12PassEncrypted: encryptUnitCredential(params.password),
+      fileName: params.fileName,
+      updatedAt: now,
+      updatedBy: params.updatedBy,
+    })
+    .onConflictDoUpdate({
+      target: unitInfosimplesCredentials.unitId,
+      set: {
+        pkcs12CertEncrypted: encryptUnitCredential(certificateBase64),
+        pkcs12PassEncrypted: encryptUnitCredential(params.password),
+        fileName: params.fileName,
+        updatedAt: now,
+        updatedBy: params.updatedBy,
+      },
+    });
+}
+
+export async function isInfosimplesConfiguredForUnit(unitId: number): Promise<boolean> {
+  const creds = await resolveInfosimplesCredentials();
+  if (!creds.token) return false;
+  const [unitCertificate] = await db
+    .select({ unitId: unitInfosimplesCredentials.unitId })
+    .from(unitInfosimplesCredentials)
+    .where(eq(unitInfosimplesCredentials.unitId, unitId))
+    .limit(1);
+  if (unitCertificate) return Boolean(process.env.INFOSIMPLES_CRYPTO_KEY?.trim());
+  return Boolean((creds.loginCpf && creds.loginSenha) || (creds.pkcs12Cert && creds.pkcs12Pass));
 }
 
 function isAllowedInfosimplesEndpoint(raw: string): boolean {
@@ -167,11 +293,19 @@ export async function getInfosimplesSafeStatus(): Promise<InfosimplesSafeStatus>
   const hasToken = Boolean(resolved.token);
   const hasGovBrLogin = Boolean(resolved.loginCpf && resolved.loginSenha);
   const hasPkcs12 = Boolean(resolved.pkcs12Cert && resolved.pkcs12Pass);
+  const [unitCertificate] = await db
+    .select({ unitId: unitInfosimplesCredentials.unitId })
+    .from(unitInfosimplesCredentials)
+    .limit(1);
+  const hasCryptoKey = Boolean(process.env.INFOSIMPLES_CRYPTO_KEY?.trim());
+  const hasUnitCertificates = Boolean(unitCertificate);
   return {
-    configured: hasToken && (hasGovBrLogin || hasPkcs12),
+    configured: hasToken && (hasGovBrLogin || hasPkcs12 || (hasUnitCertificates && hasCryptoKey)),
     hasToken,
     hasGovBrLogin,
     hasPkcs12,
+    hasUnitCertificates,
+    hasCryptoKey,
     queryType: resolved.queryType,
     endpointUrl: resolved.endpointUrl,
     possuidorEndpointUrl: SENATRAN_POSSUIDOR_ENDPOINT,
@@ -378,6 +512,7 @@ export async function consultSenatranPossuidorDetalhes(params: {
   placa?: string | null;
   renavam?: string | null;
   cnpj?: string | null;
+  unitId?: number | null;
   queryType?: SenatranQueryType | null;
   loginCpf?: string | null;
   loginSenha?: string | null;
@@ -385,7 +520,13 @@ export async function consultSenatranPossuidorDetalhes(params: {
   const checkedAt = new Date().toISOString();
   const placa = sanitizeVehiclePlate(params.placa);
   const renavam = sanitizeRenavam(params.renavam);
-  const cnpj = sanitizeCnpjDigits(params.cnpj);
+  const [unit] = params.unitId
+    ? await db.select({ cnpj: units.cnpj }).from(units).where(eq(units.id, params.unitId)).limit(1)
+    : [];
+  const unitCertificate = params.unitId
+    ? await getUnitInfosimplesCertificateForUse(params.unitId)
+    : null;
+  const cnpj = sanitizeCnpjDigits(unitCertificate ? unit?.cnpj || params.cnpj : params.cnpj);
   const creds = await resolveInfosimplesCredentials();
 
   const effectiveMode: SenatranQueryType = params.queryType || creds.queryType || 'possuidor';
@@ -402,8 +543,48 @@ export async function consultSenatranPossuidorDetalhes(params: {
   const snapshotSource =
     effectiveMode === 'completa' ? 'infosimples_senatran_completa' : 'infosimples_senatran_possuidor';
 
-  const loginCpf = sanitizeCpfDigits(params.loginCpf) || creds.loginCpf;
-  const loginSenha = String(params.loginSenha || '').trim() || creds.loginSenha;
+  if (unitCertificate && !cnpj) {
+    return {
+      checkedAt,
+      source: snapshotSource,
+      endpointUsed: targetEndpoint,
+      status: 'nao_configurado',
+      existe_restricao_judicial_renajud: false,
+      renajudRawValue: null,
+      placa,
+      renavam,
+      iviAnnotationPtBr: 'Cadastre o CNPJ da unidade antes de consultar a SENATRAN com o certificado A1.',
+      apiMessage: 'CNPJ da unidade não configurado para o certificado A1.',
+    };
+  }
+
+  let loginCpf = sanitizeCpfDigits(params.loginCpf) || creds.loginCpf;
+  let loginSenha = String(params.loginSenha || '').trim() || creds.loginSenha;
+  let pkcs12Cert = creds.pkcs12Cert;
+  let pkcs12Pass = creds.pkcs12Pass;
+
+  if (unitCertificate) {
+    const encryptionKey = process.env.INFOSIMPLES_CRYPTO_KEY?.trim();
+    if (!encryptionKey) {
+      return {
+        checkedAt,
+        source: snapshotSource,
+        endpointUsed: targetEndpoint,
+        status: 'nao_configurado',
+        existe_restricao_judicial_renajud: false,
+        renajudRawValue: null,
+        placa,
+        renavam,
+        iviAnnotationPtBr:
+          'O certificado A1 desta unidade está cadastrado, mas falta configurar a chave de criptografia da conta InfoSimples no Replit Secrets.',
+        apiMessage: 'INFOSIMPLES_CRYPTO_KEY não configurada no servidor.',
+      };
+    }
+    pkcs12Cert = encryptInfoSimplesParameter(unitCertificate.certificateBase64, encryptionKey);
+    pkcs12Pass = encryptInfoSimplesParameter(unitCertificate.password, encryptionKey);
+    loginCpf = '';
+    loginSenha = '';
+  }
 
   if (!placa || !renavam) {
     return {
@@ -437,7 +618,7 @@ export async function consultSenatranPossuidorDetalhes(params: {
     };
   }
 
-  if ((!loginCpf || !loginSenha) && (!creds.pkcs12Cert || !creds.pkcs12Pass)) {
+  if ((!loginCpf || !loginSenha) && (!pkcs12Cert || !pkcs12Pass)) {
     return {
       checkedAt,
       source: snapshotSource,
@@ -465,9 +646,9 @@ export async function consultSenatranPossuidorDetalhes(params: {
   if (loginCpf && loginSenha) {
     requestBody.login_cpf = loginCpf;
     requestBody.login_senha = loginSenha;
-  } else if (creds.pkcs12Cert && creds.pkcs12Pass) {
-    requestBody.pkcs12_cert = creds.pkcs12Cert;
-    requestBody.pkcs12_pass = creds.pkcs12Pass;
+  } else if (pkcs12Cert && pkcs12Pass) {
+    requestBody.pkcs12_cert = pkcs12Cert;
+    requestBody.pkcs12_pass = pkcs12Pass;
   }
 
   const controller = new AbortController();

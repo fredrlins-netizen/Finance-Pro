@@ -1922,6 +1922,7 @@ export function registerAuditRoutes(
         placa: nextPlate,
         renavam: nextRenavam,
         cnpj: body.cnpj,
+        unitId: adm.unitId,
         queryType,
         loginCpf: body.loginCpf,
         loginSenha: body.loginSenha,

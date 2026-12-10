@@ -34,6 +34,17 @@ export const units = pgTable('units', {
   createdAt: timestamp('created_at').defaultNow().notNull(),
 });
 
+export const unitInfosimplesCredentials = pgTable('unit_infosimples_credentials', {
+  unitId: integer('unit_id')
+    .primaryKey()
+    .references(() => units.id, { onDelete: 'cascade' }),
+  pkcs12CertEncrypted: text('pkcs12_cert_encrypted').notNull(),
+  pkcs12PassEncrypted: text('pkcs12_pass_encrypted').notNull(),
+  fileName: text('file_name').notNull().default(''),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+  updatedBy: text('updated_by').notNull().default('Administrador'),
+});
+
 export interface DocumentActionPermissionSet {
   view: boolean;
   print: boolean;

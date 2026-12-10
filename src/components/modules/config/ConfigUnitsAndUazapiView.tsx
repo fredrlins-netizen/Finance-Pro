@@ -68,6 +68,13 @@ const MODULE_SCOPE_OPTIONS: Array<{ id: string; label: string }> = [
   { id: 'legal', label: 'Jurídico & Negociações' },
 ];
 
+interface UnitInfosimplesCertificateStatus {
+  hasCertificate: boolean;
+  fileName: string | null;
+  updatedAt: string | null;
+  updatedBy: string | null;
+}
+
 // -----------------------------------------------------------------------------
 // MODAL DEDICADO: PAREAMENTO QR CODE UAZAPI COM POLLING AUTOMÁTICO
 // -----------------------------------------------------------------------------
@@ -368,6 +375,15 @@ export const ConfigUnitsView: React.FC<{
   const [minCostBrl, setMinCostBrl] = useState('1500.00');
   const [renajudIntervalHours, setRenajudIntervalHours] = useState('24');
   const [active, setActive] = useState(true);
+  const [unitCertificateFile, setUnitCertificateFile] = useState<File | null>(null);
+  const [unitCertificatePassword, setUnitCertificatePassword] = useState('');
+  const [unitCertificateStatus, setUnitCertificateStatus] = useState<UnitInfosimplesCertificateStatus>({
+    hasCertificate: false,
+    fileName: null,
+    updatedAt: null,
+    updatedBy: null,
+  });
+  const [unitCertificateStatusLoading, setUnitCertificateStatusLoading] = useState(false);
   const [cepLoading, setCepLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [formErr, setFormErr] = useState('');
@@ -378,6 +394,8 @@ export const ConfigUnitsView: React.FC<{
     hasToken: boolean;
     hasGovBrLogin: boolean;
     hasPkcs12: boolean;
+    hasUnitCertificates: boolean;
+    hasCryptoKey: boolean;
     queryType?: 'possuidor' | 'completa';
     endpointUrl: string;
     possuidorEndpointUrl?: string;
@@ -404,6 +422,8 @@ export const ConfigUnitsView: React.FC<{
         hasToken: boolean;
         hasGovBrLogin: boolean;
         hasPkcs12: boolean;
+        hasUnitCertificates: boolean;
+        hasCryptoKey: boolean;
         queryType?: 'possuidor' | 'completa';
         endpointUrl: string;
         possuidorEndpointUrl?: string;
@@ -479,6 +499,20 @@ export const ConfigUnitsView: React.FC<{
   const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
   const paged = filtered.slice((page - 1) * pageSize, page * pageSize);
 
+  const loadUnitCertificateStatus = async (unitId: number) => {
+    setUnitCertificateStatusLoading(true);
+    try {
+      const status = await apiFetch<UnitInfosimplesCertificateStatus>(
+        `/api/config/units/${unitId}/infosimples-certificate`
+      );
+      setUnitCertificateStatus(status);
+    } catch (err) {
+      setFormErr(err instanceof Error ? err.message : 'Erro ao consultar o certificado A1.');
+    } finally {
+      setUnitCertificateStatusLoading(false);
+    }
+  };
+
   const openNewModal = () => {
     setEditingId(null);
     setCode('');
@@ -498,6 +532,10 @@ export const ConfigUnitsView: React.FC<{
     setMinCostBrl('1500.00');
     setRenajudIntervalHours('24');
     setActive(true);
+    setUnitCertificateFile(null);
+    setUnitCertificatePassword('');
+    setUnitCertificateStatus({ hasCertificate: false, fileName: null, updatedAt: null, updatedBy: null });
+    setUnitCertificateStatusLoading(false);
     setFormErr('');
     setModalOpen(true);
   };
@@ -521,8 +559,13 @@ export const ConfigUnitsView: React.FC<{
     setMinCostBrl(((u.minAdmissionCostCents || 0) / 100).toFixed(2));
     setRenajudIntervalHours(String(u.renajudCheckIntervalHours ?? 24));
     setActive(u.active !== false);
+    setUnitCertificateFile(null);
+    setUnitCertificatePassword('');
+    setUnitCertificateStatus({ hasCertificate: false, fileName: null, updatedAt: null, updatedBy: null });
+    setUnitCertificateStatusLoading(!isDuplicate);
     setFormErr('');
     setModalOpen(true);
+    if (!isDuplicate) void loadUnitCertificateStatus(u.id);
   };
 
   const handleCepLookup = async (rawCep: string) => {
@@ -559,11 +602,20 @@ export const ConfigUnitsView: React.FC<{
       setFormErr('CNPJ inválido: verifique os dígitos verificadores.');
       return;
     }
+    if (unitCertificateFile && !unitCertificatePassword.trim()) {
+      setFormErr('Informe a senha do certificado A1 selecionado.');
+      return;
+    }
+    if (!unitCertificateFile && unitCertificatePassword) {
+      setFormErr('Selecione o arquivo A1 para substituir o certificado cadastrado.');
+      return;
+    }
+    const certificateWasUploaded = Boolean(unitCertificateFile);
     setSaving(true);
     try {
       const minAdmissionCostCents = Math.max(0, Math.round(Number(minCostBrl.replace(',', '.') || 0) * 100));
       const renajudCheckIntervalHours = Math.max(0, Math.min(720, Math.round(Number(renajudIntervalHours || 0))));
-      await apiFetch('/api/config/units/save', {
+      const saved = await apiFetch<{ ok: boolean; unit: Unit }>('/api/config/units/save', {
         method: 'POST',
         body: JSON.stringify({
           id: editingId,
@@ -586,8 +638,30 @@ export const ConfigUnitsView: React.FC<{
           active,
         }),
       });
+      if (!saved.unit?.id) throw new Error('A unidade foi salva sem retornar um identificador válido.');
+      setEditingId(saved.unit.id);
+
+      if (unitCertificateFile) {
+        const certificateData = new FormData();
+        certificateData.append('certificate', unitCertificateFile);
+        certificateData.append('password', unitCertificatePassword);
+        const certificateStatus = await apiFetch<UnitInfosimplesCertificateStatus>(
+          `/api/config/units/${saved.unit.id}/infosimples-certificate`,
+          { method: 'PUT', body: certificateData }
+        );
+        setUnitCertificateStatus(certificateStatus);
+        setUnitCertificateFile(null);
+        setUnitCertificatePassword('');
+      }
+
       setModalOpen(false);
-      onToast(editingId ? `Unidade ${name} atualizada com sucesso.` : `Unidade ${name} cadastrada.`);
+      onToast(
+        certificateWasUploaded
+          ? `Unidade ${name} salva e certificado A1 registrado.`
+          : editingId
+          ? `Unidade ${name} atualizada com sucesso.`
+          : `Unidade ${name} cadastrada.`
+      );
       await onRefresh();
     } catch (err) {
       setFormErr(err instanceof Error ? err.message : 'Erro ao salvar unidade.');
@@ -861,7 +935,7 @@ export const ConfigUnitsView: React.FC<{
                   API InfoSimples · SENATRAN / Meus Veículos (Possuidor &amp; Completa · RENAJUD Ivi)
                 </h3>
                 <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                  Permite consultar Possuidor (Detalhes) e Completa com credenciais armazenadas via criptografia AES-256-GCM.
+                  O certificado A1 cadastrado na unidade tem prioridade; o login gov.br fica como reserva para unidades sem certificado.
                 </p>
               </div>
             </div>
@@ -874,9 +948,17 @@ export const ConfigUnitsView: React.FC<{
                 }`}
               >
                 {infoStatus?.configured
-                  ? `Ativa (${infoStatus.loginCpfMasked || 'PKCS12'})`
+                  ? `Ativa (${
+                      infoStatus.hasUnitCertificates
+                        ? infoStatus.hasCryptoKey
+                          ? 'A1 por unidade'
+                          : 'A1 salvo · falta chave'
+                        : infoStatus.loginCpfMasked || 'PKCS12'
+                    })`
                   : infoStatus?.hasToken
-                  ? 'Token OK · Falta gov.br'
+                  ? infoStatus.hasUnitCertificates && !infoStatus.hasCryptoKey
+                    ? 'A1 cadastrado · falta chave'
+                    : 'Token OK · Falta login ou A1'
                   : 'Não configurada'}
               </span>
             </div>
@@ -906,7 +988,7 @@ export const ConfigUnitsView: React.FC<{
                 <option value="completa">Meus Veículos - Completa</option>
               </select>
             </div>
-            <div className="sm:col-span-3">
+            <div className="sm:col-span-5">
               <label className="block font-semibold text-slate-700 mb-1 dark:text-slate-200">
                 Endpoint API v2 InfoSimples
               </label>
@@ -918,7 +1000,7 @@ export const ConfigUnitsView: React.FC<{
                 className="w-full rounded-lg border border-slate-200 px-3 py-2 font-mono text-[11px] dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
               />
             </div>
-            <div className="sm:col-span-2">
+            <div className="sm:col-span-4">
               <label className="block font-semibold text-slate-700 mb-1 dark:text-slate-200">
                 Token API {infoStatus?.hasToken ? '(Configurado)' : ''}
               </label>
@@ -930,9 +1012,9 @@ export const ConfigUnitsView: React.FC<{
                 className="w-full rounded-lg border border-slate-200 px-3 py-2 font-mono dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
               />
             </div>
-            <div className="sm:col-span-2">
+            <div className="sm:col-span-3">
               <label className="block font-semibold text-slate-700 mb-1 dark:text-slate-200">
-                login_cpf (gov.br)
+                login_cpf (gov.br · reserva)
               </label>
               <input
                 type="text"
@@ -942,7 +1024,7 @@ export const ConfigUnitsView: React.FC<{
                 className="w-full rounded-lg border border-slate-200 px-3 py-2 font-mono dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
               />
             </div>
-            <div className="sm:col-span-2">
+            <div className="sm:col-span-3">
               <label className="block font-semibold text-slate-700 mb-1 dark:text-slate-200">
                 login_senha (gov.br)
               </label>
@@ -953,6 +1035,9 @@ export const ConfigUnitsView: React.FC<{
                 placeholder={infoStatus?.hasGovBrLogin ? '•••••• (manter)' : 'Senha gov.br'}
                 className="w-full rounded-lg border border-slate-200 px-3 py-2 font-mono dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
               />
+            </div>
+            <div className="sm:col-span-6 flex items-end pb-2 text-[11px] text-slate-500 dark:text-slate-400">
+              Cadastre o A1 dentro do modal de cada unidade. O certificado e a senha não retornam à interface após o armazenamento.
             </div>
           </div>
 
@@ -1199,6 +1284,50 @@ export const ConfigUnitsView: React.FC<{
                   />
                   <span>Unidade ativa para novas fichas</span>
                 </label>
+              </div>
+
+              <div className="sm:col-span-12 rounded-xl border border-slate-200 bg-slate-50 p-3.5 dark:border-slate-700 dark:bg-slate-800/60">
+                <div className="mb-3">
+                  <h4 className="font-semibold text-slate-900 dark:text-slate-100">
+                    Certificado A1 para InfoSimples
+                  </h4>
+                  <p className="mt-1 text-[11px] text-slate-600 dark:text-slate-300">
+                    O arquivo PFX/P12 desta unidade terá prioridade sobre o login gov.br. A senha é necessária somente ao importar ou substituir o certificado.
+                  </p>
+                  <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                    {unitCertificateStatusLoading
+                      ? 'Verificando certificado cadastrado...'
+                      : unitCertificateStatus.hasCertificate
+                      ? `Certificado registrado: ${unitCertificateStatus.fileName || 'arquivo A1'}`
+                      : 'Nenhum certificado A1 cadastrado para esta unidade.'}
+                  </p>
+                </div>
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <div>
+                    <label className="mb-1 block font-semibold text-slate-700 dark:text-slate-200">
+                      Arquivo do certificado (.pfx / .p12)
+                    </label>
+                    <input
+                      type="file"
+                      accept=".pfx,.p12,application/x-pkcs12,application/octet-stream"
+                      onChange={(e) => setUnitCertificateFile(e.target.files?.[0] || null)}
+                      className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-[11px] dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block font-semibold text-slate-700 dark:text-slate-200">
+                      Senha do certificado
+                    </label>
+                    <input
+                      type="password"
+                      autoComplete="new-password"
+                      value={unitCertificatePassword}
+                      onChange={(e) => setUnitCertificatePassword(e.target.value)}
+                      placeholder={unitCertificateStatus.hasCertificate ? 'Senha do novo arquivo A1' : 'Senha do arquivo A1'}
+                      className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                    />
+                  </div>
+                </div>
               </div>
             </div>
 
