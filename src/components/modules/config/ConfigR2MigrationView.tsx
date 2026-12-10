@@ -886,14 +886,6 @@ export const ConfigR2MigrationView: React.FC<ConfigR2MigrationViewProps> = ({ ws
     }
   };
 
-  if (loading) {
-    return (
-      <div className="rounded-xl border border-slate-200 bg-white p-8 text-center text-xs text-slate-600 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300">
-        Carregando informações do cofre R2 e sessões de envio...
-      </div>
-    );
-  }
-
   const batchStatusInfo = selectedBatch ? getBatchHumanStatus(selectedBatch.status) : null;
 
   const activeCheckpoint = useMemo(() => {
@@ -1011,6 +1003,14 @@ export const ConfigR2MigrationView: React.FC<ConfigR2MigrationViewProps> = ({ ws
     window.setTimeout(() => URL.revokeObjectURL(url), 10_000);
     onToast(`Relatório CSV exportado com ${filteredIssues.length} item(ns).`);
   };
+
+  if (loading) {
+    return (
+      <div className="rounded-xl border border-slate-200 bg-white p-8 text-center text-xs text-slate-600 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300">
+        Carregando informações do cofre R2 e sessões de envio...
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-4 text-xs">
