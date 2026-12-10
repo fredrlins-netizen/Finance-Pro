@@ -407,7 +407,7 @@ export const ConfigUnitsView: React.FC<{
   } | null>(null);
   const [infoQueryType, setInfoQueryType] = useState<'possuidor' | 'completa'>('possuidor');
   const [infoEndpoint, setInfoEndpoint] = useState(
-    'https://api.infosimples.com/api/v2/consultas/senatran/meus-veiculos-possuidor'
+    'https://api.infosimples.com/api/v2/consultas/senatran/meus-veiculos-info'
   );
   const [infoToken, setInfoToken] = useState('');
   const [infoLoginCpf, setInfoLoginCpf] = useState('');
@@ -935,7 +935,7 @@ export const ConfigUnitsView: React.FC<{
                   API InfoSimples · SENATRAN / Meus Veículos (Possuidor &amp; Completa · RENAJUD Ivi)
                 </h3>
                 <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                  O certificado A1 cadastrado na unidade tem prioridade; o login gov.br fica como reserva para unidades sem certificado.
+                  O A1 usa o endpoint Completa; Possuidor (Detalhes) documenta login gov.br. O gov.br fica como reserva para unidades sem A1.
                 </p>
               </div>
             </div>
@@ -977,9 +977,9 @@ export const ConfigUnitsView: React.FC<{
                   setInfoEndpoint(
                     nextType === 'completa'
                       ? infoStatus?.completaEndpointUrl ||
-                          'https://api.infosimples.com/api/v2/consultas/senatran/meus-veiculos-completa'
+                          'https://api.infosimples.com/api/v2/consultas/senatran/meus-veiculos-comp'
                       : infoStatus?.possuidorEndpointUrl ||
-                          'https://api.infosimples.com/api/v2/consultas/senatran/meus-veiculos-possuidor'
+                          'https://api.infosimples.com/api/v2/consultas/senatran/meus-veiculos-info'
                   );
                 }}
                 className="w-full rounded-lg border border-slate-200 px-3 py-2 text-[11px] font-semibold dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
@@ -996,7 +996,7 @@ export const ConfigUnitsView: React.FC<{
                 type="url"
                 value={infoEndpoint}
                 onChange={(e) => setInfoEndpoint(e.target.value)}
-                placeholder="https://api.infosimples.com/api/v2/consultas/senatran/meus-veiculos-possuidor"
+                placeholder="https://api.infosimples.com/api/v2/consultas/senatran/meus-veiculos-info"
                 className="w-full rounded-lg border border-slate-200 px-3 py-2 font-mono text-[11px] dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
               />
             </div>

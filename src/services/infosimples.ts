@@ -17,10 +17,12 @@ import { decryptUazapiToken, encryptUazapiToken } from './uazapi.ts';
 
 export const INFOSIMPLES_SETTINGS_KEY = 'infosimples_senatran_config';
 export const SENATRAN_POSSUIDOR_ENDPOINT =
-  'https://api.infosimples.com/api/v2/consultas/senatran/meus-veiculos-possuidor';
+  'https://api.infosimples.com/api/v2/consultas/senatran/meus-veiculos-info';
 export const SENATRAN_COMPLETA_ENDPOINT =
-  'https://api.infosimples.com/api/v2/consultas/senatran/meus-veiculos-completa';
+  'https://api.infosimples.com/api/v2/consultas/senatran/meus-veiculos-comp';
 export const DEFAULT_SENATRAN_ENDPOINT = SENATRAN_POSSUIDOR_ENDPOINT;
+const INFOSIMPLES_API_TIMEOUT_SECONDS = 600;
+const INFOSIMPLES_CLIENT_TIMEOUT_MS = 620_000;
 
 export type SenatranQueryType = 'possuidor' | 'completa';
 
@@ -188,6 +190,24 @@ function isAllowedInfosimplesEndpoint(raw: string): boolean {
   }
 }
 
+function normalizeInfosimplesEndpoint(raw: string): string {
+  try {
+    const url = new URL(raw.trim());
+    const path = url.pathname.replace(/\/+$/, '').toLowerCase();
+    if (path.endsWith('/meus-veiculos-possuidor')) return SENATRAN_POSSUIDOR_ENDPOINT;
+    if (path.endsWith('/meus-veiculos-completa')) return SENATRAN_COMPLETA_ENDPOINT;
+    if (path.endsWith('/meus-veiculos-info')) return SENATRAN_POSSUIDOR_ENDPOINT;
+    if (path.endsWith('/meus-veiculos-comp')) return SENATRAN_COMPLETA_ENDPOINT;
+  } catch {
+    return raw.trim();
+  }
+  return raw.trim();
+}
+
+function isOfficialInfosimplesEndpoint(raw: string): boolean {
+  return raw === SENATRAN_POSSUIDOR_ENDPOINT || raw === SENATRAN_COMPLETA_ENDPOINT;
+}
+
 export function sanitizeVehiclePlate(raw: string | null | undefined): string {
   return String(raw || '')
     .toUpperCase()
@@ -216,7 +236,7 @@ export function sanitizeCnpjDigits(raw: string | null | undefined): string {
 function inferQueryType(rawType?: string | null, rawUrl?: string | null): SenatranQueryType {
   if (rawType === 'completa') return 'completa';
   if (rawType === 'possuidor') return 'possuidor';
-  if (rawUrl && /meus-veiculos-completa/i.test(rawUrl)) return 'completa';
+  if (rawUrl && /meus-veiculos-(?:completa|comp)(?:\/|$)/i.test(rawUrl)) return 'completa';
   return 'possuidor';
 }
 
@@ -265,8 +285,12 @@ export async function resolveInfosimplesCredentials(): Promise<ResolvedInfosimpl
   const queryType = inferQueryType(dbPayload?.queryType || envQueryType, dbEndpoint || envEndpoint);
   const defaultForType = queryType === 'completa' ? SENATRAN_COMPLETA_ENDPOINT : SENATRAN_POSSUIDOR_ENDPOINT;
   const candidateEndpoint = dbEndpoint || envEndpoint || defaultForType;
-  const endpointUrl = isAllowedInfosimplesEndpoint(candidateEndpoint)
-    ? candidateEndpoint
+  const normalizedEndpoint = normalizeInfosimplesEndpoint(candidateEndpoint);
+  const canonicalEndpoint = isOfficialInfosimplesEndpoint(normalizedEndpoint)
+    ? defaultForType
+    : normalizedEndpoint;
+  const endpointUrl = isAllowedInfosimplesEndpoint(canonicalEndpoint)
+    ? canonicalEndpoint
     : defaultForType;
 
   const hasDb = Boolean(dbToken || dbLoginCpf || dbLoginSenha || dbPkcs12Cert || dbEndpoint || dbPayload?.queryType);
@@ -366,22 +390,27 @@ export async function saveInfosimplesConfig(params: {
   }
 
   let nextQueryType = inferQueryType(params.queryType ?? prev.queryType, params.endpointUrl ?? prev.endpointUrl);
-  let nextEndpoint =
+  let nextEndpoint = normalizeInfosimplesEndpoint(
     prev.endpointUrl ||
-    (nextQueryType === 'completa' ? SENATRAN_COMPLETA_ENDPOINT : SENATRAN_POSSUIDOR_ENDPOINT);
+      (nextQueryType === 'completa' ? SENATRAN_COMPLETA_ENDPOINT : SENATRAN_POSSUIDOR_ENDPOINT)
+  );
 
   if (params.endpointUrl !== undefined && params.endpointUrl.trim()) {
     const cleanUrl = params.endpointUrl.trim();
     if (!isAllowedInfosimplesEndpoint(cleanUrl)) {
       throw new Error('URL do endpoint InfoSimples inválida. Utilize https://api.infosimples.com/...');
     }
-    nextEndpoint = cleanUrl;
+    nextEndpoint = normalizeInfosimplesEndpoint(cleanUrl);
     if (!params.queryType) {
       nextQueryType = inferQueryType(undefined, cleanUrl);
     }
   } else if (params.queryType) {
     nextEndpoint =
       params.queryType === 'completa' ? SENATRAN_COMPLETA_ENDPOINT : SENATRAN_POSSUIDOR_ENDPOINT;
+  }
+  nextEndpoint = normalizeInfosimplesEndpoint(nextEndpoint);
+  if (isOfficialInfosimplesEndpoint(nextEndpoint)) {
+    nextEndpoint = nextQueryType === 'completa' ? SENATRAN_COMPLETA_ENDPOINT : SENATRAN_POSSUIDOR_ENDPOINT;
   }
 
   const nextTokenEnc =
@@ -529,9 +558,20 @@ export async function consultSenatranPossuidorDetalhes(params: {
   const cnpj = sanitizeCnpjDigits(unitCertificate ? unit?.cnpj || params.cnpj : params.cnpj);
   const creds = await resolveInfosimplesCredentials();
 
-  const effectiveMode: SenatranQueryType = params.queryType || creds.queryType || 'possuidor';
+  let loginCpf = sanitizeCpfDigits(params.loginCpf) || creds.loginCpf;
+  let loginSenha = String(params.loginSenha || '').trim() || creds.loginSenha;
+  let pkcs12Cert = creds.pkcs12Cert;
+  let pkcs12Pass = creds.pkcs12Pass;
+
+  const usesUnitCertificate = Boolean(unitCertificate);
+  const usesPkcs12Auth =
+    usesUnitCertificate ||
+    (Boolean(pkcs12Cert && pkcs12Pass) && !(loginCpf && loginSenha));
+  const effectiveMode: SenatranQueryType = usesPkcs12Auth
+    ? 'completa'
+    : params.queryType || creds.queryType || 'possuidor';
   const targetEndpoint =
-    params.queryType === 'completa'
+    effectiveMode === 'completa'
       ? SENATRAN_COMPLETA_ENDPOINT
       : params.queryType === 'possuidor'
       ? SENATRAN_POSSUIDOR_ENDPOINT
@@ -557,11 +597,6 @@ export async function consultSenatranPossuidorDetalhes(params: {
       apiMessage: 'CNPJ da unidade não configurado para o certificado A1.',
     };
   }
-
-  let loginCpf = sanitizeCpfDigits(params.loginCpf) || creds.loginCpf;
-  let loginSenha = String(params.loginSenha || '').trim() || creds.loginSenha;
-  let pkcs12Cert = creds.pkcs12Cert;
-  let pkcs12Pass = creds.pkcs12Pass;
 
   if (unitCertificate) {
     const encryptionKey = process.env.INFOSIMPLES_CRYPTO_KEY?.trim();
@@ -638,9 +673,9 @@ export async function consultSenatranPossuidorDetalhes(params: {
     token: creds.token,
     placa,
     renavam,
-    timeout: 600,
+    timeout: INFOSIMPLES_API_TIMEOUT_SECONDS,
   };
-  if (cnpj) {
+  if (effectiveMode === 'completa' && cnpj) {
     requestBody.cnpj = cnpj;
   }
   if (loginCpf && loginSenha) {
@@ -652,16 +687,20 @@ export async function consultSenatranPossuidorDetalhes(params: {
   }
 
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 35_000);
+  const timer = setTimeout(() => controller.abort(), INFOSIMPLES_CLIENT_TIMEOUT_MS);
+  const formBody = new URLSearchParams();
+  for (const [key, value] of Object.entries(requestBody)) {
+    if (value !== undefined && value !== null) formBody.set(key, String(value));
+  }
 
   try {
     const resp = await fetch(targetEndpoint, {
       method: 'POST',
       headers: {
-        'Content-Type': 'application/json',
+        'Content-Type': 'application/x-www-form-urlencoded',
         Accept: 'application/json',
       },
-      body: JSON.stringify(requestBody),
+      body: formBody.toString(),
       signal: controller.signal,
     });
 
