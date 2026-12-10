@@ -39,6 +39,6 @@ localPort = 5099
 externalPort = 3000
 
 [deployment]
-deploymentTarget = "vm"
+deploymentTarget = "cloudrun"
 run = ["sh", "-c", "NODE_ENV=production PORT=${PORT:-5000} ./node_modules/.bin/tsx server.ts"]
 build = ["bun", "run", "build"]
