@@ -43,10 +43,13 @@ import {
   UserGroup,
 } from '../../../types.ts';
 import {
+  ArchivedFilterToggle,
+  ArchiveFilterMode,
   ConfirmArchiveModal,
   ConfirmDeleteModal,
   EntityAuditModal,
   formatPhoneMask,
+  matchesArchiveFilter,
 } from '../cadastros/CadastrosShared.tsx';
 
 export function sanitizeHelpHtml(rawHtml: string): string {
@@ -136,6 +139,7 @@ export const ConfigGroupsAndUsersView: React.FC<{
   const [grpErr, setGrpErr] = useState('');
   const [deleteGrpTarget, setDeleteGrpTarget] = useState<UserGroup | null>(null);
   const [deleteGrpErr, setDeleteGrpErr] = useState('');
+  const [groupArchiveFilter, setGroupArchiveFilter] = useState<ArchiveFilterMode>('active');
   const [deleteGrpBusy, setDeleteGrpBusy] = useState(false);
 
   // User Modal
@@ -424,6 +428,16 @@ export const ConfigGroupsAndUsersView: React.FC<{
 
       {subView === 'groups' ? (
         <div className="rounded-xl border border-slate-200 bg-white overflow-hidden dark:border-slate-700 dark:bg-slate-900">
+          <div className="px-4 py-2.5 border-b border-slate-200 flex items-center justify-between dark:border-slate-700">
+            <span className="text-xs font-semibold text-slate-700 dark:text-slate-200">
+              Grupos ({groups.filter((grp) => matchesArchiveFilter(grp.active === false, groupArchiveFilter)).length})
+            </span>
+            <ArchivedFilterToggle
+              value={groupArchiveFilter}
+              onChange={setGroupArchiveFilter}
+              archivedCount={groups.filter((grp) => grp.active === false).length}
+            />
+          </div>
           <div className="overflow-x-auto">
             <table className="w-full text-left text-xs">
               <thead className="border-b border-slate-200 bg-slate-50 text-[11px] font-semibold text-slate-600 dark:border-slate-700 dark:bg-slate-800/70 dark:text-slate-300">
@@ -436,7 +450,9 @@ export const ConfigGroupsAndUsersView: React.FC<{
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                {groups.map((grp) => {
+                {groups
+                  .filter((grp) => matchesArchiveFilter(grp.active === false, groupArchiveFilter))
+                  .map((grp) => {
                   const enabledMods = Object.entries(grp.modulePermissions || {})
                     .filter(([, v]) => Boolean(v))
                     .map(([k]) => RBAC_MODULE_LIST.find((m) => m.key === k)?.label.split(' ')[0] || k);
@@ -493,18 +509,32 @@ export const ConfigGroupsAndUsersView: React.FC<{
                               >
                                 <Edit3 className="w-3.5 h-3.5" />
                               </button>
-                              <button
-                                type="button"
-                                disabled={grp.active === false}
-                                onClick={() => {
-                                  setDeleteGrpErr('');
-                                  setDeleteGrpTarget(grp);
-                                }}
-                                className="rounded-md p-1.5 text-amber-700 hover:bg-amber-50 disabled:opacity-40 dark:text-amber-300 dark:hover:bg-amber-950/40"
-                                title="Arquivar Grupo"
-                              >
-                                <Archive className="w-3.5 h-3.5" />
-                              </button>
+                              {grp.active === false ? (
+                                <button
+                                  type="button"
+                                  onClick={async () => {
+                                    await apiFetch(`/api/config/groups/${grp.id}/restore`, { method: 'POST' });
+                                    onToast(`Grupo "${grp.name}" restaurado.`);
+                                    await onRefresh();
+                                  }}
+                                  className="rounded-md p-1.5 text-emerald-700 hover:bg-emerald-50 dark:text-emerald-300 dark:hover:bg-emerald-950/40"
+                                  title="Restaurar Grupo"
+                                >
+                                  <RotateCcw className="w-3.5 h-3.5" />
+                                </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setDeleteGrpErr('');
+                                    setDeleteGrpTarget(grp);
+                                  }}
+                                  className="rounded-md p-1.5 text-amber-700 hover:bg-amber-50 dark:text-amber-300 dark:hover:bg-amber-950/40"
+                                  title="Arquivar Grupo"
+                                >
+                                  <Archive className="w-3.5 h-3.5" />
+                                </button>
+                              )}
                             </>
                           )}
                         </div>
@@ -2158,19 +2188,27 @@ export const ConfigHelpCenterView: React.FC<{
   const [deleteTarget, setDeleteTarget] = useState<HelpCenterTopic | null>(null);
   const [restoreOpen, setRestoreOpen] = useState(false);
   const [auditTarget, setAuditTarget] = useState<HelpCenterTopic | null>(null);
+  const [topicArchiveFilter, setTopicArchiveFilter] = useState<ArchiveFilterMode>('active');
+
+  const archivedTopicsCount = useMemo(
+    () => topics.filter((t) => t.active === false).length,
+    [topics]
+  );
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
-    if (!q) return topics;
-    return topics.filter(
-      (t) =>
+    return topics.filter((t) => {
+      if (!matchesArchiveFilter(t.active === false, topicArchiveFilter)) return false;
+      if (!q) return true;
+      return (
         t.title.toLowerCase().includes(q) ||
         t.menuPath.toLowerCase().includes(q) ||
         t.summary.toLowerCase().includes(q) ||
         t.topicKey.toLowerCase().includes(q) ||
         (t.keywords || []).some((k) => k.toLowerCase().includes(q))
-    );
-  }, [topics, search]);
+      );
+    });
+  }, [topics, search, topicArchiveFilter]);
 
   const openNew = () => {
     setEditTopic(null);
@@ -2280,6 +2318,16 @@ export const ConfigHelpCenterView: React.FC<{
       </div>
 
       <div className="rounded-xl border border-slate-200 bg-white overflow-hidden dark:border-slate-700 dark:bg-slate-900">
+        <div className="px-4 py-2.5 border-b border-slate-200 flex items-center justify-between dark:border-slate-700">
+          <span className="text-xs font-semibold text-slate-700 dark:text-slate-200">
+            Tópicos ({filtered.length})
+          </span>
+          <ArchivedFilterToggle
+            value={topicArchiveFilter}
+            onChange={setTopicArchiveFilter}
+            archivedCount={archivedTopicsCount}
+          />
+        </div>
         <div className="overflow-x-auto">
           <table className="w-full text-left text-xs">
             <thead className="border-b border-slate-200 bg-slate-50 text-[11px] font-semibold text-slate-600 dark:border-slate-700 dark:bg-slate-800/70 dark:text-slate-300">
@@ -2344,15 +2392,29 @@ export const ConfigHelpCenterView: React.FC<{
                             >
                               <Edit3 className="w-3.5 h-3.5" />
                             </button>
-                            <button
-                              type="button"
-                              disabled={t.active === false}
-                              onClick={() => setDeleteTarget(t)}
-                              title="Arquivar tópico"
-                              className="rounded-md p-1.5 text-amber-700 hover:bg-amber-50 disabled:opacity-40 dark:text-amber-300 dark:hover:bg-amber-950/40"
-                            >
-                              <Archive className="w-3.5 h-3.5" />
-                            </button>
+                            {t.active === false ? (
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  await apiFetch(`/api/config/help-center/${t.id}/restore`, { method: 'POST' });
+                                  onToast(`Tópico "${t.title}" restaurado.`);
+                                  await onRefresh();
+                                }}
+                                title="Restaurar tópico"
+                                className="rounded-md p-1.5 text-emerald-700 hover:bg-emerald-50 dark:text-emerald-300 dark:hover:bg-emerald-950/40"
+                              >
+                                <RotateCcw className="w-3.5 h-3.5" />
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => setDeleteTarget(t)}
+                                title="Arquivar tópico"
+                                className="rounded-md p-1.5 text-amber-700 hover:bg-amber-50 dark:text-amber-300 dark:hover:bg-amber-950/40"
+                              >
+                                <Archive className="w-3.5 h-3.5" />
+                              </button>
+                            )}
                           </>
                         )}
                       </div>

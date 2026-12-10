@@ -985,6 +985,41 @@ export function registerFormsRoutes(
     }
   });
 
+  app.post('/api/forms/:id/restore', requireAuth, requireModule('forms'), async (req: AuthRequest, res: Response) => {
+    try {
+      const id = parsePositiveIntId(req.params.id);
+      if (!id) return res.status(400).json({ error: 'ID do formulário inválido.' });
+      const [existing] = await db.select().from(customForms).where(eq(customForms.id, id)).limit(1);
+      if (!existing) return res.status(404).json({ error: 'Formulário não encontrado.' });
+      if (!isUnitPermitted(req, existing.unitId)) {
+        return res.status(403).json({ error: 'Acesso negado.' });
+      }
+      const [restored] = await db
+        .update(customForms)
+        .set({ status: 'ativo', updatedAt: new Date() })
+        .where(eq(customForms.id, id))
+        .returning();
+      await db.insert(auditLogs).values({
+        userId: req.authUser!.id,
+        userName: req.authUser!.name,
+        action: 'RESTORE_FORM',
+        entityType: 'custom_forms',
+        entityId: String(id),
+        details: {
+          code: existing.code,
+          title: existing.title,
+          changes: [{ field: 'Status', from: existing.status || 'arquivado', to: 'ativo' }],
+        },
+        unitId: existing.unitId || req.activeUnitId || 1,
+      });
+      deps.broadcast('forms_updated', { action: 'restored', formId: id });
+      res.json({ ok: true, form: restored });
+    } catch (err) {
+      console.error('POST /api/forms/:id/restore error:', err);
+      res.status(500).json({ error: sanitizeErrorMessage(err, 'Erro ao restaurar formulário.') });
+    }
+  });
+
   // 7. PROTOCOLAR NOVA RESPOSTA DE FORMULÁRIO
   app.post('/api/forms/:id/submissions', requireAuth, requireModule('forms'), async (req: AuthRequest, res: Response) => {
     try {
@@ -1703,6 +1738,41 @@ export function registerFormsRoutes(
     } catch (err) {
       console.error('DELETE /api/form-templates/:id error:', err);
       res.status(500).json({ error: 'Erro ao arquivar modelo de formulário.' });
+    }
+  });
+
+  app.post('/api/form-templates/:id/restore', requireAuth, requireModule('forms'), async (req: AuthRequest, res: Response) => {
+    try {
+      const id = String(req.params.id || '').trim();
+      if (!isValidUuid(id)) {
+        return res.status(400).json({ error: 'Identificador UUID inválido.' });
+      }
+      const [existing] = await db.select().from(formTemplates).where(eq(formTemplates.id, id)).limit(1);
+      if (!existing) return res.status(404).json({ error: 'Formulário não encontrado.' });
+
+      const [restored] = await db
+        .update(formTemplates)
+        .set({ isActive: true, updatedAt: new Date() })
+        .where(eq(formTemplates.id, id))
+        .returning();
+      await db.insert(auditLogs).values({
+        userId: req.authUser!.id,
+        userName: req.authUser!.name,
+        action: 'RESTORE_FORM_TEMPLATE',
+        entityType: 'form_templates',
+        entityId: id,
+        details: {
+          name: existing.name,
+          changes: [{ field: 'Status', from: 'Arquivado', to: 'Ativo' }],
+        },
+        unitId: req.activeUnitId || 1,
+      });
+
+      deps.broadcast('forms_updated', { action: 'template_restored', templateId: id });
+      res.json({ success: true, message: 'Modelo de formulário restaurado com sucesso', item: restored });
+    } catch (err) {
+      console.error('POST /api/form-templates/:id/restore error:', err);
+      res.status(500).json({ error: 'Erro ao restaurar modelo de formulário.' });
     }
   });
 

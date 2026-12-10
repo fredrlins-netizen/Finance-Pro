@@ -20,6 +20,7 @@ import {
   PhoneCall,
   Plus,
   RefreshCw,
+  RotateCcw,
   Save,
   Search,
   Send,
@@ -44,6 +45,8 @@ import { WhatsappVoiceCallIviBar } from '../../WhatsappVoiceCallIviBar.tsx';
 import { Admission, AuthUser, Client, DocumentObject, ModuleId, NavigationIntent, Unit } from '../../../types.ts';
 import {
   AdmissionQuickViewerModal,
+  ArchivedFilterToggle,
+  ArchiveFilterMode,
   BlockClientModal,
   BRAZILIAN_UFS,
   ConfirmArchiveModal,
@@ -53,6 +56,7 @@ import {
   formatPhoneMask,
   isValidCpfOrCnpj,
   MaritalStatusModal,
+  matchesArchiveFilter,
 } from './CadastrosShared.tsx';
 
 type ClientRow = Client & { docsCount?: number; docsSampleNames?: string[]; admissionsCount?: number };
@@ -188,6 +192,7 @@ export const CadastrosClientsView: React.FC<CadastrosClientsViewProps> = ({
   const [deleteTarget, setDeleteTarget] = useState<ClientRow | null>(null);
   const [archiveBusy, setArchiveBusy] = useState(false);
   const [archiveError, setArchiveError] = useState('');
+  const [archiveFilter, setArchiveFilter] = useState<ArchiveFilterMode>('active');
   const [maritalModalOpen, setMaritalModalOpen] = useState(false);
   const [viewerAdmission, setViewerAdmission] = useState<Admission | null>(null);
 
@@ -219,6 +224,7 @@ export const CadastrosClientsView: React.FC<CadastrosClientsViewProps> = ({
       if (qDebounced) qs.set('q', qDebounced);
       if (filterNature) qs.set('personNature', filterNature);
       if (filterStatus) qs.set('status', filterStatus);
+      else if (archiveFilter === 'archived') qs.set('status', 'arquivado');
       if (filterCpf) qs.set('cpfCnpj', filterCpf);
       if (filterCity) qs.set('city', filterCity);
       if (filterState) qs.set('state', filterState);
@@ -243,7 +249,31 @@ export const CadastrosClientsView: React.FC<CadastrosClientsViewProps> = ({
     } finally {
       setLoading(false);
     }
-  }, [page, sortKey, sortDir, qDebounced, filterNature, filterStatus, filterCpf, filterCity, filterState, filterDocStatus, filterDocQueryDebounced]);
+  }, [page, sortKey, sortDir, qDebounced, filterNature, filterStatus, archiveFilter, filterCpf, filterCity, filterState, filterDocStatus, filterDocQueryDebounced]);
+
+  const archivedClientsCount = useMemo(
+    () => allClients.filter((c) => c.status === 'arquivado').length,
+    [allClients]
+  );
+
+  const visibleRows = useMemo(
+    () =>
+      filterStatus
+        ? rows
+        : rows.filter((c) => matchesArchiveFilter(c.status === 'arquivado', archiveFilter)),
+    [rows, filterStatus, archiveFilter]
+  );
+
+  const handleRestoreClient = async (client: ClientRow) => {
+    setErrorMsg('');
+    try {
+      await apiFetch(`/api/cadastros/clients/${client.id}/restore`, { method: 'POST' });
+      setFeedback(`Cliente "${client.fullName}" restaurado com sucesso.`);
+      await loadList();
+    } catch (e) {
+      setErrorMsg(e instanceof Error ? e.message : 'Erro ao restaurar cliente.');
+    }
+  };
 
   useEffect(() => {
     loadList();
@@ -676,6 +706,15 @@ export const CadastrosClientsView: React.FC<CadastrosClientsViewProps> = ({
                 <Filter className="w-3.5 h-3.5" />
                 Filtros Avançados
               </button>
+              <ArchivedFilterToggle
+                value={archiveFilter}
+                onChange={(next) => {
+                  setArchiveFilter(next);
+                  setFilterStatus('');
+                  setPage(1);
+                }}
+                archivedCount={archivedClientsCount}
+              />
               <button
                 type="button"
                 onClick={loadList}
@@ -808,14 +847,14 @@ export const CadastrosClientsView: React.FC<CadastrosClientsViewProps> = ({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                  {rows.length === 0 ? (
+                  {visibleRows.length === 0 ? (
                     <tr>
                       <td colSpan={7} className="py-8 text-center text-slate-500 dark:text-slate-400">
                         {loading ? 'Consultando clientes...' : 'Nenhum cliente localizado para os filtros selecionados.'}
                       </td>
                     </tr>
                   ) : (
-                    rows.map((c) => {
+                    visibleRows.map((c) => {
                       const isBlocked = c.status === 'suspenso' || c.status === 'cancelado' || c.status === 'arquivado';
                       const docsTotal = Number(c.docsCount || 0);
                       const hasDocs = docsTotal > 0;
@@ -938,18 +977,28 @@ export const CadastrosClientsView: React.FC<CadastrosClientsViewProps> = ({
                               >
                                 <Lock className="w-3.5 h-3.5" />
                               </button>
-                              <button
-                                type="button"
-                                disabled={c.status === 'arquivado'}
-                                title="Arquivar Cliente"
-                                onClick={() => {
-                                  setArchiveError('');
-                                  setDeleteTarget(c);
-                                }}
-                                className="rounded-md border border-amber-200 p-1.5 text-amber-700 hover:bg-amber-50 disabled:opacity-40 dark:border-amber-800/70 dark:text-amber-300 dark:hover:bg-amber-950/60"
-                              >
-                                <Archive className="w-3.5 h-3.5" />
-                              </button>
+                              {c.status === 'arquivado' ? (
+                                <button
+                                  type="button"
+                                  title="Restaurar Cliente"
+                                  onClick={() => void handleRestoreClient(c)}
+                                  className="rounded-md border border-emerald-200 p-1.5 text-emerald-700 hover:bg-emerald-50 dark:border-emerald-800/70 dark:text-emerald-300 dark:hover:bg-emerald-950/60"
+                                >
+                                  <RotateCcw className="w-3.5 h-3.5" />
+                                </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  title="Arquivar Cliente"
+                                  onClick={() => {
+                                    setArchiveError('');
+                                    setDeleteTarget(c);
+                                  }}
+                                  className="rounded-md border border-amber-200 p-1.5 text-amber-700 hover:bg-amber-50 dark:border-amber-800/70 dark:text-amber-300 dark:hover:bg-amber-950/60"
+                                >
+                                  <Archive className="w-3.5 h-3.5" />
+                                </button>
+                              )}
                             </div>
                           </td>
                         </tr>

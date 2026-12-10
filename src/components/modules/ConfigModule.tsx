@@ -21,6 +21,7 @@ import {
   Play,
   Plus,
   QrCode,
+  RotateCcw,
   Shield,
   ShieldAlert,
   Sliders,
@@ -48,9 +49,12 @@ import {
   UserGroup,
 } from '../../types.ts';
 import {
+  ArchivedFilterToggle,
+  ArchiveFilterMode,
   ConfirmArchiveModal,
   EntityAuditAction,
   EntityAuditModal,
+  matchesArchiveFilter,
 } from './cadastros/CadastrosShared.tsx';
 import {
   ConfigUazapiView,
@@ -283,6 +287,9 @@ export const ConfigModule: React.FC<ConfigModuleProps> = ({
   const [schedDays, setSchedDays] = useState<number[]>([1, 2, 3, 4, 5, 6]);
   const [schedActive, setSchedActive] = useState(true);
   const [deleteSchedId, setDeleteSchedId] = useState<number | null>(null);
+  const [schedArchiveFilter, setSchedArchiveFilter] = useState<ArchiveFilterMode>('active');
+  const [fieldArchiveFilter, setFieldArchiveFilter] = useState<ArchiveFilterMode>('active');
+  const [catArchiveFilter, setCatArchiveFilter] = useState<ArchiveFilterMode>('active');
 
   // Custom Fields & Categories CRUD State
   const [editFieldId, setEditFieldId] = useState<number | null>(null);
@@ -913,6 +920,16 @@ export const ConfigModule: React.FC<ConfigModuleProps> = ({
           </div>
 
           <div className="rounded-xl border border-slate-200 bg-white overflow-hidden dark:border-slate-700 dark:bg-slate-900">
+            <div className="px-4 py-2.5 border-b border-slate-200 flex items-center justify-between dark:border-slate-700">
+              <span className="text-xs font-semibold text-slate-700 dark:text-slate-200">
+                Turnos ({schedules.filter((s) => matchesArchiveFilter(!s.active, schedArchiveFilter)).length})
+              </span>
+              <ArchivedFilterToggle
+                value={schedArchiveFilter}
+                onChange={setSchedArchiveFilter}
+                archivedCount={schedules.filter((s) => !s.active).length}
+              />
+            </div>
             <div className="overflow-x-auto overflow-y-auto max-h-[55vh] scroll-rulers">
               <table className="w-full min-w-[640px] text-left text-xs">
                 <thead className="sticky top-0 z-10 border-b border-slate-200 bg-slate-50 text-[11px] font-semibold text-slate-600 dark:border-slate-700 dark:bg-slate-800/70 dark:text-slate-300">
@@ -926,7 +943,9 @@ export const ConfigModule: React.FC<ConfigModuleProps> = ({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                  {schedules.map((s) => (
+                  {schedules
+                    .filter((s) => matchesArchiveFilter(!s.active, schedArchiveFilter))
+                    .map((s) => (
                     <tr key={s.id} className="hover:bg-slate-50/80 dark:hover:bg-slate-800/70">
                       <td className="px-4 py-2.5 font-semibold text-slate-900 dark:text-slate-100">{s.targetLabel}</td>
                       <td className="px-4 py-2.5 uppercase text-[11px] text-slate-600 dark:text-slate-300">{s.targetType}</td>
@@ -965,15 +984,29 @@ export const ConfigModule: React.FC<ConfigModuleProps> = ({
                             >
                               <Edit3 className="w-3.5 h-3.5" />
                             </button>
-                            <button
-                              type="button"
-                              onClick={() => setDeleteSchedId(s.id)}
-                              title="Arquivar regra"
-                              disabled={!s.active}
-                              className="rounded-md p-1.5 text-amber-700 hover:bg-amber-50 disabled:opacity-40 dark:text-amber-300 dark:hover:bg-amber-950/40"
-                            >
-                              <Archive className="w-3.5 h-3.5" />
-                            </button>
+                            {!s.active ? (
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  await apiFetch(`/api/config/schedules/${s.id}/restore`, { method: 'POST' });
+                                  showToast(`Regra "${s.targetLabel}" restaurada.`);
+                                  await loadAll();
+                                }}
+                                title="Restaurar regra"
+                                className="rounded-md p-1.5 text-emerald-700 hover:bg-emerald-50 dark:text-emerald-300 dark:hover:bg-emerald-950/40"
+                              >
+                                <RotateCcw className="w-3.5 h-3.5" />
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => setDeleteSchedId(s.id)}
+                                title="Arquivar regra"
+                                className="rounded-md p-1.5 text-amber-700 hover:bg-amber-50 dark:text-amber-300 dark:hover:bg-amber-950/40"
+                              >
+                                <Archive className="w-3.5 h-3.5" />
+                              </button>
+                            )}
                           </div>
                         )}
                       </td>
@@ -1189,8 +1222,21 @@ export const ConfigModule: React.FC<ConfigModuleProps> = ({
               </form>
             )}
 
-            <div className="divide-y divide-slate-100 border-t border-slate-100 pt-2 dark:divide-slate-800 dark:border-slate-800">
-              {customFields.map((f) => (
+            <div className="flex items-center justify-between border-t border-slate-100 pt-2.5 pb-1 dark:border-slate-800">
+              <span className="text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+                Campos ({customFields.filter((f) => matchesArchiveFilter(f.active === false, fieldArchiveFilter)).length})
+              </span>
+              <ArchivedFilterToggle
+                value={fieldArchiveFilter}
+                onChange={setFieldArchiveFilter}
+                archivedCount={customFields.filter((f) => f.active === false).length}
+              />
+            </div>
+
+            <div className="divide-y divide-slate-100 pt-1 dark:divide-slate-800">
+              {customFields
+                .filter((f) => matchesArchiveFilter(f.active === false, fieldArchiveFilter))
+                .map((f) => (
                 <div key={f.id} className="py-2.5 flex items-center justify-between gap-2">
                   <div>
                     <div className="font-semibold text-slate-900 dark:text-slate-100">
@@ -1220,15 +1266,29 @@ export const ConfigModule: React.FC<ConfigModuleProps> = ({
                       >
                         <Edit3 className="w-3.5 h-3.5" />
                       </button>
-                      <button
-                        type="button"
-                        onClick={() => setDeleteFieldId(f.id)}
-                        title="Arquivar campo"
-                        disabled={f.active === false}
-                        className="rounded p-1.5 text-amber-700 hover:bg-amber-50 disabled:opacity-40 dark:text-amber-300 dark:hover:bg-amber-950/40"
-                      >
-                        <Archive className="w-3.5 h-3.5" />
-                      </button>
+                      {f.active === false ? (
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            await apiFetch(`/api/config/custom-fields/${f.id}/restore`, { method: 'POST' });
+                            showToast(`Campo "${f.label}" restaurado.`);
+                            await loadAll();
+                          }}
+                          title="Restaurar campo"
+                          className="rounded p-1.5 text-emerald-700 hover:bg-emerald-50 dark:text-emerald-300 dark:hover:bg-emerald-950/40"
+                        >
+                          <RotateCcw className="w-3.5 h-3.5" />
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setDeleteFieldId(f.id)}
+                          title="Arquivar campo"
+                          className="rounded p-1.5 text-amber-700 hover:bg-amber-50 dark:text-amber-300 dark:hover:bg-amber-950/40"
+                        >
+                          <Archive className="w-3.5 h-3.5" />
+                        </button>
+                      )}
                     </div>
                   )}
                 </div>
@@ -1292,8 +1352,21 @@ export const ConfigModule: React.FC<ConfigModuleProps> = ({
               </form>
             )}
 
-            <div className="divide-y divide-slate-100 border-t border-slate-100 pt-2 dark:divide-slate-800 dark:border-slate-800">
-              {paymentCategories.map((c) => (
+            <div className="flex items-center justify-between border-t border-slate-100 pt-2.5 pb-1 dark:border-slate-800">
+              <span className="text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+                Categorias ({paymentCategories.filter((c) => matchesArchiveFilter(c.active === false, catArchiveFilter)).length})
+              </span>
+              <ArchivedFilterToggle
+                value={catArchiveFilter}
+                onChange={setCatArchiveFilter}
+                archivedCount={paymentCategories.filter((c) => c.active === false).length}
+              />
+            </div>
+
+            <div className="divide-y divide-slate-100 pt-1 dark:divide-slate-800">
+              {paymentCategories
+                .filter((c) => matchesArchiveFilter(c.active === false, catArchiveFilter))
+                .map((c) => (
                 <div key={c.id} className="py-2.5 flex items-center justify-between gap-2">
                   <div>
                     <span className="font-semibold text-slate-900 dark:text-slate-100">{c.name}</span>
@@ -1317,18 +1390,32 @@ export const ConfigModule: React.FC<ConfigModuleProps> = ({
                       >
                         <Edit3 className="w-3.5 h-3.5" />
                       </button>
-                      <button
-                        type="button"
-                        disabled={c.active === false}
-                        onClick={() => {
-                          setDeleteCatErr('');
-                          setDeleteCatId(c.id);
-                        }}
-                        title="Arquivar categoria"
-                        className="rounded p-1.5 text-amber-700 hover:bg-amber-50 disabled:opacity-40 dark:text-amber-300 dark:hover:bg-amber-950/40"
-                      >
-                        <Archive className="w-3.5 h-3.5" />
-                      </button>
+                      {c.active === false ? (
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            await apiFetch(`/api/config/payment-categories/${c.id}/restore`, { method: 'POST' });
+                            showToast(`Categoria "${c.name}" restaurada.`);
+                            await loadAll();
+                          }}
+                          title="Restaurar categoria"
+                          className="rounded p-1.5 text-emerald-700 hover:bg-emerald-50 dark:text-emerald-300 dark:hover:bg-emerald-950/40"
+                        >
+                          <RotateCcw className="w-3.5 h-3.5" />
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setDeleteCatErr('');
+                            setDeleteCatId(c.id);
+                          }}
+                          title="Arquivar categoria"
+                          className="rounded p-1.5 text-amber-700 hover:bg-amber-50 dark:text-amber-300 dark:hover:bg-amber-950/40"
+                        >
+                          <Archive className="w-3.5 h-3.5" />
+                        </button>
+                      )}
                     </div>
                   )}
                 </div>

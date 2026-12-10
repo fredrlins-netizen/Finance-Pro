@@ -72,7 +72,14 @@ import {
   computeTitleFinancialBreakdown,
 } from './CollectionOperationalModals.tsx';
 import { ManualPixAllocationModal } from './CollectionPixModals.tsx';
-import { ConfirmArchiveModal, EntityAuditAction, EntityAuditModal } from './cadastros/CadastrosShared.tsx';
+import {
+  ArchivedFilterToggle,
+  ArchiveFilterMode,
+  ConfirmArchiveModal,
+  EntityAuditAction,
+  EntityAuditModal,
+  matchesArchiveFilter,
+} from './cadastros/CadastrosShared.tsx';
 import { SantanderPaymentModal } from './finance/SantanderPaymentModal.tsx';
 
 interface CollectionModuleProps {
@@ -184,6 +191,7 @@ export const CollectionModule: React.FC<CollectionModuleProps> = ({
   // Solicitações de Cancelamento colapsável
   const [cancelSectionOpen, setCancelSectionOpen] = useState(false);
   const [deletingCancelNote, setDeletingCancelNote] = useState<CollectionNote | null>(null);
+  const [cancelArchiveFilter, setCancelArchiveFilter] = useState<ArchiveFilterMode>('active');
   const [deleteCancelBusy, setDeleteCancelBusy] = useState(false);
 
   // Painel Lateral, Ficha de Cobrança (Duplo clique na linha) & Modais Integrados
@@ -1094,8 +1102,21 @@ export const CollectionModule: React.FC<CollectionModuleProps> = ({
                 />
               </button>
               {cancelSectionOpen && (
-                <div className="divide-y divide-slate-100 border-t border-amber-100 max-h-60 overflow-y-auto dark:divide-slate-800 dark:border-amber-800/70">
-                  {scopedCancelRequests.map((reqNote) => {
+                <div className="border-t border-amber-100 dark:border-amber-800/70">
+                  <div className="px-4 py-2 flex items-center justify-between bg-amber-50/30 dark:bg-amber-950/20">
+                    <span className="text-[11px] text-slate-600 dark:text-slate-400">
+                      Filtro de solicitações
+                    </span>
+                    <ArchivedFilterToggle
+                      value={cancelArchiveFilter}
+                      onChange={setCancelArchiveFilter}
+                      archivedCount={scopedCancelRequests.filter((r) => r.active === false).length}
+                    />
+                  </div>
+                  <div className="divide-y divide-slate-100 max-h-60 overflow-y-auto dark:divide-slate-800">
+                  {scopedCancelRequests
+                    .filter((reqNote) => matchesArchiveFilter(reqNote.active === false, cancelArchiveFilter))
+                    .map((reqNote) => {
                     const cl = clientMap.get(reqNote.clientId);
                     const linkedAdm = reqNote.cancelRequest?.admissionId
                       ? (payload?.admissions || []).find(
@@ -1175,6 +1196,7 @@ export const CollectionModule: React.FC<CollectionModuleProps> = ({
                       </div>
                     );
                   })}
+                  </div>
                 </div>
               )}
             </div>

@@ -563,6 +563,11 @@ export const FormsModule: React.FC<{
           }}
           onDuplicateForm={handleDuplicateForm}
           onDeleteForm={(fm) => setDeleteTarget(fm)}
+          onRestoreForm={async (fm) => {
+            await apiFetch(`/api/forms/${fm.id}/restore`, { method: 'POST' });
+            showToast(`Formulário "${fm.title}" restaurado.`);
+            await loadBootstrap(true);
+          }}
           onExportCsv={handleExportCsv}
           onSavePresentationOptions={handleSavePresentationOptions}
           onViewAudit={(fm) => setAuditFormTarget(fm)}

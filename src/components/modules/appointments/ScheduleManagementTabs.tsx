@@ -26,7 +26,12 @@ import {
   ScheduleWaitlistItem,
   Unit,
 } from '../../../types.ts';
-import { ConfirmArchiveModal } from '../cadastros/CadastrosShared.tsx';
+import {
+  ArchivedFilterToggle,
+  ArchiveFilterMode,
+  ConfirmArchiveModal,
+  matchesArchiveFilter,
+} from '../cadastros/CadastrosShared.tsx';
 import {
   DEFAULT_STATUS_COLORS,
   formatShortDateBR,
@@ -75,6 +80,10 @@ export const BlocksTabView: React.FC<{
   const [deleteTarget, setDeleteTarget] = useState<ScheduleBlock | null>(null);
   const [deleteBusy, setDeleteBusy] = useState(false);
   const [deleteErr, setDeleteErr] = useState('');
+  const [archiveFilter, setArchiveFilter] = useState<ArchiveFilterMode>('active');
+
+  const archivedBlocksCount = blocks.filter((b) => b.active === false).length;
+  const visibleBlocks = blocks.filter((b) => matchesArchiveFilter(b.active === false, archiveFilter));
 
   useEffect(() => {
     if (!collabId && activeCollabs[0]) {
@@ -316,12 +325,17 @@ export const BlocksTabView: React.FC<{
         )}
       </form>
 
-      {/* Grade de Dados: Lista de Bloqueios Ativos com réguas horizontal e vertical */}
+      {/* Grade de Dados: Lista de Bloqueios com réguas horizontal e vertical */}
       <div className="rounded-xl border border-slate-200 bg-white overflow-hidden text-xs dark:border-slate-700 dark:bg-slate-900">
-        <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between dark:border-slate-700">
+        <div className="px-5 py-3.5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 dark:border-slate-700">
           <h4 className="font-display text-sm font-bold text-slate-900 dark:text-slate-100">
-            Lista de Bloqueios Ativos ({blocks.length})
+            Lista de Bloqueios ({visibleBlocks.length})
           </h4>
+          <ArchivedFilterToggle
+            value={archiveFilter}
+            onChange={setArchiveFilter}
+            archivedCount={archivedBlocksCount}
+          />
         </div>
         <div className="overflow-x-auto overflow-y-auto max-h-[55vh] scroll-rulers">
           <table className="w-full min-w-[680px] text-left border-collapse">
@@ -337,14 +351,14 @@ export const BlocksTabView: React.FC<{
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-              {blocks.length === 0 ? (
+              {visibleBlocks.length === 0 ? (
                 <tr>
                   <td colSpan={7} className="py-8 text-center text-slate-500 dark:text-slate-400">
-                    Nenhum bloqueio cadastrado no momento.
+                    Nenhum bloqueio encontrado para este filtro.
                   </td>
                 </tr>
               ) : (
-                blocks.map((b) => {
+                visibleBlocks.map((b) => {
                   const sKey = toDateKey(new Date(b.startAt));
                   const eKey = toDateKey(new Date(b.endAt));
                   const wDays =
@@ -499,6 +513,10 @@ export const WaitlistTabView: React.FC<{
   const [deleteTarget, setDeleteTarget] = useState<ScheduleWaitlistItem | null>(null);
   const [deleteBusy, setDeleteBusy] = useState(false);
   const [deleteErr, setDeleteErr] = useState('');
+  const [waitlistArchiveFilter, setWaitlistArchiveFilter] = useState<ArchiveFilterMode>('active');
+
+  const archivedWaitlistCount = waitlist.filter((w) => w.active === false).length;
+  const visibleWaitlist = waitlist.filter((w) => matchesArchiveFilter(w.active === false, waitlistArchiveFilter));
 
   useEffect(() => {
     if (!serviceId && services[0]) {
@@ -809,10 +827,15 @@ export const WaitlistTabView: React.FC<{
 
       {/* Grade Clientes Aguardando Horário com réguas horizontal e vertical */}
       <div className="rounded-xl border border-slate-200 bg-white overflow-hidden text-xs dark:border-slate-700 dark:bg-slate-900">
-        <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between dark:border-slate-700">
+        <div className="px-5 py-3.5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 dark:border-slate-700">
           <h4 className="font-display text-sm font-bold text-slate-900 dark:text-slate-100">
-            Clientes Aguardando Horário ({waitlist.length})
+            Clientes Aguardando Horário ({visibleWaitlist.length})
           </h4>
+          <ArchivedFilterToggle
+            value={waitlistArchiveFilter}
+            onChange={setWaitlistArchiveFilter}
+            archivedCount={archivedWaitlistCount}
+          />
         </div>
         <div className="overflow-x-auto overflow-y-auto max-h-[55vh] scroll-rulers">
           <table className="w-full min-w-[680px] text-left border-collapse">
@@ -827,14 +850,14 @@ export const WaitlistTabView: React.FC<{
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-              {waitlist.length === 0 ? (
+              {visibleWaitlist.length === 0 ? (
                 <tr>
                   <td colSpan={6} className="py-8 text-center text-slate-500 dark:text-slate-400">
-                    Nenhum cliente aguardando encaixe na fila de espera.
+                    Nenhum cliente encontrado para este filtro na fila de espera.
                   </td>
                 </tr>
               ) : (
-                waitlist.map((w) => (
+                visibleWaitlist.map((w) => (
                   <tr key={w.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800">
                     <td className="py-3 px-4">
                       <div className="font-semibold text-slate-900 dark:text-slate-100">{w.clientName}</div>

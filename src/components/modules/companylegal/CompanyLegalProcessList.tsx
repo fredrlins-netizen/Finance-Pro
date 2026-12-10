@@ -10,6 +10,7 @@ import {
   Filter,
   History,
   Plus,
+  RotateCcw,
   Search,
   X,
 } from 'lucide-react';
@@ -20,7 +21,13 @@ import type {
 } from '../../../types.ts';
 import { FormTemplateButton } from '../../FormTemplateButton.tsx';
 import { CompanyLegalAuditHistoryModal } from './CompanyLegalAuditHistoryModal.tsx';
-import { ConfirmArchiveModal, EntityAuditAction } from '../cadastros/CadastrosShared.tsx';
+import {
+  ArchivedFilterToggle,
+  ArchiveFilterMode,
+  ConfirmArchiveModal,
+  EntityAuditAction,
+  matchesArchiveFilter,
+} from '../cadastros/CadastrosShared.tsx';
 import {
   buildCompanyLegalMergeContext,
   formatDateBR,
@@ -42,6 +49,7 @@ interface CompanyLegalProcessListProps {
   onEdit: (proc: CompanyLegalProcess) => void;
   onDuplicate: (proc: CompanyLegalProcess) => Promise<void>;
   onDelete: (proc: CompanyLegalProcess) => Promise<void>;
+  onRestore?: (proc: CompanyLegalProcess) => Promise<void>;
   onToast: (msg: string) => void;
 }
 
@@ -69,6 +77,7 @@ export const CompanyLegalProcessList: React.FC<CompanyLegalProcessListProps> = (
   onEdit,
   onDuplicate,
   onDelete,
+  onRestore,
   onToast,
 }) => {
   const [searchTerm, setSearchTerm] = useState('');
@@ -92,6 +101,7 @@ export const CompanyLegalProcessList: React.FC<CompanyLegalProcessListProps> = (
   // Audit modal
   const [historyTarget, setHistoryTarget] = useState<{ id: number; processNumber: string } | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<CompanyLegalProcess | null>(null);
+  const [archiveFilter, setArchiveFilter] = useState<ArchiveFilterMode>('active');
   const [deleting, setDeleting] = useState(false);
 
   const clientMap = useMemo(() => {
@@ -147,7 +157,11 @@ export const CompanyLegalProcessList: React.FC<CompanyLegalProcessListProps> = (
       }
 
       if (filterType && p.type !== filterType) return false;
-      if (filterStatus && p.status !== filterStatus) return false;
+      if (filterStatus) {
+        if (p.status !== filterStatus) return false;
+      } else if (!matchesArchiveFilter(p.status === 'ARQUIVADO', archiveFilter)) {
+        return false;
+      }
       if (filterRisk && p.riskLevel !== filterRisk) return false;
       if (filterUnit && String(p.unitId || '') !== filterUnit) return false;
 
@@ -168,6 +182,7 @@ export const CompanyLegalProcessList: React.FC<CompanyLegalProcessListProps> = (
     searchTerm,
     filterType,
     filterStatus,
+    archiveFilter,
     filterRisk,
     filterUnit,
     filterPartner,
@@ -288,6 +303,15 @@ export const CompanyLegalProcessList: React.FC<CompanyLegalProcessListProps> = (
               className="w-full rounded-lg border border-slate-200 pl-9 pr-3 py-2 text-xs focus:border-blue-600 focus:outline-none dark:border-slate-700"
             />
           </div>
+          <ArchivedFilterToggle
+            value={archiveFilter}
+            onChange={(next) => {
+              setArchiveFilter(next);
+              setFilterStatus('');
+              setPage(1);
+            }}
+            archivedCount={processes.filter((p) => p.status === 'ARQUIVADO').length}
+          />
           <button
             type="button"
             onClick={() => setShowFilters((v) => !v)}
@@ -586,15 +610,26 @@ export const CompanyLegalProcessList: React.FC<CompanyLegalProcessListProps> = (
                             entityId={proc.id}
                             title={`Processo ${proc.processNumber}`}
                           />
-                          <button
-                            type="button"
-                            disabled={proc.status === 'ARQUIVADO'}
-                            onClick={() => setDeleteTarget(proc)}
-                            title="Arquivar"
-                            className="p-1.5 rounded-lg border border-amber-200 text-amber-800 hover:bg-amber-50 disabled:opacity-40 dark:border-amber-800/70 dark:text-amber-300 dark:hover:bg-amber-950/60"
-                          >
-                            <Archive className="w-3.5 h-3.5" />
-                          </button>
+                          {proc.status === 'ARQUIVADO' && onRestore ? (
+                            <button
+                              type="button"
+                              onClick={() => void onRestore(proc)}
+                              title="Restaurar processo"
+                              className="p-1.5 rounded-lg border border-emerald-200 text-emerald-700 hover:bg-emerald-50 dark:border-emerald-800/70 dark:text-emerald-300 dark:hover:bg-emerald-950/60"
+                            >
+                              <RotateCcw className="w-3.5 h-3.5" />
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={proc.status === 'ARQUIVADO'}
+                              onClick={() => setDeleteTarget(proc)}
+                              title="Arquivar"
+                              className="p-1.5 rounded-lg border border-amber-200 text-amber-800 hover:bg-amber-50 disabled:opacity-40 dark:border-amber-800/70 dark:text-amber-300 dark:hover:bg-amber-950/60"
+                            >
+                              <Archive className="w-3.5 h-3.5" />
+                            </button>
+                          )}
                         </div>
                       </td>
                     </tr>

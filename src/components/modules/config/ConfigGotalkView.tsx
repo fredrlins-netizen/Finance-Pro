@@ -16,6 +16,7 @@ import {
   Play,
   Plus,
   RefreshCw,
+  RotateCcw,
   Send,
   Sparkles,
   Trash2,
@@ -30,9 +31,12 @@ import {
   Unit,
 } from '../../../types.ts';
 import {
+  ArchivedFilterToggle,
+  ArchiveFilterMode,
   ConfirmArchiveModal,
   EntityAuditAction,
   formatPhoneMask,
+  matchesArchiveFilter,
 } from '../cadastros/CadastrosShared.tsx';
 
 export interface GotalkStatusSummary {
@@ -132,6 +136,7 @@ export const ConfigGotalkView: React.FC<{
 }) => {
   const isAdmin = currentUser.role === 'admin';
   const [subTab, setSubTab] = useState<'messages' | 'channels' | 'menus' | 'attendances'>('messages');
+  const [channelArchiveFilter, setChannelArchiveFilter] = useState<ArchiveFilterMode>('active');
   const [testingConn, setTestingConn] = useState(false);
 
   // Credenciais Persistentes GoTalk (PostgreSQL system_settings AES-256-GCM)
@@ -1235,6 +1240,16 @@ export const ConfigGotalkView: React.FC<{
           )}
 
           <div className="rounded-xl border border-slate-200 bg-white overflow-hidden dark:border-slate-700 dark:bg-slate-900">
+            <div className="px-4 py-2.5 border-b border-slate-200 flex items-center justify-between dark:border-slate-700">
+              <span className="text-xs font-semibold text-slate-700 dark:text-slate-200">
+                Canais GoTalk ({channels.filter((ch) => matchesArchiveFilter(!ch.isActive, channelArchiveFilter)).length})
+              </span>
+              <ArchivedFilterToggle
+                value={channelArchiveFilter}
+                onChange={setChannelArchiveFilter}
+                archivedCount={channels.filter((ch) => !ch.isActive).length}
+              />
+            </div>
             <div className="overflow-x-auto">
               <table className="w-full text-left text-xs">
                 <thead className="border-b border-slate-200 bg-slate-50 text-[11px] font-semibold text-slate-600 dark:border-slate-700 dark:bg-slate-800/70 dark:text-slate-300">
@@ -1248,14 +1263,16 @@ export const ConfigGotalkView: React.FC<{
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                  {channels.length === 0 ? (
+                  {channels.filter((ch) => matchesArchiveFilter(!ch.isActive, channelArchiveFilter)).length === 0 ? (
                     <tr>
                       <td colSpan={6} className="px-4 py-8 text-center text-slate-500 dark:text-slate-400">
-                        Nenhum canal GoTalk configurado.
+                        Nenhum canal GoTalk encontrado para este filtro.
                       </td>
                     </tr>
                   ) : (
-                    channels.map((ch) => {
+                    channels
+                      .filter((ch) => matchesArchiveFilter(!ch.isActive, channelArchiveFilter))
+                      .map((ch) => {
                       const u = ch.unitId ? units.find((x) => x.id === ch.unitId) : null;
                       return (
                         <tr key={ch.id} className="hover:bg-slate-50/80 dark:hover:bg-slate-800/70">
@@ -1303,15 +1320,29 @@ export const ConfigGotalkView: React.FC<{
                                 >
                                   <Edit3 className="w-3.5 h-3.5" />
                                 </button>
-                                <button
-                                  type="button"
-                                  disabled={!ch.isActive}
-                                  onClick={() => setDeleteChTarget(ch)}
-                                  title="Arquivar canal"
-                                  className="rounded-md p-1.5 text-amber-700 hover:bg-amber-50 disabled:opacity-40 dark:text-amber-300 dark:hover:bg-amber-950/40"
-                                >
-                                  <Archive className="w-3.5 h-3.5" />
-                                </button>
+                                {!ch.isActive ? (
+                                  <button
+                                    type="button"
+                                    onClick={async () => {
+                                      await apiFetch(`/api/config/gotalk/channels/${ch.id}/restore`, { method: 'POST' });
+                                      onToast(`Canal "${ch.name}" restaurado.`);
+                                      await onRefreshConfig();
+                                    }}
+                                    title="Restaurar canal"
+                                    className="rounded-md p-1.5 text-emerald-700 hover:bg-emerald-50 dark:text-emerald-300 dark:hover:bg-emerald-950/40"
+                                  >
+                                    <RotateCcw className="w-3.5 h-3.5" />
+                                  </button>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    onClick={() => setDeleteChTarget(ch)}
+                                    title="Arquivar canal"
+                                    className="rounded-md p-1.5 text-amber-700 hover:bg-amber-50 dark:text-amber-300 dark:hover:bg-amber-950/40"
+                                  >
+                                    <Archive className="w-3.5 h-3.5" />
+                                  </button>
+                                )}
                               </div>
                             )}
                           </td>

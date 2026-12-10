@@ -33,7 +33,13 @@ import iviFullBodyImg from '../../assets/images/ivi_instructor_fullbody_17948793
 import { apiFetch, formatDateTimeBR, getAuthToken } from '../../lib/api.ts';
 import { IviAnimatedStage } from './IviAnimatedStage.tsx';
 import { IviLiveVoicePanel } from './IviLiveVoicePanel.tsx';
-import { ConfirmArchiveModal, EntityAuditAction } from './cadastros/CadastrosShared.tsx';
+import {
+  ArchivedFilterToggle,
+  ArchiveFilterMode,
+  ConfirmArchiveModal,
+  EntityAuditAction,
+  matchesArchiveFilter,
+} from './cadastros/CadastrosShared.tsx';
 import {
   AuthUser,
   IviAudioCacheItem,
@@ -339,6 +345,8 @@ export const TrainingDocsModule: React.FC<TrainingDocsModuleProps> = ({
   const [adminAudioPreview, setAdminAudioPreview] = useState<{ id: number; hash: string; cached: boolean } | null>(null);
   const [archiveModuleTarget, setArchiveModuleTarget] = useState<SystemModuleDoc | null>(null);
   const [archiveArticleTarget, setArchiveArticleTarget] = useState<IviKnowledgeArticle | null>(null);
+  const [moduleArchiveFilter, setModuleArchiveFilter] = useState<ArchiveFilterMode>('active');
+  const [kbArchiveFilter, setKbArchiveFilter] = useState<ArchiveFilterMode>('active');
 
   const moduleTitleMap = useMemo(() => {
     const map: Record<string, string> = { ...PT_MODULE_TITLES };
@@ -2493,20 +2501,33 @@ export const TrainingDocsModule: React.FC<TrainingDocsModuleProps> = ({
                   </div>
                 </form>
               ) : (
-                <div className="overflow-x-auto scroll-rulers">
-                  <table className="w-full text-left border-collapse text-xs">
-                    <thead>
-                      <tr className="border-b border-slate-200 bg-slate-50 text-[11px] font-semibold text-slate-500 dark:border-slate-700 dark:bg-slate-800/70 dark:text-slate-400">
-                        <th className="py-2.5 px-4">Módulo</th>
-                        <th className="py-2.5 px-3">Menu</th>
-                        <th className="py-2.5 px-3">Campos</th>
-                        <th className="py-2.5 px-3">Passos</th>
-                        <th className="py-2.5 px-3">Status</th>
-                        <th className="py-2.5 px-4 text-right">Ações (Admin)</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                      {modules.map((m) => (
+                <div className="space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-slate-700 dark:text-slate-200">
+                      Módulos ({modules.filter((m) => matchesArchiveFilter(!m.active, moduleArchiveFilter)).length})
+                    </span>
+                    <ArchivedFilterToggle
+                      value={moduleArchiveFilter}
+                      onChange={setModuleArchiveFilter}
+                      archivedCount={modules.filter((m) => !m.active).length}
+                    />
+                  </div>
+                  <div className="overflow-x-auto scroll-rulers">
+                    <table className="w-full text-left border-collapse text-xs">
+                      <thead>
+                        <tr className="border-b border-slate-200 bg-slate-50 text-[11px] font-semibold text-slate-500 dark:border-slate-700 dark:bg-slate-800/70 dark:text-slate-400">
+                          <th className="py-2.5 px-4">Módulo</th>
+                          <th className="py-2.5 px-3">Menu</th>
+                          <th className="py-2.5 px-3">Campos</th>
+                          <th className="py-2.5 px-3">Passos</th>
+                          <th className="py-2.5 px-3">Status</th>
+                          <th className="py-2.5 px-4 text-right">Ações (Admin)</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                        {modules
+                          .filter((m) => matchesArchiveFilter(!m.active, moduleArchiveFilter))
+                          .map((m) => (
                         <tr key={m.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/50">
                           <td className="py-2.5 px-4">
                             <div className="font-semibold text-slate-900 dark:text-slate-100">{m.title}</div>
@@ -2534,21 +2555,37 @@ export const TrainingDocsModule: React.FC<TrainingDocsModuleProps> = ({
                               <Pencil className="w-3 h-3" />
                               Editar
                             </button>
-                            <button
-                              type="button"
-                              disabled={!m.active}
-                              onClick={() => setArchiveModuleTarget(m)}
-                              title="Arquivar módulo"
-                              className="inline-flex items-center gap-1 rounded border border-red-200 bg-red-50 px-2.5 py-1 text-[11px] font-semibold text-red-700 hover:bg-red-100 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-300"
-                            >
-                              <Archive className="w-3 h-3" />
-                              Arquivar
-                            </button>
+                            {!m.active ? (
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  await apiFetch(`/api/docs/modules/${m.id}/restore`, { method: 'POST' });
+                                  setStatusBanner(`Módulo "${m.title}" restaurado.`);
+                                  await loadData();
+                                }}
+                                title="Restaurar módulo"
+                                className="inline-flex items-center gap-1 rounded border border-emerald-200 bg-emerald-50 px-2.5 py-1 text-[11px] font-semibold text-emerald-700 hover:bg-emerald-100 dark:border-emerald-800/70 dark:bg-emerald-950/40 dark:text-emerald-300"
+                              >
+                                <RotateCcw className="w-3 h-3" />
+                                Restaurar
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => setArchiveModuleTarget(m)}
+                                title="Arquivar módulo"
+                                className="inline-flex items-center gap-1 rounded border border-amber-200 bg-amber-50 px-2.5 py-1 text-[11px] font-semibold text-amber-800 hover:bg-amber-100 dark:border-amber-800/70 dark:bg-amber-950/40 dark:text-amber-300"
+                              >
+                                <Archive className="w-3 h-3" />
+                                Arquivar
+                              </button>
+                            )}
                           </td>
                         </tr>
                       ))}
                     </tbody>
                   </table>
+                </div>
                 </div>
               )}
             </div>
@@ -2669,8 +2706,21 @@ export const TrainingDocsModule: React.FC<TrainingDocsModuleProps> = ({
                 </form>
               )}
 
+              <div className="flex items-center justify-between gap-2 pb-1">
+                <span className="text-xs font-semibold text-slate-700 dark:text-slate-200">
+                  Artigos ({(adminTab === 'kb_docs' ? docsKbArticles : prospectionKbArticles).filter((art) => matchesArchiveFilter(!art.active, kbArchiveFilter)).length})
+                </span>
+                <ArchivedFilterToggle
+                  value={kbArchiveFilter}
+                  onChange={setKbArchiveFilter}
+                  archivedCount={(adminTab === 'kb_docs' ? docsKbArticles : prospectionKbArticles).filter((art) => !art.active).length}
+                />
+              </div>
+
               <div className="divide-y divide-slate-100 dark:divide-slate-800">
-                {(adminTab === 'kb_docs' ? docsKbArticles : prospectionKbArticles).map((art) => (
+                {(adminTab === 'kb_docs' ? docsKbArticles : prospectionKbArticles)
+                  .filter((art) => matchesArchiveFilter(!art.active, kbArchiveFilter))
+                  .map((art) => (
                   <div key={art.id} className="py-3 space-y-1.5 text-xs">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex items-center gap-2">
@@ -2736,16 +2786,31 @@ export const TrainingDocsModule: React.FC<TrainingDocsModuleProps> = ({
                           title={art.questionPattern}
                           className="rounded-md border border-slate-200 bg-white p-1.5 text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-slate-700"
                         />
-                        <button
-                          type="button"
-                          disabled={!art.active}
-                          onClick={() => setArchiveArticleTarget(art)}
-                          title="Arquivar artigo"
-                          className="inline-flex items-center gap-1 rounded border border-amber-200 bg-amber-50 px-2 py-1 text-[11px] font-semibold text-amber-800 hover:bg-amber-100 disabled:opacity-40 dark:border-amber-800/70 dark:bg-amber-950/40 dark:text-amber-300"
-                        >
-                          <Archive className="w-3 h-3" />
-                          Arquivar
-                        </button>
+                        {!art.active ? (
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              await apiFetch(`/api/ivi/knowledge/${art.id}/restore`, { method: 'POST' });
+                              setStatusBanner('Artigo restaurado na base da Ivi.');
+                              await loadData();
+                            }}
+                            title="Restaurar artigo"
+                            className="inline-flex items-center gap-1 rounded border border-emerald-200 bg-emerald-50 px-2 py-1 text-[11px] font-semibold text-emerald-700 hover:bg-emerald-100 dark:border-emerald-800/70 dark:bg-emerald-950/40 dark:text-emerald-300"
+                          >
+                            <RotateCcw className="w-3 h-3" />
+                            Restaurar
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => setArchiveArticleTarget(art)}
+                            title="Arquivar artigo"
+                            className="inline-flex items-center gap-1 rounded border border-amber-200 bg-amber-50 px-2 py-1 text-[11px] font-semibold text-amber-800 hover:bg-amber-100 dark:border-amber-800/70 dark:bg-amber-950/40 dark:text-amber-300"
+                          >
+                            <Archive className="w-3 h-3" />
+                            Arquivar
+                          </button>
+                        )}
                       </div>
                     </div>
                     <div className="font-semibold text-sm text-slate-900 dark:text-slate-100">

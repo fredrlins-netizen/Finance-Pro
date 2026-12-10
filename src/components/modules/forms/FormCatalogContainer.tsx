@@ -9,12 +9,18 @@ import {
   FilePlus2,
   History,
   Play,
+  RotateCcw,
   Search,
   Sparkles,
   X,
 } from 'lucide-react';
 import type { CustomFormItem, CustomFormSettings } from '../../../types.ts';
 import { FORM_CONTEXT_REGISTRY } from '../../../lib/formTemplateCatalog.ts';
+import {
+  ArchivedFilterToggle,
+  ArchiveFilterMode,
+  matchesArchiveFilter,
+} from '../cadastros/CadastrosShared.tsx';
 import {
   FORM_CATEGORY_LABELS,
   FORM_STATUS_CONFIG,
@@ -45,6 +51,7 @@ interface FormCatalogContainerProps {
   onViewResponses: (formId: number) => void;
   onDuplicateForm: (formId: number) => Promise<void>;
   onDeleteForm: (form: CustomFormItem) => void;
+  onRestoreForm?: (form: CustomFormItem) => Promise<void>;
   onExportCsv: (formId: number) => void;
   onSavePresentationOptions: (form: CustomFormItem, nextSettings: CustomFormSettings) => Promise<void>;
   onViewAudit?: (form: CustomFormItem) => void;
@@ -59,6 +66,7 @@ export const FormCatalogContainer: React.FC<FormCatalogContainerProps> = ({
   onViewResponses,
   onDuplicateForm,
   onDeleteForm,
+  onRestoreForm,
   onExportCsv,
   onSavePresentationOptions,
   onViewAudit,
@@ -66,6 +74,7 @@ export const FormCatalogContainer: React.FC<FormCatalogContainerProps> = ({
   const [search, setSearch] = useState('');
   const [categoryFilter, setCategoryFilter] = useState('TODAS');
   const [statusFilter, setStatusFilter] = useState('TODOS');
+  const [archiveFilter, setArchiveFilter] = useState<ArchiveFilterMode>('active');
   const [onlyTemplates, setOnlyTemplates] = useState<'TODOS' | 'MODELOS' | 'OPERACIONAIS'>('TODOS');
   const [duplicatingId, setDuplicatingId] = useState<number | null>(null);
   const [selectedFormId, setSelectedFormId] = useState<number | null>(null);
@@ -73,6 +82,11 @@ export const FormCatalogContainer: React.FC<FormCatalogContainerProps> = ({
   const [draftDisplayMode, setDraftDisplayMode] = useState<'modal' | 'drawer' | 'inline'>('modal');
   const [draftContexts, setDraftContexts] = useState<string[]>([]);
   const [savingOptions, setSavingOptions] = useState(false);
+
+  const archivedFormsCount = useMemo(
+    () => forms.filter((f) => f.status === 'arquivado').length,
+    [forms]
+  );
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -82,12 +96,16 @@ export const FormCatalogContainer: React.FC<FormCatalogContainerProps> = ({
         if (!hay.includes(q)) return false;
       }
       if (categoryFilter !== 'TODAS' && f.category !== categoryFilter) return false;
-      if (statusFilter !== 'TODOS' && f.status !== statusFilter) return false;
+      if (statusFilter !== 'TODOS') {
+        if (f.status !== statusFilter) return false;
+      } else if (!matchesArchiveFilter(f.status === 'arquivado', archiveFilter)) {
+        return false;
+      }
       if (onlyTemplates === 'MODELOS' && !f.isTemplate) return false;
       if (onlyTemplates === 'OPERACIONAIS' && f.isTemplate) return false;
       return true;
     });
-  }, [forms, search, categoryFilter, statusFilter, onlyTemplates]);
+  }, [forms, search, categoryFilter, statusFilter, archiveFilter, onlyTemplates]);
 
   useEffect(() => {
     setSelectedFormId((curr) =>
@@ -224,6 +242,14 @@ export const FormCatalogContainer: React.FC<FormCatalogContainerProps> = ({
             <Sparkles className="w-3.5 h-3.5 text-emerald-400" />
             Criar com Ivi IA
           </button>
+          <ArchivedFilterToggle
+            value={archiveFilter}
+            onChange={(next) => {
+              setArchiveFilter(next);
+              setStatusFilter('TODOS');
+            }}
+            archivedCount={archivedFormsCount}
+          />
           <button
             type="button"
             onClick={onCreateBlank}
@@ -400,15 +426,26 @@ export const FormCatalogContainer: React.FC<FormCatalogContainerProps> = ({
                             <History className="w-3.5 h-3.5" />
                           </button>
                         )}
-                        <button
-                          type="button"
-                          onClick={() => onDeleteForm(f)}
-                          disabled={f.status === 'arquivado'}
-                          title="Arquivar formulário"
-                          className="rounded-md border border-amber-200 p-1.5 text-amber-700 hover:bg-amber-50 hover:text-amber-800 disabled:opacity-40 dark:border-amber-800/70 dark:text-amber-300 dark:hover:bg-amber-950/60"
-                        >
-                          <Archive className="w-3.5 h-3.5" />
-                        </button>
+                        {f.status === 'arquivado' && onRestoreForm ? (
+                          <button
+                            type="button"
+                            onClick={() => void onRestoreForm(f)}
+                            title="Restaurar formulário"
+                            className="rounded-md border border-emerald-200 p-1.5 text-emerald-700 hover:bg-emerald-50 dark:border-emerald-800/70 dark:text-emerald-300 dark:hover:bg-emerald-950/60"
+                          >
+                            <RotateCcw className="w-3.5 h-3.5" />
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => onDeleteForm(f)}
+                            disabled={f.status === 'arquivado'}
+                            title="Arquivar formulário"
+                            className="rounded-md border border-amber-200 p-1.5 text-amber-700 hover:bg-amber-50 hover:text-amber-800 disabled:opacity-40 dark:border-amber-800/70 dark:text-amber-300 dark:hover:bg-amber-950/60"
+                          >
+                            <Archive className="w-3.5 h-3.5" />
+                          </button>
+                        )}
                       </div>
                     </td>
                   </tr>

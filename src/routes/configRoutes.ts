@@ -2914,6 +2914,90 @@ export function registerConfigRoutes(
     }
   });
 
+  // ---------------------------------------------------------------------------
+  // RESTAURAÇÃO REVERSÍVEL DE REGISTROS ARQUIVADOS EM CONFIGURAÇÕES
+  // ---------------------------------------------------------------------------
+  const registerConfigRestore = (
+    path: string,
+    table:
+      | typeof units
+      | typeof userGroups
+      | typeof helpCenterTopics
+      | typeof workSchedules
+      | typeof customFields
+      | typeof paymentCategories
+      | typeof unitWhatsappCredentials,
+    entityType: string,
+    action: string,
+    labelField: string
+  ) => {
+    app.post(path, requireAuth, requireAdmin, async (req: AuthRequest, res) => {
+      try {
+        const id = parsePositiveIntId(req.params.id);
+        if (!id) return res.status(400).json({ error: 'ID inválido.' });
+        const rows = await db
+          .select()
+          .from(table as typeof units)
+          .where(eq((table as typeof units).id, id))
+          .limit(1);
+        const existing = rows[0] as Record<string, unknown> | undefined;
+        if (!existing) return res.status(404).json({ error: 'Registro não encontrado.' });
+        const [restored] = await db
+          .update(table as typeof units)
+          .set({ active: true })
+          .where(eq((table as typeof units).id, id))
+          .returning();
+        await logConfigAudit(
+          req,
+          action,
+          entityType,
+          id,
+          {
+            [labelField]: existing[labelField],
+            changes: [{ field: 'Status', from: 'Arquivado', to: 'Ativo' }],
+          },
+          typeof existing.unitId === 'number' ? existing.unitId : undefined
+        );
+        res.json({ ok: true, data: restored });
+      } catch (error) {
+        res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao restaurar registro.') });
+      }
+    });
+  };
+
+  registerConfigRestore('/api/config/units/:id/restore', units, 'unit', 'UNIT_RESTORE', 'name');
+  registerConfigRestore('/api/config/groups/:id/restore', userGroups, 'user_group', 'GROUP_RESTORE', 'name');
+  registerConfigRestore('/api/config/help-center/:id/restore', helpCenterTopics, 'help_center_topic', 'HELP_TOPIC_RESTORE', 'title');
+  registerConfigRestore('/api/config/schedules/:id/restore', workSchedules, 'work_schedule', 'SCHEDULE_RESTORE', 'name');
+  registerConfigRestore('/api/config/custom-fields/:id/restore', customFields, 'custom_field', 'CUSTOM_FIELD_RESTORE', 'fieldLabel');
+  registerConfigRestore('/api/config/payment-categories/:id/restore', paymentCategories, 'payment_category', 'PAYMENT_CATEGORY_RESTORE', 'name');
+  registerConfigRestore('/api/config/uazapi/instances/:id/restore', unitWhatsappCredentials, 'uazapi_instance', 'UAZAPI_INSTANCE_RESTORE', 'label');
+
+  app.post('/api/config/gotalk/channels/:id/restore', requireAuth, requireAdmin, async (req: AuthRequest, res) => {
+    try {
+      const id = parsePositiveIntId(req.params.id);
+      if (!id) return res.status(400).json({ error: 'ID de canal inválido.' });
+      const [existing] = await db.select().from(gotalkChannels).where(eq(gotalkChannels.id, id)).limit(1);
+      if (!existing) return res.status(404).json({ error: 'Canal GoTalk não encontrado.' });
+      const [restored] = await db
+        .update(gotalkChannels)
+        .set({ isActive: true, updatedAt: new Date() })
+        .where(eq(gotalkChannels.id, id))
+        .returning();
+      await logConfigAudit(
+        req,
+        'GOTALK_CHANNEL_RESTORE',
+        'gotalk_channel',
+        id,
+        { name: existing.name, changes: [{ field: 'Status', from: 'Arquivado', to: 'Ativo' }] },
+        existing.unitId
+      );
+      res.json({ ok: true, data: restored });
+    } catch (error) {
+      res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao restaurar canal GoTalk.') });
+    }
+  });
+
   // Fix unused sql import warning if any
   void sql;
 }

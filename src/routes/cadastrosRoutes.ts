@@ -1571,4 +1571,75 @@ export function registerCadastrosRoutes(
       res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao arquivar série.') });
     }
   });
+
+  // ---------------------------------------------------------------------------
+  // RESTAURAÇÃO REVERSÍVEL DE REGISTROS ARQUIVADOS EM CADASTROS
+  // ---------------------------------------------------------------------------
+  app.post('/api/cadastros/clients/:id/restore', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const id = parsePositiveIntId(req.params.id);
+      if (!id) return res.status(400).json({ error: 'ID de cliente inválido.' });
+      const [existing] = await db.select().from(clients).where(eq(clients.id, id)).limit(1);
+      if (!existing) return res.status(404).json({ error: 'Cliente não encontrado.' });
+      if (!isUnitPermitted(req, existing.unitId)) return res.status(403).json({ error: 'Unidade não autorizada.' });
+      const [restored] = await db.update(clients).set({ status: 'ativo' }).where(eq(clients.id, id)).returning();
+      await logAudit(req, 'CLIENT_RESTORE', 'client', id, {
+        fullName: existing.fullName,
+        changes: [{ field: 'Status', from: existing.status || 'arquivado', to: 'ativo' }],
+      }, existing.unitId);
+      res.json({ ok: true, data: restored });
+    } catch (error) {
+      res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao restaurar cliente.') });
+    }
+  });
+
+  const registerActiveRestore = (
+    path: string,
+    moduleKey: string,
+    table: typeof rolesCatalog | typeof departments | typeof collaborators | typeof banks | typeof modalities | typeof products | typeof seriesCatalog,
+    entityType: string,
+    action: string,
+    labelField: string,
+    checkUnit = false
+  ) => {
+    app.post(path, requireAuth, requireAnyModule(moduleKey, 'config'), async (req: AuthRequest, res) => {
+      try {
+        const id = parsePositiveIntId(req.params.id);
+        if (!id) return res.status(400).json({ error: 'ID inválido.' });
+        const rows = await db.select().from(table as typeof rolesCatalog).where(eq((table as typeof rolesCatalog).id, id)).limit(1);
+        const existing = rows[0] as Record<string, unknown> | undefined;
+        if (!existing) return res.status(404).json({ error: 'Registro não encontrado.' });
+        if (checkUnit && typeof existing.unitId === 'number' && !isUnitPermitted(req, existing.unitId)) {
+          return res.status(403).json({ error: 'Unidade não autorizada.' });
+        }
+        const [restored] = await db
+          .update(table as typeof rolesCatalog)
+          .set({ active: true })
+          .where(eq((table as typeof rolesCatalog).id, id))
+          .returning();
+        await logAudit(
+          req,
+          action,
+          entityType,
+          id,
+          {
+            [labelField]: existing[labelField],
+            changes: [{ field: 'Status', from: 'Arquivado', to: 'Ativo' }],
+          },
+          typeof existing.unitId === 'number' ? existing.unitId : undefined
+        );
+        res.json({ ok: true, data: restored });
+      } catch (error) {
+        res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao restaurar registro.') });
+      }
+    });
+  };
+
+  registerActiveRestore('/api/cadastros/roles/:id/restore', 'cad_cargos', rolesCatalog, 'roles_catalog', 'ROLE_RESTORE', 'name');
+  registerActiveRestore('/api/cadastros/departments/:id/restore', 'cad_departamentos', departments, 'department', 'DEPARTMENT_RESTORE', 'name');
+  registerActiveRestore('/api/cadastros/collaborators/:id/restore', 'cad_colaboradores', collaborators, 'collaborator', 'COLLABORATOR_RESTORE', 'name', true);
+  registerActiveRestore('/api/cadastros/banks/:id/restore', 'cad_bancos', banks, 'bank', 'BANK_RESTORE', 'name');
+  registerActiveRestore('/api/cadastros/modalities/:id/restore', 'cad_modalidades', modalities, 'modality', 'MODALITY_RESTORE', 'description');
+  registerActiveRestore('/api/cadastros/products/:id/restore', 'cad_produtos', products, 'product', 'PRODUCT_RESTORE', 'name');
+  registerActiveRestore('/api/cadastros/series/:id/restore', 'cad_series', seriesCatalog, 'series', 'SERIES_RESTORE', 'sigla');
 }

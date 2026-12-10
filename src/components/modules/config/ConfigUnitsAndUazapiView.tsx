@@ -14,6 +14,7 @@ import {
   Plus,
   QrCode,
   RefreshCw,
+  RotateCcw,
   Search,
   Trash2,
   Unplug,
@@ -37,9 +38,12 @@ import {
   UserGroup,
 } from '../../../types.ts';
 import {
+  ArchivedFilterToggle,
+  ArchiveFilterMode,
   BRAZILIAN_UFS,
   ConfirmArchiveModal,
   EntityAuditModal,
+  matchesArchiveFilter,
   formatCepMask,
   formatCpfCnpjMask,
   formatPhoneMask,
@@ -873,18 +877,32 @@ export const ConfigUnitsView: React.FC<{
                               >
                                 <CopyIcon className="w-3.5 h-3.5" />
                               </button>
-                              <button
-                                type="button"
-                                disabled={!u.active}
-                                onClick={() => {
-                                  setDeleteErr('');
-                                  setDeleteTarget(u);
-                                }}
-                                title="Arquivar Unidade"
-                                className="rounded-md p-1.5 text-amber-700 hover:bg-amber-50 disabled:opacity-40 dark:text-amber-300 dark:hover:bg-amber-950/40"
-                              >
-                                <Archive className="w-3.5 h-3.5" />
-                              </button>
+                              {!u.active ? (
+                                <button
+                                  type="button"
+                                  onClick={async () => {
+                                    await apiFetch(`/api/config/units/${u.id}/restore`, { method: 'POST' });
+                                    onToast(`Unidade ${u.name} restaurada.`);
+                                    await onRefresh();
+                                  }}
+                                  title="Restaurar Unidade"
+                                  className="rounded-md p-1.5 text-emerald-700 hover:bg-emerald-50 dark:text-emerald-300 dark:hover:bg-emerald-950/40"
+                                >
+                                  <RotateCcw className="w-3.5 h-3.5" />
+                                </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setDeleteErr('');
+                                    setDeleteTarget(u);
+                                  }}
+                                  title="Arquivar Unidade"
+                                  className="rounded-md p-1.5 text-amber-700 hover:bg-amber-50 dark:text-amber-300 dark:hover:bg-amber-950/40"
+                                >
+                                  <Archive className="w-3.5 h-3.5" />
+                                </button>
+                              )}
                             </>
                           )}
                         </div>
@@ -1536,10 +1554,16 @@ export const ConfigUazapiView: React.FC<{
   }, [initialUnitFilter]);
 
   const instances = useMemo(() => uazapiConfig?.instances || [], [uazapiConfig]);
+  const [instArchiveFilter, setInstArchiveFilter] = useState<ArchiveFilterMode>('active');
+  const archivedInstancesCount = useMemo(
+    () => instances.filter((inst) => inst.active === false).length,
+    [instances]
+  );
 
   const filteredInstances = useMemo(() => {
     const q = search.trim().toLowerCase();
     return instances.filter((inst) => {
+      if (!matchesArchiveFilter(inst.active === false, instArchiveFilter)) return false;
       if (unitFilter !== 'all' && String(inst.unitId) !== unitFilter) return false;
       if (groupFilter !== 'all') {
         const gId = Number(groupFilter);
@@ -1555,7 +1579,7 @@ export const ConfigUazapiView: React.FC<{
         (inst.profileName || '').toLowerCase().includes(q)
       );
     });
-  }, [instances, unitFilter, groupFilter, search]);
+  }, [instances, unitFilter, groupFilter, search, instArchiveFilter]);
 
   const loadHistory = useCallback(
     async (targetPage = histPage) => {
@@ -2077,6 +2101,11 @@ export const ConfigUazapiView: React.FC<{
                     <Plus className="w-3.5 h-3.5" />
                     Criar no Servidor
                   </button>
+                  <ArchivedFilterToggle
+                    value={instArchiveFilter}
+                    onChange={setInstArchiveFilter}
+                    archivedCount={archivedInstancesCount}
+                  />
                   <button
                     type="button"
                     onClick={openNewInstance}
@@ -2309,19 +2338,33 @@ export const ConfigUazapiView: React.FC<{
                                       <Unplug className="w-3.5 h-3.5" />
                                     </button>
                                   )}
-                                  <button
-                                    type="button"
-                                    disabled={inst.active === false}
-                                    onClick={() => {
-                                      setRemoveErr('');
-                                      setRemoveCanForce(false);
-                                      setRemoveTarget(inst);
-                                    }}
-                                    title="Desconectar e arquivar instância"
-                                    className="rounded-md p-1.5 text-amber-700 hover:bg-amber-50 disabled:opacity-40 dark:text-amber-300 dark:hover:bg-amber-950/60"
-                                  >
-                                    <Archive className="w-3.5 h-3.5" />
-                                  </button>
+                                  {inst.active === false ? (
+                                    <button
+                                      type="button"
+                                      onClick={async () => {
+                                        await apiFetch(`/api/config/uazapi/instances/${inst.id}/restore`, { method: 'POST' });
+                                        onToast(`Instância ${inst.label} restaurada.`);
+                                        await onRefresh();
+                                      }}
+                                      title="Restaurar instância"
+                                      className="rounded-md p-1.5 text-emerald-700 hover:bg-emerald-50 dark:text-emerald-300 dark:hover:bg-emerald-950/60"
+                                    >
+                                      <RotateCcw className="w-3.5 h-3.5" />
+                                    </button>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setRemoveErr('');
+                                        setRemoveCanForce(false);
+                                        setRemoveTarget(inst);
+                                      }}
+                                      title="Desconectar e arquivar instância"
+                                      className="rounded-md p-1.5 text-amber-700 hover:bg-amber-50 dark:text-amber-300 dark:hover:bg-amber-950/60"
+                                    >
+                                      <Archive className="w-3.5 h-3.5" />
+                                    </button>
+                                  )}
                                 </>
                               )}
                             </div>

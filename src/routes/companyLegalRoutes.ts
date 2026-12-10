@@ -1172,6 +1172,54 @@ export function registerCompanyLegalRoutes(app: Express, deps: CompanyLegalRoute
     }
   });
 
+  app.post('/api/company-legal/processes/:id/restore', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      if (!canAccessAnyLegalModule(req)) {
+        return res.status(403).json({ error: 'Acesso negado.' });
+      }
+      const id = parsePositiveIntId(req.params.id);
+      if (!id) return res.status(400).json({ error: 'ID inválido.' });
+
+      const rows = await db
+        .select()
+        .from(companyLegalProcesses)
+        .where(eq(companyLegalProcesses.id, id))
+        .limit(1);
+      const existing = rows[0];
+      if (!existing) return res.status(404).json({ error: 'Processo não encontrado.' });
+
+      const allowedUnits = getAllowedUnitsScope(req);
+      if (allowedUnits !== null && existing.unitId !== null && !allowedUnits.includes(existing.unitId)) {
+        return res.status(403).json({ error: 'Sem permissão para restaurar processo desta unidade.' });
+      }
+
+      const [restored] = await db
+        .update(companyLegalProcesses)
+        .set({ status: 'EM_ANDAMENTO', updatedAt: new Date() })
+        .where(eq(companyLegalProcesses.id, id))
+        .returning();
+      await db.insert(auditLogs).values({
+        userId: req.authUser!.id,
+        userName: req.authUser!.name,
+        action: 'PROCESS_RESTORED',
+        entityType: 'company_legal_process',
+        entityId: String(id),
+        details: {
+          description: `Processo ${existing.processNumber} restaurado.`,
+          processNumber: existing.processNumber,
+          changes: [{ field: 'Status', from: existing.status || 'ARQUIVADO', to: 'EM_ANDAMENTO' }],
+        },
+        unitId: existing.unitId,
+      });
+
+      broadcast('company_legal:invalidate', { action: 'restored', id });
+      res.json({ success: true, message: 'Processo restaurado com sucesso.', process: restored });
+    } catch (error) {
+      console.error('POST /api/company-legal/processes/:id/restore error:', error);
+      res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao restaurar processo.') });
+    }
+  });
+
   // 8. Audit History per process (up to 500 events)
   app.get('/api/company-legal/processes/:id/audit-history', requireAuth, async (req: AuthRequest, res) => {
     try {

@@ -11,6 +11,7 @@ import {
   Pencil,
   Plus,
   RefreshCw,
+  RotateCcw,
   Save,
   Search,
   Trash2,
@@ -29,7 +30,15 @@ import {
   SeriesUnitNumberingItem,
   Unit,
 } from '../../../types.ts';
-import { ConfirmArchiveModal, ConfirmDeleteModal, EntityAuditModal, formatPhoneMask } from './CadastrosShared.tsx';
+import {
+  ArchivedFilterToggle,
+  ArchiveFilterMode,
+  ConfirmArchiveModal,
+  ConfirmDeleteModal,
+  EntityAuditModal,
+  formatPhoneMask,
+  matchesArchiveFilter,
+} from './CadastrosShared.tsx';
 
 // =============================================================================
 // 5. BANCOS + FEBRABAN (BrasilAPI) + SUBGRADES (Serviços & Contatos)
@@ -58,6 +67,7 @@ export const BanksCrudView: React.FC<{
   // List filters
   const [search, setSearch] = useState('');
   const [filterStatus, setFilterStatus] = useState('');
+  const [archiveFilter, setArchiveFilter] = useState<ArchiveFilterMode>('active');
   const [sortBy, setSortBy] = useState<'name' | 'status'>('name');
   const [sortAsc, setSortAsc] = useState(true);
   const [page, setPage] = useState(1);
@@ -69,10 +79,19 @@ export const BanksCrudView: React.FC<{
   const [deleteErr, setDeleteErr] = useState('');
   const [auditTarget, setAuditTarget] = useState<{ id: number; label: string } | null>(null);
 
+  const archivedBanksCount = useMemo(
+    () => banks.filter((b) => b.status === 'INATIVO').length,
+    [banks]
+  );
+
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
     const list = banks.filter((b) => {
-      if (filterStatus && b.status !== filterStatus) return false;
+      if (filterStatus) {
+        if (b.status !== filterStatus) return false;
+      } else if (!matchesArchiveFilter(b.status === 'INATIVO', archiveFilter)) {
+        return false;
+      }
       if (!q) return true;
       return (
         b.name.toLowerCase().includes(q) ||
@@ -86,7 +105,18 @@ export const BanksCrudView: React.FC<{
       return sortAsc ? va.localeCompare(vb, 'pt-BR') : vb.localeCompare(va, 'pt-BR');
     });
     return list;
-  }, [banks, search, filterStatus, sortBy, sortAsc]);
+  }, [banks, search, filterStatus, archiveFilter, sortBy, sortAsc]);
+
+  const handleRestoreBank = async (b: BankItem) => {
+    setErrorMsg('');
+    try {
+      await apiFetch(`/api/cadastros/banks/${b.id}/restore`, { method: 'POST' });
+      setFeedback(`Banco "${b.name}" restaurado com sucesso.`);
+      await onRefresh();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Erro ao restaurar banco.');
+    }
+  };
 
   const pageSize = 20;
   const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
@@ -249,6 +279,15 @@ export const BanksCrudView: React.FC<{
                 className="w-full rounded-lg border border-slate-200 pl-8 pr-3 py-2 dark:border-slate-700"
               />
             </div>
+            <ArchivedFilterToggle
+              value={archiveFilter}
+              onChange={(next) => {
+                setArchiveFilter(next);
+                setFilterStatus('');
+                setPage(1);
+              }}
+              archivedCount={archivedBanksCount}
+            />
             <select
               value={filterStatus}
               onChange={(e) => {
@@ -351,17 +390,28 @@ export const BanksCrudView: React.FC<{
                           >
                             <Copy className="w-3.5 h-3.5" />
                           </button>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setDeleteErr('');
-                              setDeleteTarget(b);
-                            }}
-                            className="rounded-md border border-amber-200 p-1.5 text-amber-700 hover:bg-amber-50 dark:border-amber-800/70 dark:text-amber-300 dark:hover:bg-amber-950/60"
-                            title="Arquivar"
-                          >
-                            <Archive className="w-3.5 h-3.5" />
-                          </button>
+                          {b.status === 'INATIVO' ? (
+                            <button
+                              type="button"
+                              onClick={() => void handleRestoreBank(b)}
+                              className="rounded-md border border-emerald-200 p-1.5 text-emerald-700 hover:bg-emerald-50 dark:border-emerald-800/70 dark:text-emerald-300 dark:hover:bg-emerald-950/60"
+                              title="Restaurar banco"
+                            >
+                              <RotateCcw className="w-3.5 h-3.5" />
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setDeleteErr('');
+                                setDeleteTarget(b);
+                              }}
+                              className="rounded-md border border-amber-200 p-1.5 text-amber-700 hover:bg-amber-50 dark:border-amber-800/70 dark:text-amber-300 dark:hover:bg-amber-950/60"
+                              title="Arquivar"
+                            >
+                              <Archive className="w-3.5 h-3.5" />
+                            </button>
+                          )}
                         </div>
                       </td>
                     </tr>
@@ -829,6 +879,12 @@ export const ModalitiesCrudView: React.FC<{
   const [deleteBusy, setDeleteBusy] = useState(false);
   const [deleteErr, setDeleteErr] = useState('');
   const [auditTarget, setAuditTarget] = useState<{ id: number; label: string } | null>(null);
+  const [archiveFilter, setArchiveFilter] = useState<ArchiveFilterMode>('active');
+
+  const archivedModalitiesCount = useMemo(
+    () => modalities.filter((m) => !m.active).length,
+    [modalities]
+  );
 
   const knownTypes = useMemo(() => {
     const base = ['Veicular', 'Pessoal', 'Cartão', 'Consignado', 'Bancário', 'Imobiliário'];
@@ -839,7 +895,9 @@ export const ModalitiesCrudView: React.FC<{
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
     const list = modalities.filter(
-      (m) => !q || m.type.toLowerCase().includes(q) || m.description.toLowerCase().includes(q)
+      (m) =>
+        matchesArchiveFilter(!m.active, archiveFilter) &&
+        (!q || m.type.toLowerCase().includes(q) || m.description.toLowerCase().includes(q))
     );
     list.sort((a, b) => {
       const va = sortBy === 'description' ? a.description : a.type;
@@ -847,7 +905,18 @@ export const ModalitiesCrudView: React.FC<{
       return sortAsc ? va.localeCompare(vb, 'pt-BR') : vb.localeCompare(va, 'pt-BR');
     });
     return list;
-  }, [modalities, search, sortBy, sortAsc]);
+  }, [modalities, search, sortBy, sortAsc, archiveFilter]);
+
+  const handleRestoreModality = async (m: ModalityItem) => {
+    setErrorMsg('');
+    try {
+      await apiFetch(`/api/cadastros/modalities/${m.id}/restore`, { method: 'POST' });
+      setFeedback(`Modalidade "${m.description}" restaurada com sucesso.`);
+      await onRefresh();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Erro ao restaurar modalidade.');
+    }
+  };
 
   const openForm = (m?: ModalityItem, isDup = false) => {
     setErrorMsg('');
@@ -952,8 +1021,8 @@ export const ModalitiesCrudView: React.FC<{
             </button>
           </div>
 
-          <div className="rounded-xl border border-slate-200 bg-white p-3.5 dark:border-slate-700 dark:bg-slate-900">
-            <div className="relative">
+          <div className="rounded-xl border border-slate-200 bg-white p-3.5 flex flex-wrap items-center justify-between gap-2 dark:border-slate-700 dark:bg-slate-900">
+            <div className="relative flex-1 min-w-[200px]">
               <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 dark:text-slate-400" />
               <input
                 type="text"
@@ -963,6 +1032,11 @@ export const ModalitiesCrudView: React.FC<{
                 className="w-full rounded-lg border border-slate-200 pl-8 pr-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
               />
             </div>
+            <ArchivedFilterToggle
+              value={archiveFilter}
+              onChange={setArchiveFilter}
+              archivedCount={archivedModalitiesCount}
+            />
           </div>
 
           <div className="rounded-xl border border-slate-200 bg-white overflow-hidden dark:border-slate-700 dark:bg-slate-900">
@@ -1039,17 +1113,28 @@ export const ModalitiesCrudView: React.FC<{
                         >
                           <Copy className="w-3.5 h-3.5" />
                         </button>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setDeleteErr('');
-                            setDeleteTarget(m);
-                          }}
-                          className="rounded-md border border-amber-200 p-1.5 text-amber-700 hover:bg-amber-50 dark:border-amber-800/70 dark:text-amber-300 dark:hover:bg-amber-950/60"
-                          title="Arquivar"
-                        >
-                          <Archive className="w-3.5 h-3.5" />
-                        </button>
+                        {!m.active ? (
+                          <button
+                            type="button"
+                            onClick={() => void handleRestoreModality(m)}
+                            className="rounded-md border border-emerald-200 p-1.5 text-emerald-700 hover:bg-emerald-50 dark:border-emerald-800/70 dark:text-emerald-300 dark:hover:bg-emerald-950/60"
+                            title="Restaurar modalidade"
+                          >
+                            <RotateCcw className="w-3.5 h-3.5" />
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setDeleteErr('');
+                              setDeleteTarget(m);
+                            }}
+                            className="rounded-md border border-amber-200 p-1.5 text-amber-700 hover:bg-amber-50 dark:border-amber-800/70 dark:text-amber-300 dark:hover:bg-amber-950/60"
+                            title="Arquivar"
+                          >
+                            <Archive className="w-3.5 h-3.5" />
+                          </button>
+                        )}
                       </div>
                     </td>
                   </tr>
@@ -1175,14 +1260,32 @@ export const ProductsCrudView: React.FC<{
   const [deleteBusy, setDeleteBusy] = useState(false);
   const [deleteErr, setDeleteErr] = useState('');
   const [auditTarget, setAuditTarget] = useState<{ id: number; label: string } | null>(null);
+  const [archiveFilter, setArchiveFilter] = useState<ArchiveFilterMode>('active');
+
+  const archivedProductsCount = useMemo(
+    () => products.filter((p) => p.active === false).length,
+    [products]
+  );
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
     return products.filter((p) => {
+      if (!matchesArchiveFilter(p.active === false, archiveFilter)) return false;
       if (filterType && p.type !== filterType) return false;
       return !q || p.description.toLowerCase().includes(q) || (p.unitName || '').toLowerCase().includes(q);
     });
-  }, [products, search, filterType]);
+  }, [products, search, filterType, archiveFilter]);
+
+  const handleRestoreProduct = async (p: ProductItem) => {
+    setErrorMsg('');
+    try {
+      await apiFetch(`/api/cadastros/products/${p.id}/restore`, { method: 'POST' });
+      setFeedback(`Produto "${p.description}" restaurado com sucesso.`);
+      await onRefresh();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Erro ao restaurar produto.');
+    }
+  };
 
   const openForm = (p?: ProductItem, isDup = false) => {
     setErrorMsg('');
@@ -1319,6 +1422,11 @@ export const ProductsCrudView: React.FC<{
                 className="w-full rounded-lg border border-slate-200 pl-8 pr-3 py-2 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
               />
             </div>
+            <ArchivedFilterToggle
+              value={archiveFilter}
+              onChange={setArchiveFilter}
+              archivedCount={archivedProductsCount}
+            />
             <select
               value={filterType}
               onChange={(e) => setFilterType(e.target.value)}
@@ -1379,18 +1487,28 @@ export const ProductsCrudView: React.FC<{
                         >
                           <Copy className="w-3.5 h-3.5" />
                         </button>
-                        <button
-                          type="button"
-                          disabled={p.active === false}
-                          onClick={() => {
-                            setDeleteErr('');
-                            setDeleteTarget(p);
-                          }}
-                          className="rounded-md border border-amber-200 p-1.5 text-amber-700 hover:bg-amber-50 dark:border-amber-800/70 dark:text-amber-300 dark:hover:bg-amber-950/60"
-                          title="Arquivar"
-                        >
-                          <Archive className="w-3.5 h-3.5" />
-                        </button>
+                        {p.active === false ? (
+                          <button
+                            type="button"
+                            onClick={() => void handleRestoreProduct(p)}
+                            className="rounded-md border border-emerald-200 p-1.5 text-emerald-700 hover:bg-emerald-50 dark:border-emerald-800/70 dark:text-emerald-300 dark:hover:bg-emerald-950/60"
+                            title="Restaurar produto"
+                          >
+                            <RotateCcw className="w-3.5 h-3.5" />
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setDeleteErr('');
+                              setDeleteTarget(p);
+                            }}
+                            className="rounded-md border border-amber-200 p-1.5 text-amber-700 hover:bg-amber-50 dark:border-amber-800/70 dark:text-amber-300 dark:hover:bg-amber-950/60"
+                            title="Arquivar"
+                          >
+                            <Archive className="w-3.5 h-3.5" />
+                          </button>
+                        )}
                       </div>
                     </td>
                   </tr>
@@ -1586,13 +1704,32 @@ export const SeriesCrudView: React.FC<{
   const [deleteBusy, setDeleteBusy] = useState(false);
   const [deleteErr, setDeleteErr] = useState('');
   const [auditTarget, setAuditTarget] = useState<{ id: number; label: string } | null>(null);
+  const [archiveFilter, setArchiveFilter] = useState<ArchiveFilterMode>('active');
+
+  const archivedSeriesCount = useMemo(
+    () => seriesList.filter((s) => s.active === false).length,
+    [seriesList]
+  );
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
     return seriesList.filter(
-      (s) => !q || s.sigla.toLowerCase().includes(q) || s.description.toLowerCase().includes(q)
+      (s) =>
+        matchesArchiveFilter(s.active === false, archiveFilter) &&
+        (!q || s.sigla.toLowerCase().includes(q) || s.description.toLowerCase().includes(q))
     );
-  }, [seriesList, search]);
+  }, [seriesList, search, archiveFilter]);
+
+  const handleRestoreSeries = async (s: SeriesItem) => {
+    setErrorMsg('');
+    try {
+      await apiFetch(`/api/cadastros/series/${s.id}/restore`, { method: 'POST' });
+      setFeedback(`Série "${s.sigla}" restaurada com sucesso.`);
+      await onRefresh();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Erro ao restaurar série.');
+    }
+  };
 
   const openForm = (s?: SeriesItem, isDup = false) => {
     setErrorMsg('');
@@ -1712,8 +1849,8 @@ export const SeriesCrudView: React.FC<{
             </button>
           </div>
 
-          <div className="rounded-xl border border-slate-200 bg-white p-3.5 dark:border-slate-700 dark:bg-slate-900">
-            <div className="relative">
+          <div className="rounded-xl border border-slate-200 bg-white p-3.5 flex flex-wrap items-center justify-between gap-2 dark:border-slate-700 dark:bg-slate-900">
+            <div className="relative flex-1 min-w-[200px]">
               <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 dark:text-slate-400" />
               <input
                 type="text"
@@ -1723,6 +1860,11 @@ export const SeriesCrudView: React.FC<{
                 className="w-full rounded-lg border border-slate-200 pl-8 pr-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
               />
             </div>
+            <ArchivedFilterToggle
+              value={archiveFilter}
+              onChange={setArchiveFilter}
+              archivedCount={archivedSeriesCount}
+            />
           </div>
 
           <div className="rounded-xl border border-slate-200 bg-white overflow-hidden dark:border-slate-700 dark:bg-slate-900">
@@ -1775,18 +1917,28 @@ export const SeriesCrudView: React.FC<{
                         >
                           <Copy className="w-3.5 h-3.5" />
                         </button>
-                        <button
-                          type="button"
-                          disabled={s.active === false}
-                          onClick={() => {
-                            setDeleteErr('');
-                            setDeleteTarget(s);
-                          }}
-                          className="rounded-md border border-amber-200 p-1.5 text-amber-700 hover:bg-amber-50 dark:border-amber-800/70 dark:text-amber-300 dark:hover:bg-amber-950/60"
-                          title="Arquivar"
-                        >
-                          <Archive className="w-3.5 h-3.5" />
-                        </button>
+                        {s.active === false ? (
+                          <button
+                            type="button"
+                            onClick={() => void handleRestoreSeries(s)}
+                            className="rounded-md border border-emerald-200 p-1.5 text-emerald-700 hover:bg-emerald-50 dark:border-emerald-800/70 dark:text-emerald-300 dark:hover:bg-emerald-950/60"
+                            title="Restaurar série"
+                          >
+                            <RotateCcw className="w-3.5 h-3.5" />
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setDeleteErr('');
+                              setDeleteTarget(s);
+                            }}
+                            className="rounded-md border border-amber-200 p-1.5 text-amber-700 hover:bg-amber-50 dark:border-amber-800/70 dark:text-amber-300 dark:hover:bg-amber-950/60"
+                            title="Arquivar"
+                          >
+                            <Archive className="w-3.5 h-3.5" />
+                          </button>
+                        )}
                       </div>
                     </td>
                   </tr>

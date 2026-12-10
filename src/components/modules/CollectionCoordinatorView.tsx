@@ -103,12 +103,17 @@ import {
   translateCollectionSituation,
   translateTitleStatus,
 } from './CollectionCoordinatorModalViews.tsx';
-import { EntityAuditAction } from './cadastros/CadastrosShared.tsx';
+import {
+  ArchivedFilterToggle,
+  ArchiveFilterMode,
+  EntityAuditAction,
+  EntityAuditModal,
+  matchesArchiveFilter,
+} from './cadastros/CadastrosShared.tsx';
 import { CollectionCoordinatorTasksView } from './CollectionCoordinatorTasksView.tsx';
 import { CollectionDossierFichaModal } from './CollectionDossierFichaModal.tsx';
 import { ManualPixAllocationModal } from './CollectionPixModals.tsx';
 import { CollaboratorRankingTables } from './CollaboratorRankingTables.tsx';
-import { EntityAuditModal } from './cadastros/CadastrosShared.tsx';
 import { RecurringInstallmentsModal } from './finance/FinancialTitlesModals.tsx';
 import { SantanderPaymentModal } from './finance/SantanderPaymentModal.tsx';
 import {
@@ -951,7 +956,16 @@ export const CollectionCoordinatorView: React.FC<CollectionCoordinatorViewProps>
     return gridSourceTitles.filter((t) => idSet.has(t.id));
   }, [gridSourceTitles, selectedIds]);
 
+  const [reportArchiveFilter, setReportArchiveFilter] = useState<ArchiveFilterMode>('active');
   const savedReports = data?.collectionReports || [];
+  const filteredSavedReports = useMemo(
+    () => savedReports.filter((r) => matchesArchiveFilter(r.active === false, reportArchiveFilter)),
+    [savedReports, reportArchiveFilter]
+  );
+  const archivedSavedReportsCount = useMemo(
+    () => savedReports.filter((r) => r.active === false).length,
+    [savedReports]
+  );
   const activeSavedReport = useMemo(() => {
     if (savedReports.length === 0) return null;
     if (selectedReportId) {
@@ -2776,10 +2790,26 @@ export const CollectionCoordinatorView: React.FC<CollectionCoordinatorViewProps>
                 Nenhum relatório/planilha salvo ainda. Clique em um dos modelos acima ou peça um relatório personalizado para a Ivi.
               </div>
             ) : (
-              <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
-                {/* Lista de Relatórios Salvos */}
-                <div className="lg:col-span-4 border border-slate-200 rounded-lg divide-y divide-slate-100 max-h-[460px] overflow-y-auto dark:border-slate-700 dark:divide-slate-800">
-                  {savedReports.map((rep) => {
+              <div className="space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Relatórios exibidos: {filteredSavedReports.length}
+                  </span>
+                  <ArchivedFilterToggle
+                    value={reportArchiveFilter}
+                    onChange={setReportArchiveFilter}
+                    archivedCount={archivedSavedReportsCount}
+                  />
+                </div>
+                <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
+                  {/* Lista de Relatórios Salvos */}
+                  <div className="lg:col-span-4 border border-slate-200 rounded-lg divide-y divide-slate-100 max-h-[460px] overflow-y-auto dark:border-slate-700 dark:divide-slate-800">
+                    {filteredSavedReports.length === 0 ? (
+                      <div className="p-4 text-center text-xs text-slate-500 dark:text-slate-400">
+                        Nenhum relatório neste filtro.
+                      </div>
+                    ) : (
+                      filteredSavedReports.map((rep) => {
                     const isSel = activeSavedReport?.id === rep.id;
                     return (
                       <div
@@ -2827,7 +2857,8 @@ export const CollectionCoordinatorView: React.FC<CollectionCoordinatorViewProps>
                         </div>
                       </div>
                     );
-                  })}
+                  })
+                    )}
                 </div>
 
                 {/* Visualização, Gráfico e Exportação PDF/Excel do Relatório Selecionado */}
@@ -2940,6 +2971,7 @@ export const CollectionCoordinatorView: React.FC<CollectionCoordinatorViewProps>
                     </>
                   )}
                 </div>
+              </div>
               </div>
             )}
           </div>

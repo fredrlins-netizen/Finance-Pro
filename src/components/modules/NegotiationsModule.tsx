@@ -25,7 +25,12 @@ import {
   AuditHistoryModal,
   ClientDetailModal,
 } from './CollectionCoordinatorModalViews.tsx';
-import { ConfirmArchiveModal, EntityAuditModal } from './cadastros/CadastrosShared.tsx';
+import {
+  ArchiveFilterMode,
+  ConfirmArchiveModal,
+  EntityAuditModal,
+  matchesArchiveFilter,
+} from './cadastros/CadastrosShared.tsx';
 import type {
   AvailableTitleRow,
   ClientModalContextPayload,
@@ -91,6 +96,7 @@ export const NegotiationsModule: React.FC<{
   const [bankFilter, setBankFilter] = useState('TODOS');
   const [collaboratorFilter, setCollaboratorFilter] = useState('TODOS');
   const [dateFromFilter, setDateFromFilter] = useState('');
+  const [archiveFilter, setArchiveFilter] = useState<ArchiveFilterMode>('active');
   const [sortField, setSortField] = useState<NegotiationSortField>('openDate');
   const [sortAsc, setSortAsc] = useState(false);
 
@@ -209,9 +215,15 @@ export const NegotiationsModule: React.FC<{
     [negotiations, selectedNegotiationId]
   );
 
+  const archivedNegotiationsCount = useMemo(
+    () => negotiations.filter((n) => n.active === false).length,
+    [negotiations]
+  );
+
   const filteredNegotiations = useMemo(() => {
     const q = searchTerm.trim().toLowerCase();
     const list = negotiations.filter((n) => {
+      if (!matchesArchiveFilter(n.active === false, archiveFilter)) return false;
       if (q) {
         const hay =
           `${n.clientName || ''} ${n.contractNumber || ''} ${n.bankName || ''} ${n.collaboratorName || ''}`.toLowerCase();
@@ -248,6 +260,7 @@ export const NegotiationsModule: React.FC<{
     });
   }, [
     negotiations,
+    archiveFilter,
     searchTerm,
     statusFilter,
     bankFilter,
@@ -701,6 +714,9 @@ export const NegotiationsModule: React.FC<{
             }
             onRequestDelete={(neg) => { setActionError(''); setDeleteTargetNeg(neg); }}
             onRestore={handleRestoreNegotiation}
+            archiveFilter={archiveFilter}
+            onArchiveFilterChange={setArchiveFilter}
+            archivedCount={archivedNegotiationsCount}
           />
 
           <AvailableTitlesGridContainer

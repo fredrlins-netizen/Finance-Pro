@@ -14,6 +14,7 @@ import {
   Minimize2,
   Pencil,
   Plus,
+  RotateCcw,
   Save,
   Search,
   Settings2,
@@ -25,6 +26,8 @@ import {
 import { apiFetch } from '../../../lib/api.ts';
 import { CollaboratorItem, DepartmentItem, RoleCatalogItem, Unit } from '../../../types.ts';
 import {
+  ArchivedFilterToggle,
+  ArchiveFilterMode,
   BRAZILIAN_UFS,
   CameraCaptureModal,
   ConfirmArchiveModal,
@@ -32,6 +35,7 @@ import {
   formatCepMask,
   formatPhoneMask,
   MaritalStatusModal,
+  matchesArchiveFilter,
 } from './CadastrosShared.tsx';
 
 // =============================================================================
@@ -49,6 +53,7 @@ export const RolesCrudView: React.FC<{
   const [active, setActive] = useState(true);
 
   const [search, setSearch] = useState('');
+  const [archiveFilter, setArchiveFilter] = useState<ArchiveFilterMode>('active');
   const [sortAsc, setSortAsc] = useState(true);
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(20);
@@ -60,12 +65,27 @@ export const RolesCrudView: React.FC<{
   const [deleteErr, setDeleteErr] = useState('');
   const [auditTarget, setAuditTarget] = useState<{ id: number; label: string } | null>(null);
 
+  const archivedCount = useMemo(() => roles.filter((r) => !r.active).length, [roles]);
+
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
-    const list = roles.filter((r) => !q || r.name.toLowerCase().includes(q));
+    const list = roles.filter(
+      (r) => matchesArchiveFilter(!r.active, archiveFilter) && (!q || r.name.toLowerCase().includes(q))
+    );
     list.sort((a, b) => (sortAsc ? a.name.localeCompare(b.name, 'pt-BR') : b.name.localeCompare(a.name, 'pt-BR')));
     return list;
-  }, [roles, search, sortAsc]);
+  }, [roles, search, sortAsc, archiveFilter]);
+
+  const handleRestoreRole = async (r: RoleCatalogItem) => {
+    setErrorMsg('');
+    try {
+      await apiFetch(`/api/cadastros/roles/${r.id}/restore`, { method: 'POST' });
+      setFeedback(`Cargo "${r.name}" restaurado com sucesso.`);
+      await onRefresh();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Erro ao restaurar cargo.');
+    }
+  };
 
   const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
   const paged = filtered.slice((page - 1) * pageSize, page * pageSize);
@@ -187,6 +207,14 @@ export const RolesCrudView: React.FC<{
                 className="w-full rounded-lg border border-slate-200 pl-8 pr-3 py-2 text-xs dark:border-slate-700"
               />
             </div>
+            <ArchivedFilterToggle
+              value={archiveFilter}
+              onChange={(next) => {
+                setArchiveFilter(next);
+                setPage(1);
+              }}
+              archivedCount={archivedCount}
+            />
             <div className="flex items-center gap-2 text-xs text-slate-600 dark:text-slate-300">
               <span>Itens/pág:</span>
               <select
@@ -265,17 +293,28 @@ export const RolesCrudView: React.FC<{
                           >
                             <Copy className="w-3.5 h-3.5" />
                           </button>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setDeleteErr('');
-                              setDeleteTarget(r);
-                            }}
-                            className="rounded-md border border-amber-200 p-1.5 text-amber-700 hover:bg-amber-50 dark:border-amber-800/70 dark:text-amber-300 dark:hover:bg-amber-950/60"
-                            title="Arquivar"
-                          >
-                            <Archive className="w-3.5 h-3.5" />
-                          </button>
+                          {!r.active ? (
+                            <button
+                              type="button"
+                              onClick={() => void handleRestoreRole(r)}
+                              className="rounded-md border border-emerald-200 p-1.5 text-emerald-700 hover:bg-emerald-50 dark:border-emerald-800/70 dark:text-emerald-300 dark:hover:bg-emerald-950/60"
+                              title="Restaurar cargo"
+                            >
+                              <RotateCcw className="w-3.5 h-3.5" />
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setDeleteErr('');
+                                setDeleteTarget(r);
+                              }}
+                              className="rounded-md border border-amber-200 p-1.5 text-amber-700 hover:bg-amber-50 dark:border-amber-800/70 dark:text-amber-300 dark:hover:bg-amber-950/60"
+                              title="Arquivar"
+                            >
+                              <Archive className="w-3.5 h-3.5" />
+                            </button>
+                          )}
                         </div>
                       </td>
                     </tr>
@@ -452,10 +491,14 @@ export const CollaboratorsCrudView: React.FC<{
   const [deleteBusy, setDeleteBusy] = useState(false);
   const [deleteErr, setDeleteErr] = useState('');
   const [auditTarget, setAuditTarget] = useState<{ id: number; label: string } | null>(null);
+  const [archiveFilter, setArchiveFilter] = useState<ArchiveFilterMode>('active');
+
+  const archivedCollabsCount = useMemo(() => collaborators.filter((c) => !c.active).length, [collaborators]);
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
     return collaborators.filter((c) => {
+      if (!matchesArchiveFilter(!c.active, archiveFilter)) return false;
       if (!q) return true;
       return (
         c.name.toLowerCase().includes(q) ||
@@ -464,7 +507,18 @@ export const CollaboratorsCrudView: React.FC<{
         (c.code || '').toLowerCase().includes(q)
       );
     });
-  }, [collaborators, search]);
+  }, [collaborators, search, archiveFilter]);
+
+  const handleRestoreCollaborator = async (c: CollaboratorItem) => {
+    setErrorMsg('');
+    try {
+      await apiFetch(`/api/cadastros/collaborators/${c.id}/restore`, { method: 'POST' });
+      setFeedback(`Colaborador "${c.name}" restaurado com sucesso.`);
+      await onRefresh();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Erro ao restaurar colaborador.');
+    }
+  };
 
   // Organize tree: Unit -> Role -> Collaborators
   const groupedTree = useMemo(() => {
@@ -734,7 +788,12 @@ export const CollaboratorsCrudView: React.FC<{
                 className="w-full rounded-lg border border-slate-200 pl-8 pr-3 py-2 dark:border-slate-700"
               />
             </div>
-            <div className="flex gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <ArchivedFilterToggle
+                value={archiveFilter}
+                onChange={setArchiveFilter}
+                archivedCount={archivedCollabsCount}
+              />
               <button
                 type="button"
                 onClick={expandAll}
@@ -876,17 +935,28 @@ export const CollaboratorsCrudView: React.FC<{
                                           >
                                             <Copy className="w-3.5 h-3.5" />
                                           </button>
-                                          <button
-                                            type="button"
-                                            onClick={() => {
-                                              setDeleteErr('');
-                                              setDeleteTarget(m);
-                                            }}
-                                            className="rounded-md border border-red-200 p-1.5 text-red-600 hover:bg-red-50 dark:border-red-800/70 dark:text-red-400 dark:hover:bg-red-950/60"
-                                            title="Excluir"
-                                          >
-                                            <Archive className="w-3.5 h-3.5" />
-                                          </button>
+                                          {!m.active ? (
+                                            <button
+                                              type="button"
+                                              onClick={() => void handleRestoreCollaborator(m)}
+                                              className="rounded-md border border-emerald-200 p-1.5 text-emerald-700 hover:bg-emerald-50 dark:border-emerald-800/70 dark:text-emerald-300 dark:hover:bg-emerald-950/60"
+                                              title="Restaurar colaborador"
+                                            >
+                                              <RotateCcw className="w-3.5 h-3.5" />
+                                            </button>
+                                          ) : (
+                                            <button
+                                              type="button"
+                                              onClick={() => {
+                                                setDeleteErr('');
+                                                setDeleteTarget(m);
+                                              }}
+                                              className="rounded-md border border-amber-200 p-1.5 text-amber-700 hover:bg-amber-50 dark:border-amber-800/70 dark:text-amber-300 dark:hover:bg-amber-950/60"
+                                              title="Arquivar colaborador"
+                                            >
+                                              <Archive className="w-3.5 h-3.5" />
+                                            </button>
+                                          )}
                                         </div>
                                       </div>
                                     );
@@ -1265,17 +1335,35 @@ export const DepartmentsCrudView: React.FC<{
   const [deleteBusy, setDeleteBusy] = useState(false);
   const [deleteErr, setDeleteErr] = useState('');
   const [auditTarget, setAuditTarget] = useState<{ id: number; label: string } | null>(null);
+  const [archiveFilter, setArchiveFilter] = useState<ArchiveFilterMode>('active');
+
+  const archivedDeptsCount = useMemo(
+    () => departments.filter((d) => d.status === 'INATIVO').length,
+    [departments]
+  );
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
     return departments.filter(
       (d) =>
-        !q ||
-        d.name.toLowerCase().includes(q) ||
-        (d.code || '').toLowerCase().includes(q) ||
-        (d.managerName || '').toLowerCase().includes(q)
+        matchesArchiveFilter(d.status === 'INATIVO', archiveFilter) &&
+        (!q ||
+          d.name.toLowerCase().includes(q) ||
+          (d.code || '').toLowerCase().includes(q) ||
+          (d.managerName || '').toLowerCase().includes(q))
     );
-  }, [departments, search]);
+  }, [departments, search, archiveFilter]);
+
+  const handleRestoreDepartment = async (d: DepartmentItem) => {
+    setErrorMsg('');
+    try {
+      await apiFetch(`/api/cadastros/departments/${d.id}/restore`, { method: 'POST' });
+      setFeedback(`Departamento "${d.name}" restaurado com sucesso.`);
+      await onRefresh();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Erro ao restaurar departamento.');
+    }
+  };
 
   const openForm = (d?: DepartmentItem) => {
     setErrorMsg('');
@@ -1380,8 +1468,8 @@ export const DepartmentsCrudView: React.FC<{
             </button>
           </div>
 
-          <div className="rounded-xl border border-slate-200 bg-white p-3.5 dark:border-slate-700 dark:bg-slate-900">
-            <div className="relative">
+          <div className="rounded-xl border border-slate-200 bg-white p-3.5 flex flex-wrap items-center justify-between gap-2 dark:border-slate-700 dark:bg-slate-900">
+            <div className="relative flex-1 min-w-[200px]">
               <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 dark:text-slate-400" />
               <input
                 type="text"
@@ -1391,6 +1479,11 @@ export const DepartmentsCrudView: React.FC<{
                 className="w-full rounded-lg border border-slate-200 pl-8 pr-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
               />
             </div>
+            <ArchivedFilterToggle
+              value={archiveFilter}
+              onChange={setArchiveFilter}
+              archivedCount={archivedDeptsCount}
+            />
           </div>
 
           <div className="rounded-xl border border-slate-200 bg-white overflow-hidden dark:border-slate-700 dark:bg-slate-900">
@@ -1438,17 +1531,28 @@ export const DepartmentsCrudView: React.FC<{
                           >
                             <Pencil className="w-3.5 h-3.5" />
                           </button>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setDeleteErr('');
-                              setDeleteTarget(d);
-                            }}
-                            className="rounded-md border border-red-200 p-1.5 text-red-600 hover:bg-red-50 dark:border-red-800/70 dark:text-red-400 dark:hover:bg-red-950/60"
-                            title="Excluir"
-                          >
-                            <Archive className="w-3.5 h-3.5" />
-                          </button>
+                          {d.status === 'INATIVO' ? (
+                            <button
+                              type="button"
+                              onClick={() => void handleRestoreDepartment(d)}
+                              className="rounded-md border border-emerald-200 p-1.5 text-emerald-700 hover:bg-emerald-50 dark:border-emerald-800/70 dark:text-emerald-300 dark:hover:bg-emerald-950/60"
+                              title="Restaurar departamento"
+                            >
+                              <RotateCcw className="w-3.5 h-3.5" />
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setDeleteErr('');
+                                setDeleteTarget(d);
+                              }}
+                              className="rounded-md border border-amber-200 p-1.5 text-amber-700 hover:bg-amber-50 dark:border-amber-800/70 dark:text-amber-300 dark:hover:bg-amber-950/60"
+                              title="Arquivar departamento"
+                            >
+                              <Archive className="w-3.5 h-3.5" />
+                            </button>
+                          )}
                         </div>
                       </td>
                     </tr>

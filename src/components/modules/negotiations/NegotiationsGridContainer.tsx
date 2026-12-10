@@ -12,7 +12,11 @@ import {
 } from 'lucide-react';
 import { formatBRL, formatDateBR } from '../../../lib/api.ts';
 import type { BankItem, CollaboratorItem, Negotiation } from '../../../types.ts';
-import { EntityAuditAction } from '../cadastros/CadastrosShared.tsx';
+import {
+  ArchivedFilterToggle,
+  ArchiveFilterMode,
+  EntityAuditAction,
+} from '../cadastros/CadastrosShared.tsx';
 import { NEGOTIATION_STATUS_CONFIG } from './types.ts';
 
 export type NegotiationSortField =
@@ -59,6 +63,9 @@ interface NegotiationsGridContainerProps {
   onOpenClientModal: (neg: Negotiation) => void;
   onRequestDelete: (neg: Negotiation) => void;
   onRestore: (neg: Negotiation) => void;
+  archiveFilter: ArchiveFilterMode;
+  onArchiveFilterChange: (val: ArchiveFilterMode) => void;
+  archivedCount: number;
 }
 
 export const NegotiationsGridContainer: React.FC<NegotiationsGridContainerProps> = ({
@@ -86,6 +93,9 @@ export const NegotiationsGridContainer: React.FC<NegotiationsGridContainerProps>
   onOpenClientModal,
   onRequestDelete,
   onRestore,
+  archiveFilter,
+  onArchiveFilterChange,
+  archivedCount,
 }) => {
   const hasActiveFilter =
     Boolean(searchTerm) ||
@@ -111,14 +121,21 @@ export const NegotiationsGridContainer: React.FC<NegotiationsGridContainerProps>
           {showSummaryAndFilters ? 'Ocultar Resumo e Filtros' : 'Exibir Resumo e Filtros'}
         </button>
 
-        <button
-          type="button"
-          onClick={onNewNegotiation}
-          className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-700 transition-colors whitespace-nowrap"
-        >
-          <Plus className="w-4 h-4" />
-          Nova Negociação
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <ArchivedFilterToggle
+            value={archiveFilter}
+            onChange={onArchiveFilterChange}
+            archivedCount={archivedCount}
+          />
+          <button
+            type="button"
+            onClick={onNewNegotiation}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-700 transition-colors whitespace-nowrap"
+          >
+            <Plus className="w-4 h-4" />
+            Nova Negociação
+          </button>
+        </div>
       </div>
 
       {/* Collapsible KPI Strip & Filters */}

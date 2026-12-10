@@ -230,6 +230,41 @@ export function registerTrainingDocsRoutes(app: Express) {
     }
   });
 
+  app.post('/api/docs/modules/:id/restore', requireAuth, requireAdmin, async (req: AuthRequest, res) => {
+    try {
+      const id = parsePositiveIntId(req.params.id);
+      if (!id) return res.status(400).json({ error: 'ID inválido.' });
+
+      const existingRows = await db.select().from(systemModuleDocs).where(eq(systemModuleDocs.id, id)).limit(1);
+      const existing = existingRows[0];
+      if (!existing) return res.status(404).json({ error: 'Módulo não encontrado.' });
+
+      const [restored] = await db
+        .update(systemModuleDocs)
+        .set({ active: true })
+        .where(eq(systemModuleDocs.id, id))
+        .returning();
+      await db.insert(auditLogs).values({
+        userId: req.authUser!.id,
+        userName: req.authUser!.name,
+        action: 'RESTAURAR_DOC_MODULO',
+        entityType: 'system_module_docs',
+        entityId: String(id),
+        details: {
+          moduleKey: existing.moduleKey,
+          title: existing.title,
+          changes: [{ field: 'Status', from: 'Arquivado', to: 'Ativo' }],
+        },
+        unitId: req.activeUnitId,
+      });
+
+      res.json({ ok: true, doc: restored });
+    } catch (error) {
+      console.error('POST /api/docs/modules/:id/restore error:', error);
+      res.status(500).json({ error: 'Erro ao restaurar documentação de módulo.' });
+    }
+  });
+
   // ---------------------------------------------------------------------------
   // BASE DE CONHECIMENTO IVI (DOCUMENTAÇÃO, APRENDIZADO E PROSPECÇÃO — CRUD ADMIN)
   // ---------------------------------------------------------------------------
@@ -399,6 +434,45 @@ export function registerTrainingDocsRoutes(app: Express) {
     } catch (error) {
       console.error('DELETE /api/ivi/knowledge/:id error:', error);
       res.status(500).json({ error: 'Erro ao excluir item da base da Ivi.' });
+    }
+  });
+
+  app.post('/api/ivi/knowledge/:id/restore', requireAuth, requireAdmin, async (req: AuthRequest, res) => {
+    try {
+      const id = parsePositiveIntId(req.params.id);
+      if (!id) return res.status(400).json({ error: 'ID inválido.' });
+
+      const existingRows = await db
+        .select()
+        .from(iviKnowledgeArticles)
+        .where(eq(iviKnowledgeArticles.id, id))
+        .limit(1);
+      const existing = existingRows[0];
+      if (!existing) return res.status(404).json({ error: 'Artigo não encontrado.' });
+
+      const [restored] = await db
+        .update(iviKnowledgeArticles)
+        .set({ active: true, updatedAt: new Date() })
+        .where(eq(iviKnowledgeArticles.id, id))
+        .returning();
+      await db.insert(auditLogs).values({
+        userId: req.authUser!.id,
+        userName: req.authUser!.name,
+        action: 'RESTAURAR_KB_IVI',
+        entityType: 'ivi_knowledge_articles',
+        entityId: String(id),
+        details: {
+          scope: existing.scope,
+          questionPattern: existing.questionPattern,
+          changes: [{ field: 'Status', from: 'Arquivado', to: 'Ativo' }],
+        },
+        unitId: req.activeUnitId,
+      });
+
+      res.json({ ok: true, article: restored });
+    } catch (error) {
+      console.error('POST /api/ivi/knowledge/:id/restore error:', error);
+      res.status(500).json({ error: 'Erro ao restaurar item da base da Ivi.' });
     }
   });
 

@@ -35,6 +35,7 @@ import {
   PanelTopOpen,
   Plus,
   Printer,
+  RotateCcw,
   Redo2,
   Save,
   Scissors,
@@ -69,7 +70,13 @@ import {
   subscribePortalBranding,
 } from '../../../lib/portalBrandingCache.ts';
 import type { FormTemplateItem, PortalBrandingConfig } from '../../../types.ts';
-import { ConfirmArchiveModal, EntityAuditAction } from '../cadastros/CadastrosShared.tsx';
+import {
+  ArchivedFilterToggle,
+  ArchiveFilterMode,
+  ConfirmArchiveModal,
+  EntityAuditAction,
+  matchesArchiveFilter,
+} from '../cadastros/CadastrosShared.tsx';
 
 type ActiveZone = 'header' | 'body' | 'footer';
 type SidebarTab = 'variables' | 'routines';
@@ -193,6 +200,7 @@ export const FormTemplatesManagerContainer: React.FC<FormTemplatesManagerContain
 
   // Delete confirm modal
   const [deleteTarget, setDeleteTarget] = useState<FormTemplateItem | null>(null);
+  const [tplArchiveFilter, setTplArchiveFilter] = useState<ArchiveFilterMode>('active');
   const [deleting, setDeleting] = useState(false);
 
   // Selected template & modal presentation options
@@ -2158,6 +2166,16 @@ export const FormTemplatesManagerContainer: React.FC<FormTemplatesManagerContain
 
       {/* List Table */}
       <div className="rounded-xl border border-slate-200 bg-white overflow-hidden dark:border-slate-700 dark:bg-slate-900">
+        <div className="px-4 py-2.5 border-b border-slate-200 flex items-center justify-between dark:border-slate-700">
+          <span className="text-xs font-semibold text-slate-700 dark:text-slate-200">
+            Modelos A4 ({items.filter((tpl) => matchesArchiveFilter(tpl.isActive === false, tplArchiveFilter)).length})
+          </span>
+          <ArchivedFilterToggle
+            value={tplArchiveFilter}
+            onChange={setTplArchiveFilter}
+            archivedCount={items.filter((tpl) => tpl.isActive === false).length}
+          />
+        </div>
         {loading && items.length === 0 ? (
           <div className="p-8 text-center text-xs text-slate-500 dark:text-slate-400">
             Carregando modelos de documentos A4...
@@ -2195,7 +2213,9 @@ export const FormTemplatesManagerContainer: React.FC<FormTemplatesManagerContain
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                  {items.map((tpl) => {
+                  {items
+                    .filter((tpl) => matchesArchiveFilter(tpl.isActive === false, tplArchiveFilter))
+                    .map((tpl) => {
                     const linked = Array.isArray(tpl.menuIds) ? tpl.menuIds : [];
                     const isSelected = selectedTemplateId === tpl.id;
                     return (
@@ -2298,15 +2318,28 @@ export const FormTemplatesManagerContainer: React.FC<FormTemplatesManagerContain
                             >
                               <Copy className="w-4 h-4" />
                             </button>
-                            <button
-                              type="button"
-                              disabled={tpl.isActive === false}
-                              onClick={() => setDeleteTarget(tpl)}
-                              title="Arquivar"
-                              className="rounded-lg p-1.5 text-amber-700 hover:bg-amber-50 hover:text-amber-800 disabled:opacity-40 dark:text-amber-300 dark:hover:bg-amber-950/60"
-                            >
-                              <Archive className="w-4 h-4" />
-                            </button>
+                            {tpl.isActive === false ? (
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  await apiFetch(`/api/form-templates/${tpl.id}/restore`, { method: 'POST' });
+                                  await loadList(search);
+                                }}
+                                title="Restaurar modelo"
+                                className="rounded-lg p-1.5 text-emerald-700 hover:bg-emerald-50 hover:text-emerald-800 dark:text-emerald-300 dark:hover:bg-emerald-950/60"
+                              >
+                                <RotateCcw className="w-4 h-4" />
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => setDeleteTarget(tpl)}
+                                title="Arquivar"
+                                className="rounded-lg p-1.5 text-amber-700 hover:bg-amber-50 hover:text-amber-800 dark:text-amber-300 dark:hover:bg-amber-950/60"
+                              >
+                                <Archive className="w-4 h-4" />
+                              </button>
+                            )}
                             <EntityAuditAction entityType="form_templates" entityId={tpl.id} title={tpl.name} />
                           </div>
                         </td>
@@ -2319,7 +2352,9 @@ export const FormTemplatesManagerContainer: React.FC<FormTemplatesManagerContain
 
             {/* Mobile Cards */}
             <div className="md:hidden divide-y divide-slate-200 dark:divide-slate-700">
-              {items.map((tpl) => (
+              {items
+                .filter((tpl) => matchesArchiveFilter(tpl.isActive === false, tplArchiveFilter))
+                .map((tpl) => (
                 <div
                   key={tpl.id}
                   onClick={() => setSelectedTemplateId(tpl.id)}
@@ -2353,9 +2388,22 @@ export const FormTemplatesManagerContainer: React.FC<FormTemplatesManagerContain
                     <button type="button" onClick={() => void handleDuplicate(tpl)} className="rounded border border-slate-200 px-2.5 py-1 text-[11px] font-semibold text-slate-700 dark:border-slate-700 dark:text-slate-200">
                       Duplicar
                     </button>
-                    <button type="button" disabled={tpl.isActive === false} onClick={() => setDeleteTarget(tpl)} className="rounded border border-amber-200 px-2.5 py-1 text-[11px] font-semibold text-amber-800 disabled:opacity-40 dark:border-amber-800/70 dark:text-amber-300">
-                      Arquivar
-                    </button>
+                    {tpl.isActive === false ? (
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          await apiFetch(`/api/form-templates/${tpl.id}/restore`, { method: 'POST' });
+                          await loadList(search);
+                        }}
+                        className="rounded border border-emerald-200 px-2.5 py-1 text-[11px] font-semibold text-emerald-700 dark:border-emerald-800/70 dark:text-emerald-300"
+                      >
+                        Restaurar
+                      </button>
+                    ) : (
+                      <button type="button" onClick={() => setDeleteTarget(tpl)} className="rounded border border-amber-200 px-2.5 py-1 text-[11px] font-semibold text-amber-800 dark:border-amber-800/70 dark:text-amber-300">
+                        Arquivar
+                      </button>
+                    )}
                     <EntityAuditAction entityType="form_templates" entityId={tpl.id} title={tpl.name} />
                   </div>
                 </div>

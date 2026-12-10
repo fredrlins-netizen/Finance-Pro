@@ -565,4 +565,31 @@ export function registerBackupRoutes(
       res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao arquivar agendamento.') });
     }
   });
+
+  app.post('/api/admin/backup/schedules/:id/restore', requireAuth, requireAdmin, async (req: AuthRequest, res) => {
+    try {
+      const id = parsePositiveIntId(req.params.id);
+      if (!id) return res.status(400).json({ error: 'ID de agendamento inválido.' });
+      const [restored] = await db
+        .update(backupSchedules)
+        .set({ active: true, updatedAt: new Date() })
+        .where(eq(backupSchedules.id, id))
+        .returning();
+      if (!restored) return res.status(404).json({ error: 'Agendamento não localizado.' });
+      await db.insert(auditLogs).values({
+        userId: req.authUser!.id,
+        userName: req.authUser!.name,
+        action: 'BACKUP_SCHEDULE_RESTORED',
+        entityType: 'backup_schedule',
+        entityId: String(id),
+        details: {
+          name: restored.name,
+          changes: [{ field: 'Status', from: 'Arquivado', to: 'Ativo' }],
+        },
+      });
+      res.json({ ok: true, schedule: restored });
+    } catch (error) {
+      res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao restaurar agendamento.') });
+    }
+  });
 }

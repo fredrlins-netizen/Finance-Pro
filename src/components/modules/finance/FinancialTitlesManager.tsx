@@ -61,6 +61,11 @@ import {
   ApiBankSettlementModal,
   EmitReissueBoletoModal,
 } from './SantanderReceivablesActionsModals.tsx';
+import {
+  ArchivedFilterToggle,
+  ArchiveFilterMode,
+  matchesArchiveFilter,
+} from '../cadastros/CadastrosShared.tsx';
 
 interface FinancialTitlesManagerProps {
   scope: 'RECEBER' | 'PAGAR';
@@ -175,6 +180,7 @@ export const FinancialTitlesManager: React.FC<FinancialTitlesManagerProps> = ({
 
   // Filters & Columns
   const [quickTab, setQuickTab] = useState<QuickTab>('open');
+  const [archiveFilter, setArchiveFilter] = useState<ArchiveFilterMode>('active');
   const [overdueBracket, setOverdueBracket] = useState<OverdueBracket>(null);
   const [searchInput, setSearchInput] = useState('');
   const [debouncedSearch, setDebouncedSearch] = useState('');
@@ -436,31 +442,41 @@ export const FinancialTitlesManager: React.FC<FinancialTitlesManagerProps> = ({
     return s;
   }, [titles]);
 
+  const archivedTitlesCount = useMemo(
+    () => titles.filter((t) => Boolean(t.archivedAt)).length,
+    [titles]
+  );
+
   // Filtered list
   const filteredTitles = useMemo(() => {
     return titles.filter((t) => {
+      const isArchived = Boolean(t.archivedAt);
+      if (!matchesArchiveFilter(isArchived, archiveFilter)) return false;
+
       const st = normStatusUpper(t.status);
       const overdue = getDaysOverdue(t);
 
       // Overdue card bracket filter overrides quickTab when active
-      if (overdueBracket) {
-        if (overdue <= 0) return false;
-        if (overdueBracket === '1-5' && overdue > 5) return false;
-        if (overdueBracket === '6-30' && (overdue < 6 || overdue > 30)) return false;
-        if (overdueBracket === '31-60' && (overdue < 31 || overdue > 60)) return false;
-        if (overdueBracket === '61-90' && (overdue < 61 || overdue > 90)) return false;
-        if (overdueBracket === '90+' && overdue <= 90) return false;
-      } else if (exactStatusFilter !== 'ALL') {
-        if (st !== exactStatusFilter) return false;
-      } else {
-        if (quickTab === 'open') {
-          if (['PAGO', 'CANCELADO', 'AGRUPADO', 'DEVOLUCAO_VINCULADA'].includes(st)) return false;
-        } else if (quickTab === 'overdue') {
+      if (archiveFilter !== 'archived') {
+        if (overdueBracket) {
           if (overdue <= 0) return false;
-        } else if (quickTab === 'partial') {
-          if (st !== 'PARCIAL') return false;
-        } else if (quickTab === 'settled') {
-          if (st !== 'PAGO') return false;
+          if (overdueBracket === '1-5' && overdue > 5) return false;
+          if (overdueBracket === '6-30' && (overdue < 6 || overdue > 30)) return false;
+          if (overdueBracket === '31-60' && (overdue < 31 || overdue > 60)) return false;
+          if (overdueBracket === '61-90' && (overdue < 61 || overdue > 90)) return false;
+          if (overdueBracket === '90+' && overdue <= 90) return false;
+        } else if (exactStatusFilter !== 'ALL') {
+          if (st !== exactStatusFilter) return false;
+        } else {
+          if (quickTab === 'open') {
+            if (['PAGO', 'CANCELADO', 'AGRUPADO', 'DEVOLUCAO_VINCULADA'].includes(st)) return false;
+          } else if (quickTab === 'overdue') {
+            if (overdue <= 0) return false;
+          } else if (quickTab === 'partial') {
+            if (st !== 'PARCIAL') return false;
+          } else if (quickTab === 'settled') {
+            if (st !== 'PAGO') return false;
+          }
         }
       }
 
@@ -499,6 +515,7 @@ export const FinancialTitlesManager: React.FC<FinancialTitlesManagerProps> = ({
     });
   }, [
     titles,
+    archiveFilter,
     overdueBracket,
     exactStatusFilter,
     quickTab,
@@ -1009,6 +1026,14 @@ export const FinancialTitlesManager: React.FC<FinancialTitlesManagerProps> = ({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            <ArchivedFilterToggle
+              value={archiveFilter}
+              onChange={(next) => {
+                setArchiveFilter(next);
+                setPage(1);
+              }}
+              archivedCount={archivedTitlesCount}
+            />
             {/* Column visibility popover */}
             <div className="relative">
               <button

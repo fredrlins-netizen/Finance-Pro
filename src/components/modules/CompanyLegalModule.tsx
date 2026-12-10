@@ -179,13 +179,30 @@ export const CompanyLegalModule: React.FC<CompanyLegalModuleProps> = ({
 
   const handleDeleteProcess = async (proc: CompanyLegalProcess) => {
     await apiFetch(`/api/company-legal/processes/${proc.id}`, { method: 'DELETE' });
-    setProcesses((prev) => prev.filter((p) => p.id !== proc.id));
-    setDashboardProcesses((prev) => prev.filter((p) => p.id !== proc.id));
+    setProcesses((prev) =>
+      prev.map((p) => (p.id === proc.id ? { ...p, status: 'ARQUIVADO' } : p))
+    );
+    setDashboardProcesses((prev) =>
+      prev.map((p) => (p.id === proc.id ? { ...p, status: 'ARQUIVADO' } : p))
+    );
     if (selectedProcess?.id === proc.id) {
-      setSelectedProcess(null);
-      setProcessViewMode('LIST');
+      setSelectedProcess({ ...selectedProcess, status: 'ARQUIVADO' });
     }
-    showToast(`Processo ${proc.processNumber} excluído.`);
+    showToast(`Processo ${proc.processNumber} arquivado.`);
+  };
+
+  const handleRestoreProcess = async (proc: CompanyLegalProcess) => {
+    await apiFetch(`/api/company-legal/processes/${proc.id}/restore`, { method: 'POST' });
+    setProcesses((prev) =>
+      prev.map((p) => (p.id === proc.id ? { ...p, status: 'EM_ANDAMENTO' } : p))
+    );
+    setDashboardProcesses((prev) =>
+      prev.map((p) => (p.id === proc.id ? { ...p, status: 'EM_ANDAMENTO' } : p))
+    );
+    if (selectedProcess?.id === proc.id) {
+      setSelectedProcess({ ...selectedProcess, status: 'EM_ANDAMENTO' });
+    }
+    showToast(`Processo ${proc.processNumber} restaurado.`);
   };
 
   return (
@@ -299,6 +316,7 @@ export const CompanyLegalModule: React.FC<CompanyLegalModuleProps> = ({
               }}
               onDuplicate={handleDuplicateProcess}
               onDelete={handleDeleteProcess}
+              onRestore={handleRestoreProcess}
               onToast={showToast}
             />
           )}

@@ -53,7 +53,14 @@ import {
   listDriveFolders,
   uploadBackupToGoogleDrive,
 } from '../../../lib/googleDriveClient.ts';
-import { ConfirmArchiveModal, ConfirmDeleteModal, EntityAuditAction } from '../cadastros/CadastrosShared.tsx';
+import {
+  ArchivedFilterToggle,
+  ArchiveFilterMode,
+  ConfirmArchiveModal,
+  ConfirmDeleteModal,
+  EntityAuditAction,
+  matchesArchiveFilter,
+} from '../cadastros/CadastrosShared.tsx';
 
 interface BackupScheduleItem {
   id: number;
@@ -219,6 +226,7 @@ export const ConfigBackupRestoreView: React.FC<ConfigBackupRestoreViewProps> = (
   const [schedSaving, setSchedSaving] = useState(false);
   const [schedErr, setSchedErr] = useState('');
   const [deleteSchedTarget, setDeleteSchedTarget] = useState<BackupScheduleItem | null>(null);
+  const [schedArchiveFilter, setSchedArchiveFilter] = useState<ArchiveFilterMode>('active');
   const [runningSchedId, setRunningSchedId] = useState<number | null>(null);
   const [syncingExecutionId, setSyncingExecutionId] = useState<number | null>(null);
 
@@ -1195,14 +1203,21 @@ export const ConfigBackupRestoreView: React.FC<ConfigBackupRestoreViewProps> = (
               Programe dias da semana e horários (fuso Brasília · BRT) para execução automática do backup integral da base, usuários e grupos.
             </p>
           </div>
-          <button
-            type="button"
-            onClick={openNewSchedule}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3.5 py-2 font-semibold text-white hover:bg-slate-800 whitespace-nowrap shrink-0 dark:bg-emerald-600 dark:hover:bg-emerald-500"
-          >
-            <Plus className="w-3.5 h-3.5" />
-            Novo Agendamento Automático
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <ArchivedFilterToggle
+              value={schedArchiveFilter}
+              onChange={setSchedArchiveFilter}
+              archivedCount={schedules.filter((s) => !s.active).length}
+            />
+            <button
+              type="button"
+              onClick={openNewSchedule}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3.5 py-2 font-semibold text-white hover:bg-slate-800 whitespace-nowrap shrink-0 dark:bg-emerald-600 dark:hover:bg-emerald-500"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              Novo Agendamento Automático
+            </button>
+          </div>
         </div>
 
         <div className="overflow-x-auto">
@@ -1220,14 +1235,16 @@ export const ConfigBackupRestoreView: React.FC<ConfigBackupRestoreViewProps> = (
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-              {schedules.length === 0 ? (
+              {schedules.filter((s) => matchesArchiveFilter(!s.active, schedArchiveFilter)).length === 0 ? (
                 <tr>
                   <td colSpan={8} className="px-4 py-8 text-center text-slate-500 dark:text-slate-400">
-                    Nenhum agendamento automático cadastrado. Clique em &ldquo;Novo Agendamento Automático&rdquo; para programar dias e horários.
+                    Nenhum agendamento automático encontrado para este filtro.
                   </td>
                 </tr>
               ) : (
-                schedules.map((s) => (
+                schedules
+                  .filter((s) => matchesArchiveFilter(!s.active, schedArchiveFilter))
+                  .map((s) => (
                   <tr key={s.id} className="hover:bg-slate-50/80 dark:hover:bg-slate-800/40">
                     <td className="px-4 py-2.5">
                       <div className="font-semibold text-slate-900 dark:text-slate-100">{s.name}</div>
@@ -1321,15 +1338,29 @@ export const ConfigBackupRestoreView: React.FC<ConfigBackupRestoreViewProps> = (
                           <Edit3 className="w-3.5 h-3.5" />
                         </button>
                         <EntityAuditAction entityType="backup_schedules" entityId={s.id} title={s.name} />
-                        <button
-                          type="button"
-                          disabled={!s.active}
-                          onClick={() => setDeleteSchedTarget(s)}
-                          title="Arquivar agendamento"
-                          className="rounded-md p-1.5 text-amber-700 hover:bg-amber-50 disabled:opacity-40 dark:text-amber-300 dark:hover:bg-amber-950/60"
-                        >
-                          <Archive className="w-3.5 h-3.5" />
-                        </button>
+                        {!s.active ? (
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              await apiFetch(`/api/admin/backup/schedules/${s.id}/restore`, { method: 'POST' });
+                              onToast(`Agendamento "${s.name}" restaurado.`);
+                              await loadOverview();
+                            }}
+                            title="Restaurar agendamento"
+                            className="rounded-md p-1.5 text-emerald-700 hover:bg-emerald-50 dark:text-emerald-300 dark:hover:bg-emerald-950/60"
+                          >
+                            <RotateCcw className="w-3.5 h-3.5" />
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => setDeleteSchedTarget(s)}
+                            title="Arquivar agendamento"
+                            className="rounded-md p-1.5 text-amber-700 hover:bg-amber-50 dark:text-amber-300 dark:hover:bg-amber-950/60"
+                          >
+                            <Archive className="w-3.5 h-3.5" />
+                          </button>
+                        )}
                       </div>
                     </td>
                   </tr>

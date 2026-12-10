@@ -375,6 +375,63 @@ export const EntityAuditAction: React.FC<{
   );
 };
 
+export type ArchiveFilterMode = 'active' | 'archived' | 'all';
+
+export function matchesArchiveFilter(isArchived: boolean, mode: ArchiveFilterMode): boolean {
+  if (mode === 'all') return true;
+  if (mode === 'archived') return isArchived;
+  return !isArchived;
+}
+
+export const ArchivedFilterToggle: React.FC<{
+  value: ArchiveFilterMode;
+  onChange: (next: ArchiveFilterMode) => void;
+  archivedCount: number;
+  activeCount?: number;
+  className?: string;
+}> = ({ value, onChange, archivedCount, activeCount, className }) => (
+  <div
+    role="group"
+    aria-label="Filtrar registros arquivados"
+    className={`inline-flex items-center rounded-lg border border-slate-200 bg-slate-50 p-0.5 text-[11px] font-semibold dark:border-slate-700 dark:bg-slate-800/70 ${className || ''}`}
+  >
+    <button
+      type="button"
+      onClick={() => onChange('active')}
+      className={`rounded-md px-2.5 py-1 transition-colors ${
+        value === 'active'
+          ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-slate-100'
+          : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
+      }`}
+    >
+      Ativos{typeof activeCount === 'number' ? ` (${activeCount})` : ''}
+    </button>
+    <button
+      type="button"
+      onClick={() => onChange('archived')}
+      className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 transition-colors ${
+        value === 'archived'
+          ? 'bg-amber-600 text-white shadow-xs'
+          : 'text-amber-700 hover:text-amber-900 dark:text-amber-300 dark:hover:text-amber-200'
+      }`}
+    >
+      <Archive className="w-3 h-3" />
+      Arquivados ({archivedCount})
+    </button>
+    <button
+      type="button"
+      onClick={() => onChange('all')}
+      className={`rounded-md px-2.5 py-1 transition-colors ${
+        value === 'all'
+          ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-slate-100'
+          : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
+      }`}
+    >
+      Todos
+    </button>
+  </div>
+);
+
 export const ConfirmArchiveModal: React.FC<{
   open: boolean;
   title: string;
