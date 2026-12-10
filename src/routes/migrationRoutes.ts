@@ -529,7 +529,7 @@ export function registerMigrationRoutes(
         incScanned++;
         incBytes += Number(f.sizeBytes || 0);
         const safeName = sanitizeFileName(f.fileName);
-        // Pastas com mais de 250 caracteres são encurtadas para 249 (corte da direita para a esquerda).
+        // Pastas com mais de 260 caracteres são encurtadas para 258 (corte da direita para a esquerda).
         f.unitFolderName = limitFolderName(String(f.unitFolderName || ''));
         if (typeof f.contractFolderName === 'string') f.contractFolderName = limitFolderName(f.contractFolderName);
 

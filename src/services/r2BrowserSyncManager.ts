@@ -931,7 +931,7 @@ export async function startBrowserFolderSync(params: StartBrowserFolderSyncParam
 
           if (pathSegmentsFromUnit.length === 0) pathSegmentsFromUnit = [f.name];
 
-          // Pastas com mais de 250 caracteres viram 249 (corte da direita para a esquerda) antes do envio ao R2.
+          // Pastas com mais de 260 caracteres viram 258 (corte da direita para a esquerda) antes do envio ao R2.
           unitFolderName = limitFolderName(unitFolderName);
           pathSegmentsFromUnit = limitFolderSegments(pathSegmentsFromUnit);
 
