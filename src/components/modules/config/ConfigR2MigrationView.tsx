@@ -27,14 +27,18 @@ import { apiFetch, getActiveUnitHeader, getAuthToken, parseJsonResponse } from '
 import {
   BrowserDirectoryEntry,
   cancelBrowserFolderSync,
+  clearSessionCheckpoint,
   detectUnitTailFolder,
   dismissR2SyncBanner,
   getR2SyncSnapshot,
   inspectDirectoryHandleRoot,
+  listSessionCheckpoints,
   LookupTargetUnit,
   matchUnitFromFolderName,
   MigrationBatchSummary as MigrationBatch,
+  MigrationIssueEntry,
   ProcessingFileStage,
+  R2SessionCheckpoint,
   sanitizeWindowsPath,
   setR2ExternalBatchActive,
   startBrowserFolderSync,
@@ -226,6 +230,43 @@ export const ConfigR2MigrationView: React.FC<ConfigR2MigrationViewProps> = ({ ws
   const [pendingFolderPick, setPendingFolderPick] = useState<PendingFolderPick | null>(null);
   const browserSync = useSyncExternalStore(subscribeR2Sync, getR2SyncSnapshot);
 
+  // Abas internas (Envio Sequencial vs. Avaliação de Falhas & Ignorados) + Checkpoints de Ponto de Parada
+  const [activeViewTab, setActiveViewTab] = useState<'upload' | 'issues'>('upload');
+  const [issueFilter, setIssueFilter] = useState<'all' | 'failed' | 'ignored' | 'unmatched'>('all');
+  const [savedCheckpoints, setSavedCheckpoints] = useState<R2SessionCheckpoint[]>([]);
+  const [serverIssueItems, setServerIssueItems] = useState<MigrationItem[]>([]);
+  const [serverIssuesLoading, setServerIssuesLoading] = useState(false);
+
+  const refreshSavedCheckpoints = useCallback(async () => {
+    const list = await listSessionCheckpoints();
+    setSavedCheckpoints(list);
+  }, []);
+
+  const loadServerIssueItems = useCallback(async () => {
+    if (!selectedBatchId) {
+      setServerIssueItems([]);
+      return;
+    }
+    setServerIssuesLoading(true);
+    try {
+      const [failedRes, blockedRes, unmatchedRes] = await Promise.all([
+        apiFetch<{ items: MigrationItem[] }>(`/api/migration/batches/${selectedBatchId}/items?filter=failed&limit=250`),
+        apiFetch<{ items: MigrationItem[] }>(`/api/migration/batches/${selectedBatchId}/items?filter=blocked&limit=250`),
+        apiFetch<{ items: MigrationItem[] }>(`/api/migration/batches/${selectedBatchId}/items?filter=unmatched&limit=250`),
+      ]);
+      const combined = [
+        ...(failedRes.items || []),
+        ...(blockedRes.items || []),
+        ...(unmatchedRes.items || []),
+      ];
+      setServerIssueItems(combined);
+    } catch {
+      // non-fatal
+    } finally {
+      setServerIssuesLoading(false);
+    }
+  }, [selectedBatchId]);
+
   // Full Purge of R2 Bucket & Folders
   const [purgeModalOpen, setPurgeModalOpen] = useState(false);
   const [purgeConfirmText, setPurgeConfirmText] = useState('');
@@ -308,11 +349,25 @@ export const ConfigR2MigrationView: React.FC<ConfigR2MigrationViewProps> = ({ ws
 
   useEffect(() => {
     loadBatchesAndTargets(false);
-  }, [loadBatchesAndTargets, wsTick]);
+    void refreshSavedCheckpoints();
+  }, [loadBatchesAndTargets, refreshSavedCheckpoints, wsTick]);
 
   useEffect(() => {
     loadItems(false);
   }, [loadItems, wsTick]);
+
+  useEffect(() => {
+    if (activeViewTab === 'issues') {
+      void loadServerIssueItems();
+    }
+  }, [activeViewTab, loadServerIssueItems, wsTick]);
+
+  useEffect(() => {
+    if (!browserSync?.running) {
+      void refreshSavedCheckpoints();
+      if (activeViewTab === 'issues') void loadServerIssueItems();
+    }
+  }, [browserSync?.running, activeViewTab, refreshSavedCheckpoints, loadServerIssueItems]);
 
   const selectedBatch = batches.find((b) => b.id === selectedBatchId) || null;
   const isAiStudioProxyHost =
@@ -841,6 +896,122 @@ export const ConfigR2MigrationView: React.FC<ConfigR2MigrationViewProps> = ({ ws
 
   const batchStatusInfo = selectedBatch ? getBatchHumanStatus(selectedBatch.status) : null;
 
+  const activeCheckpoint = useMemo(() => {
+    if (selectedBatchId) {
+      return savedCheckpoints.find((c) => c.batchId === selectedBatchId && c.status !== 'completed') || null;
+    }
+    return savedCheckpoints.find((c) => c.status !== 'completed') || null;
+  }, [savedCheckpoints, selectedBatchId]);
+
+  const mergedIssues = useMemo(() => {
+    const byKey = new Map<
+      string,
+      {
+        key: string;
+        category: 'failed' | 'blocked' | 'unmatched' | 'skipped_root';
+        folderPath: string;
+        fileName: string;
+        relativePath: string;
+        sizeBytes: number;
+        reason: string;
+        serverItem?: MigrationItem;
+      }
+    >();
+
+    for (const live of browserSync?.issues || []) {
+      byKey.set(`${live.category}:${live.relativePath}`, {
+        key: `${live.category}:${live.relativePath}`,
+        category: live.category,
+        folderPath: live.folderPath,
+        fileName: live.fileName,
+        relativePath: live.relativePath,
+        sizeBytes: live.sizeBytes,
+        reason: live.reason,
+      });
+    }
+
+    for (const it of serverIssueItems) {
+      const cat: 'failed' | 'blocked' | 'unmatched' =
+        it.status === 'failed' ? 'failed' : it.status === 'blocked' ? 'blocked' : 'unmatched';
+      const rel = it.legacySourcePath || `${it.unitFolderName}/${it.relativeSubpath || it.fileName}`;
+      const k = `${cat}:${rel}`;
+      if (!byKey.has(k)) {
+        byKey.set(k, {
+          key: k,
+          category: cat,
+          folderPath: it.unitFolderPath || it.contractFolderName || it.unitFolderName || '(raiz)',
+          fileName: it.fileName,
+          relativePath: rel,
+          sizeBytes: Number(it.sizeBytes || 0),
+          reason:
+            it.errorMessage ||
+            (cat === 'blocked'
+              ? 'Extensão bloqueada/ignorada pela política do cofre R2.'
+              : cat === 'unmatched'
+              ? 'Unidade ou contrato não identificado automaticamente.'
+              : 'Falha durante o envio.'),
+          serverItem: it,
+        });
+      }
+    }
+
+    return Array.from(byKey.values());
+  }, [browserSync?.issues, serverIssueItems]);
+
+  const filteredIssues = useMemo(() => {
+    return mergedIssues.filter((item) => {
+      if (issueFilter === 'all') return true;
+      if (issueFilter === 'failed') return item.category === 'failed';
+      if (issueFilter === 'ignored') return item.category === 'blocked' || item.category === 'skipped_root';
+      return item.category === 'unmatched';
+    });
+  }, [mergedIssues, issueFilter]);
+
+  const totalIssuesBadge = Math.max(
+    mergedIssues.length,
+    (browserSync?.failed || 0) +
+      (browserSync?.blocked || 0) +
+      (browserSync?.skippedRootFiles || 0) +
+      (browserSync?.unmatched || 0),
+    selectedBatch
+      ? Number(selectedBatch.failedCount || 0) +
+          Number(selectedBatch.blockedCount || 0) +
+          Number(selectedBatch.unmatchedCount || 0)
+      : 0
+  );
+
+  const handleExportIssuesCsv = () => {
+    if (filteredIssues.length === 0) {
+      onToast('Não há falhas ou ignorados para exportar.');
+      return;
+    }
+    const esc = (v: unknown) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+    const header = ['Categoria', 'Pasta/Subpasta', 'Arquivo', 'Caminho Relativo', 'Tamanho (bytes)', 'Motivo'];
+    const rows = filteredIssues.map((it) => [
+      it.category === 'failed'
+        ? 'Falha'
+        : it.category === 'blocked'
+        ? 'Ignorado (Extensão)'
+        : it.category === 'skipped_root'
+        ? 'Ignorado (Raiz)'
+        : 'Sem Contrato',
+      it.folderPath,
+      it.fileName,
+      it.relativePath,
+      it.sizeBytes,
+      it.reason,
+    ]);
+    const csv = '\uFEFF' + [header, ...rows].map((r) => r.map(esc).join(';')).join('\n');
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `falhas-ignorados-r2-${selectedBatch?.batchCode || 'sessao'}.csv`;
+    a.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 10_000);
+    onToast(`Relatório CSV exportado com ${filteredIssues.length} item(ns).`);
+  };
+
   return (
     <div className="space-y-4 text-xs">
       {/* Top 4 Summary Cards */}
@@ -916,6 +1087,233 @@ export const ConfigR2MigrationView: React.FC<ConfigR2MigrationViewProps> = ({ ws
           </div>
         </div>
       </div>
+
+      {/* Navegação em Abas: Envio Sequencial vs. Avaliação de Falhas & Ignorados */}
+      <div className="flex flex-wrap items-center gap-2 border-b border-slate-200 pb-2 dark:border-slate-700">
+        <button
+          type="button"
+          onClick={() => setActiveViewTab('upload')}
+          className={`inline-flex items-center gap-2 rounded-lg px-3.5 py-2 text-xs font-bold transition-colors ${
+            activeViewTab === 'upload'
+              ? 'bg-emerald-700 text-white shadow-xs'
+              : 'border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800'
+          }`}
+        >
+          <CloudUpload className="w-3.5 h-3.5" />
+          Envio Sequencial &amp; Acompanhamento
+        </button>
+        <button
+          type="button"
+          onClick={() => setActiveViewTab('issues')}
+          className={`inline-flex items-center gap-2 rounded-lg px-3.5 py-2 text-xs font-bold transition-colors ${
+            activeViewTab === 'issues'
+              ? 'bg-amber-600 text-white shadow-xs'
+              : 'border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800'
+          }`}
+        >
+          <AlertTriangle className="w-3.5 h-3.5" />
+          Falhas &amp; Ignorados
+          <span
+            className={`rounded-full px-2 py-0.5 font-mono text-[10px] font-bold ${
+              totalIssuesBadge > 0
+                ? activeViewTab === 'issues'
+                  ? 'bg-white/20 text-white'
+                  : 'bg-red-100 text-red-800 dark:bg-red-950 dark:text-red-300'
+                : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300'
+            }`}
+          >
+            {totalIssuesBadge}
+          </span>
+        </button>
+      </div>
+
+      {/* ABA 2: FALHAS E IGNORADOS PARA AVALIAÇÃO */}
+      {activeViewTab === 'issues' && (
+        <div className="rounded-xl border-2 border-amber-400/80 bg-white p-4 space-y-3 dark:border-amber-700 dark:bg-slate-900">
+          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 border-b border-slate-100 pb-3 dark:border-slate-800">
+            <div>
+              <h3 className="font-display text-sm font-bold text-slate-900 dark:text-slate-100 flex items-center gap-2">
+                <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400" />
+                Avaliação de Falhas, Ignorados e Itens Sem Contrato
+              </h3>
+              <p className="text-[11px] text-slate-600 mt-0.5 dark:text-slate-300">
+                Todos os arquivos com erro de envio, extensões ignoradas/bloqueadas ou sem vínculo aparecem reunidos aqui sem interromper a visualização do envio principal.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => void loadServerIssueItems()}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 font-semibold text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                Atualizar Lista
+              </button>
+              <button
+                type="button"
+                onClick={handleExportIssuesCsv}
+                disabled={filteredIssues.length === 0}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-semibold text-slate-800 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+              >
+                <Download className="w-3.5 h-3.5" />
+                Exportar CSV ({filteredIssues.length})
+              </button>
+              {!browserSync?.running && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveViewTab('upload');
+                    void handlePickDirectorySmart();
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-700 px-3.5 py-1.5 font-semibold text-white hover:bg-emerald-800"
+                >
+                  <FolderOpen className="w-3.5 h-3.5" />
+                  Retomar de Onde Parou
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1.5">
+            {(
+              [
+                { id: 'all', label: `Todos (${mergedIssues.length})` },
+                { id: 'failed', label: `Falhas (${mergedIssues.filter((i) => i.category === 'failed').length})` },
+                {
+                  id: 'ignored',
+                  label: `Ignorados (${mergedIssues.filter((i) => i.category === 'blocked' || i.category === 'skipped_root').length})`,
+                },
+                {
+                  id: 'unmatched',
+                  label: `Sem Contrato (${mergedIssues.filter((i) => i.category === 'unmatched').length})`,
+                },
+              ] as const
+            ).map((f) => (
+              <button
+                key={f.id}
+                type="button"
+                onClick={() => setIssueFilter(f.id)}
+                className={`rounded-md border px-2.5 py-1 text-[11px] font-semibold ${
+                  issueFilter === f.id
+                    ? 'border-slate-900 bg-slate-900 text-white dark:border-amber-500 dark:bg-amber-600'
+                    : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-300'
+                }`}
+              >
+                {f.label}
+              </button>
+            ))}
+          </div>
+
+          <div className="overflow-x-auto max-h-[460px] overflow-y-auto rounded-lg border border-slate-200 dark:border-slate-700">
+            <table className="w-full min-w-[780px] text-left text-xs">
+              <thead className="sticky top-0 z-10 bg-slate-100 border-b border-slate-200 text-[11px] font-semibold text-slate-700 dark:bg-slate-800 dark:border-slate-700 dark:text-slate-200">
+                <tr>
+                  <th className="px-3 py-2">Categoria</th>
+                  <th className="px-3 py-2">Pasta / Subpasta</th>
+                  <th className="px-3 py-2">Arquivo</th>
+                  <th className="px-3 py-2">Tamanho</th>
+                  <th className="px-3 py-2">Motivo / Erro</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                {serverIssuesLoading && filteredIssues.length === 0 && (
+                  <tr>
+                    <td colSpan={5} className="px-3 py-6 text-center text-slate-500">
+                      Carregando registros de falhas e ignorados...
+                    </td>
+                  </tr>
+                )}
+                {!serverIssuesLoading && filteredIssues.length === 0 && (
+                  <tr>
+                    <td colSpan={5} className="px-3 py-8 text-center text-emerald-700 font-semibold dark:text-emerald-300">
+                      Nenhuma falha ou arquivo ignorado encontrado nesta sessão.
+                    </td>
+                  </tr>
+                )}
+                {filteredIssues.map((it) => (
+                  <tr key={it.key} className="hover:bg-slate-50 dark:hover:bg-slate-800/60">
+                    <td className="px-3 py-2 whitespace-nowrap">
+                      <span
+                        className={`inline-flex rounded px-2 py-0.5 font-mono text-[10px] font-bold ${
+                          it.category === 'failed'
+                            ? 'bg-red-100 text-red-800 dark:bg-red-950/70 dark:text-red-300'
+                            : it.category === 'unmatched'
+                            ? 'bg-amber-100 text-amber-800 dark:bg-amber-950/70 dark:text-amber-300'
+                            : 'bg-slate-200 text-slate-800 dark:bg-slate-800 dark:text-slate-200'
+                        }`}
+                      >
+                        {it.category === 'failed'
+                          ? 'Falha'
+                          : it.category === 'blocked'
+                          ? 'Ignorado (Ext.)'
+                          : it.category === 'skipped_root'
+                          ? 'Ignorado (Raiz)'
+                          : 'Sem Contrato'}
+                      </span>
+                    </td>
+                    <td className="px-3 py-2 font-mono text-[11px] text-slate-700 dark:text-slate-300 max-w-[260px] truncate" title={it.folderPath}>
+                      {it.folderPath}
+                    </td>
+                    <td className="px-3 py-2 font-mono text-[11px] font-semibold text-slate-900 dark:text-slate-100 max-w-[220px] truncate" title={it.relativePath}>
+                      {it.fileName}
+                    </td>
+                    <td className="px-3 py-2 font-mono text-[11px] text-slate-600 dark:text-slate-400 whitespace-nowrap">
+                      {formatBytes(it.sizeBytes)}
+                    </td>
+                    <td className="px-3 py-2 text-[11px] text-slate-700 dark:text-slate-300">
+                      {it.reason}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {/* ABA 1: ENVIO SEQUENCIAL & ACOMPANHAMENTO */}
+      {activeViewTab === 'upload' && (
+        <>
+          {activeCheckpoint && !browserSync?.running && (
+            <div className="rounded-xl border-2 border-blue-400 bg-blue-50/80 p-3.5 text-slate-900 flex flex-col lg:flex-row lg:items-center justify-between gap-3 dark:border-blue-700 dark:bg-blue-950/40 dark:text-slate-100">
+              <div className="space-y-0.5">
+                <div className="font-display text-xs font-bold flex items-center gap-1.5 text-blue-900 dark:text-blue-200">
+                  <Info className="w-4 h-4 shrink-0" />
+                  Ponto de Parada Salvo — Pronto para Retomar ({activeCheckpoint.batchCode})
+                </div>
+                <div className="text-[11px] text-slate-700 dark:text-slate-300">
+                  Pasta principal: <strong className="font-mono">{activeCheckpoint.rootLabel}</strong> · Última subpasta:{' '}
+                  <strong className="font-mono">{activeCheckpoint.lastFolder}</strong> ·{' '}
+                  <strong>{activeCheckpoint.processedCount}</strong> arquivo(s) já confirmados (salvo em{' '}
+                  {new Date(activeCheckpoint.updatedAt).toLocaleString('pt-BR')}). Ao retomar na mesma pasta, tudo o que já foi confirmado será pulado automaticamente.
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSelectedBatchId(activeCheckpoint.batchId);
+                    void handlePickDirectorySmart();
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-blue-700 px-3.5 py-2 text-xs font-semibold text-white hover:bg-blue-800 whitespace-nowrap"
+                >
+                  <FolderOpen className="w-3.5 h-3.5" />
+                  Retomar de Onde Parou
+                </button>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    await clearSessionCheckpoint(activeCheckpoint.sessionKey, activeCheckpoint.batchId);
+                    await refreshSavedCheckpoints();
+                    onToast('Ponto de parada local limpo.');
+                  }}
+                  className="rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-[11px] font-semibold text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+                >
+                  Limpar Ponto
+                </button>
+              </div>
+            </div>
+          )}
 
       {/* PRIMARY: Envio Direto de Pastas, Subpastas e Arquivos pelo Navegador */}
       <div className="rounded-xl border-2 border-emerald-500/80 bg-emerald-50/70 p-4 text-black space-y-3 dark:border-emerald-700 dark:bg-emerald-950/30 dark:text-slate-100">
@@ -1214,7 +1612,22 @@ export const ConfigR2MigrationView: React.FC<ConfigR2MigrationViewProps> = ({ ws
               className="w-full h-2.5 accent-emerald-700 rounded-full overflow-hidden"
             />
 
-            <div className="flex flex-wrap gap-x-4 gap-y-1 text-[11px] font-mono tabular-nums">
+            {browserSync.currentTopSubfolder && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-emerald-200 bg-emerald-50/70 px-2.5 py-1.5 text-[11px] dark:border-emerald-800/70 dark:bg-emerald-950/40">
+                <span className="font-semibold text-emerald-900 dark:text-emerald-200">
+                  Sequência: Subpasta {browserSync.subfolderIndex}
+                  {browserSync.totalTopSubfolders > 0 ? ` de ${browserSync.totalTopSubfolders}` : ''} ·{' '}
+                  <span className="font-mono">{browserSync.currentTopSubfolder}</span>
+                </span>
+                <span className="font-mono text-[10px] text-slate-600 dark:text-slate-300">
+                  Carga leve (6/pacote · 1 envio por vez)
+                  {browserSync.memoryCleanupCount > 0 ? ` · Memória limpa ${browserSync.memoryCleanupCount}x` : ''}
+                  {browserSync.resumedSkippedCount > 0 ? ` · ${browserSync.resumedSkippedCount} pulado(s) na retomada` : ''}
+                </span>
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] font-mono tabular-nums">
               <span>Novos: <strong>{browserSync.created}</strong></span>
               <span>Atualizados: <strong>{browserSync.updated}</strong></span>
               <span>Movidos: <strong>{browserSync.moved}</strong></span>
@@ -1225,6 +1638,16 @@ export const ConfigR2MigrationView: React.FC<ConfigR2MigrationViewProps> = ({ ws
                 <span>Soltos na raiz ignorados: <strong>{browserSync.skippedRootFiles}</strong></span>
               )}
               <span>Falhas: <strong className={browserSync.failed > 0 ? 'text-red-700 dark:text-red-400' : ''}>{browserSync.failed}</strong></span>
+              {(browserSync.failed > 0 || browserSync.blocked > 0 || browserSync.unmatched > 0 || browserSync.skippedRootFiles > 0) && (
+                <button
+                  type="button"
+                  onClick={() => setActiveViewTab('issues')}
+                  className="ml-auto inline-flex items-center gap-1 rounded border border-amber-400 bg-amber-50 px-2 py-0.5 font-sans text-[10px] font-bold text-amber-900 hover:bg-amber-100 dark:border-amber-700 dark:bg-amber-950/60 dark:text-amber-200"
+                >
+                  <AlertTriangle className="w-3 h-3" />
+                  Avaliar na aba Falhas &amp; Ignorados
+                </button>
+              )}
             </div>
 
             {/* Pastas e Arquivos em Processamento Agora */}
@@ -1887,6 +2310,8 @@ export const ConfigR2MigrationView: React.FC<ConfigR2MigrationViewProps> = ({ ws
             </table>
           </div>
         </div>
+      )}
+        </>
       )}
 
       {/* Modal de Confirmação para Limpeza Completa das Pastas do Bucket R2 */}

@@ -1,5 +1,17 @@
 import { apiFetch, getActiveUnitHeader, getAuthToken } from '../lib/api.ts';
-import { hashBrowserFile, transferBrowserR2File } from './r2BrowserTransfer.ts';
+import {
+  clearSessionCheckpoint,
+  hashBrowserFile,
+  isFileDoneInSession,
+  listSessionCheckpoints,
+  markFileDoneInSession,
+  R2SessionCheckpoint,
+  saveSessionCheckpoint,
+  transferBrowserR2File,
+} from './r2BrowserTransfer.ts';
+
+export type { R2SessionCheckpoint };
+export { clearSessionCheckpoint, listSessionCheckpoints };
 
 export interface LookupTargetUnit {
   id: number;
@@ -52,6 +64,19 @@ export interface ProcessingFileEntry {
   sizeBytes: number;
 }
 
+export type MigrationIssueCategory = 'failed' | 'blocked' | 'unmatched' | 'skipped_root';
+
+export interface MigrationIssueEntry {
+  id: string;
+  category: MigrationIssueCategory;
+  folderPath: string;
+  fileName: string;
+  relativePath: string;
+  sizeBytes: number;
+  reason: string;
+  timestamp: number;
+}
+
 export interface BrowserSyncProgress {
   running: boolean;
   cancelling: boolean;
@@ -66,6 +91,8 @@ export interface BrowserSyncProgress {
   totalFiles: number;
   totalKnown: boolean;
   processedFiles: number;
+  resumedSkippedCount: number;
+  memoryCleanupCount: number;
   uploadedBytes: number;
   created: number;
   updated: number;
@@ -74,10 +101,16 @@ export interface BrowserSyncProgress {
   unmatched: number;
   blocked: number;
   failed: number;
+  currentTopSubfolder: string;
+  subfolderIndex: number;
+  totalTopSubfolders: number;
   currentFolderPath: string;
   currentFileName: string;
+  lastCheckpointPath: string;
+  lastCheckpointAt: number | null;
   activeFolders: string[];
   processingEntries: ProcessingFileEntry[];
+  issues: MigrationIssueEntry[];
   lastError: string;
   startedAt: number;
   finishedAt: number | null;
@@ -115,6 +148,7 @@ export async function inspectDirectoryHandleRoot(
       else if (handle.kind === 'file') hasRootFiles = true;
     }
   }
+  immediateSubfolders.sort((a, b) => a.localeCompare(b, 'pt-BR', { numeric: true, sensitivity: 'base' }));
   return { rootName: dirHandle.name || 'Pasta selecionada', immediateSubfolders, hasRootFiles };
 }
 
@@ -125,27 +159,49 @@ async function* walkBrowserDirectoryHandle(
     subfoldersOnly: boolean;
     shouldCancel: () => boolean;
     onFolderDiscovered: (folderRel: string) => void;
-    onSkippedRootFile: () => void;
+    onTopSubfolderStart?: (folderName: string, index: number, total: number) => void;
+    onSkippedRootFile: (fileName: string, sizeBytes: number) => void;
   }
 ): AsyncGenerator<BrowserSyncSourceItem> {
   if (!dirHandle.entries) return;
+  const files: Array<[string, BrowserDirectoryEntry]> = [];
+  const dirs: Array<[string, BrowserDirectoryEntry]> = [];
   for await (const [name, handle] of dirHandle.entries()) {
     if (options.shouldCancel()) return;
     if (shouldIgnoreBrowserName(name)) continue;
+    if (handle.kind === 'directory') dirs.push([name, handle]);
+    else if (handle.kind === 'file') files.push([name, handle]);
+  }
+  const cmp = (a: [string, BrowserDirectoryEntry], b: [string, BrowserDirectoryEntry]) =>
+    a[0].localeCompare(b[0], 'pt-BR', { numeric: true, sensitivity: 'base' });
+  files.sort(cmp);
+  dirs.sort(cmp);
+
+  for (const [name, handle] of files) {
+    if (options.shouldCancel()) return;
     const nextPath = [...pathPrefix, name];
-    if (handle.kind === 'directory') {
-      if (nextPath.length >= 2) {
-        options.onFolderDiscovered(nextPath.slice(1).join('/'));
-      }
-      yield* walkBrowserDirectoryHandle(handle, nextPath, options);
-    } else if (handle.kind === 'file' && handle.getFile) {
+    if (handle.getFile) {
+      const file = await handle.getFile();
       if (options.subfoldersOnly && nextPath.length < 3) {
-        options.onSkippedRootFile();
+        options.onSkippedRootFile(name, file.size);
         continue;
       }
-      const file = await handle.getFile();
       yield { file, relativePath: nextPath.join('/') };
     }
+  }
+
+  const isRootLevel = pathPrefix.length === 1;
+  for (let i = 0; i < dirs.length; i++) {
+    if (options.shouldCancel()) return;
+    const [name, handle] = dirs[i];
+    const nextPath = [...pathPrefix, name];
+    if (isRootLevel) {
+      options.onTopSubfolderStart?.(name, i + 1, dirs.length);
+    }
+    if (nextPath.length >= 2) {
+      options.onFolderDiscovered(nextPath.slice(1).join('/'));
+    }
+    yield* walkBrowserDirectoryHandle(handle, nextPath, options);
   }
 }
 
@@ -526,6 +582,8 @@ export async function startBrowserFolderSync(params: StartBrowserFolderSyncParam
   const signal = activeAbortController.signal;
   const shouldCancel = () => cancelRequested || signal.aborted;
 
+  const sessionKey = `batch:${targetBatch.id}`;
+
   const counters: BrowserSyncProgress = {
     running: true,
     cancelling: false,
@@ -540,6 +598,8 @@ export async function startBrowserFolderSync(params: StartBrowserFolderSyncParam
     totalFiles: isStreamingDir ? 0 : filesToUpload.length,
     totalKnown: !isStreamingDir,
     processedFiles: 0,
+    resumedSkippedCount: 0,
+    memoryCleanupCount: 0,
     uploadedBytes: 0,
     created: 0,
     updated: 0,
@@ -548,10 +608,16 @@ export async function startBrowserFolderSync(params: StartBrowserFolderSyncParam
     unmatched: 0,
     blocked: 0,
     failed: 0,
+    currentTopSubfolder: '',
+    subfolderIndex: 0,
+    totalTopSubfolders: 0,
     currentFolderPath: selectedRootName || '',
     currentFileName: '',
+    lastCheckpointPath: '',
+    lastCheckpointAt: null,
     activeFolders: [],
     processingEntries: [],
+    issues: [],
     lastError: '',
     startedAt: Date.now(),
     finishedAt: null,
@@ -567,8 +633,83 @@ export async function startBrowserFolderSync(params: StartBrowserFolderSyncParam
       ...counters,
       activeFolders: [...counters.activeFolders],
       processingEntries: counters.processingEntries.map((e) => ({ ...e })),
+      issues: [...counters.issues],
     };
     emitSync();
+  };
+
+  const recordIssue = (
+    category: MigrationIssueCategory,
+    folderPath: string,
+    fileName: string,
+    relativePath: string,
+    sizeBytes: number,
+    reason: string
+  ) => {
+    const id = `${category}:${relativePath}`;
+    const filtered = counters.issues.filter((e) => e.id !== id);
+    counters.issues = [
+      {
+        id,
+        category,
+        folderPath: folderPath || '(raiz)',
+        fileName,
+        relativePath,
+        sizeBytes,
+        reason,
+        timestamp: Date.now(),
+      },
+      ...filtered,
+    ].slice(0, 500);
+  };
+
+  const persistCheckpoint = async (
+    status: R2SessionCheckpoint['status'],
+    lastFilePath?: string,
+    lastFolder?: string
+  ) => {
+    if (lastFilePath) counters.lastCheckpointPath = lastFilePath;
+    if (lastFolder) counters.currentFolderPath = lastFolder;
+    counters.lastCheckpointAt = Date.now();
+    await saveSessionCheckpoint({
+      sessionKey,
+      batchId: targetBatch!.id,
+      batchCode: targetBatch!.batchCode,
+      rootLabel: counters.rootLabel,
+      lastFolder: lastFolder || counters.currentFolderPath || counters.rootLabel,
+      lastFilePath: lastFilePath || counters.lastCheckpointPath || '',
+      processedCount: counters.processedFiles,
+      createdCount: counters.created,
+      updatedCount: counters.updated,
+      deduplicatedCount: counters.deduplicated,
+      failedCount: counters.failed,
+      ignoredCount: counters.blocked + counters.skippedRootFiles,
+      updatedAt: counters.lastCheckpointAt,
+      status,
+    });
+  };
+
+  const sleepCancellable = async (ms: number) => {
+    if (shouldCancel() || ms <= 0) return;
+    await new Promise<void>((resolve) => {
+      const onAbort = () => {
+        window.clearTimeout(timer);
+        resolve();
+      };
+      const timer = window.setTimeout(() => {
+        signal.removeEventListener('abort', onAbort);
+        resolve();
+      }, ms);
+      signal.addEventListener('abort', onAbort, { once: true });
+    });
+  };
+
+  const releaseTransientMemory = async (pauseMs = 800) => {
+    counters.processingEntries = counters.processingEntries.slice(0, 4);
+    counters.activeFolders = counters.activeFolders.slice(0, 4);
+    counters.memoryCleanupCount++;
+    commitState(true);
+    await sleepCancellable(pauseMs);
   };
 
   const pushActiveFolder = (folderPath: string) => {
@@ -612,328 +753,444 @@ export async function startBrowserFolderSync(params: StartBrowserFolderSyncParam
     apiFetch('/api/auth/activity', { method: 'POST' }).catch(() => {});
   }, 90_000);
 
-  const CHUNK_SIZE = 25;
+  // Carga reduzida para evitar sobrecarga no bucket R2 e no Replit
+  const CHUNK_SIZE = 6;
+  const FILE_BREATHE_MS = 250;
+  const CHUNK_BREATHE_MS = 400;
+  const CLEANUP_EVERY_FILES = 48;
   const token = getAuthToken();
   let r2CorsBlocked = false;
   let chunkIndex = 0;
+  let filesSinceCleanup = 0;
   let lastUiRefreshAt = Date.now();
 
   const processChunk = async (slice: BrowserSyncSourceItem[]) => {
     if (shouldCancel() || slice.length === 0) return;
     chunkIndex++;
 
-    try {
-      const manifest: Array<{
-        unitFolderName: string;
-        pathSegmentsFromUnit: string[];
-        fileName: string;
-        legacySourcePath: string;
-        displayFolderPath: string;
-        mimeType: string;
-        sizeBytes: number;
-        sha256Hash: string;
-        _file: File;
-      }> = [];
+    // Pula arquivos já confirmados no checkpoint local desta sessão sem ler RAM nem chamar servidor
+    const pendingSlice: BrowserSyncSourceItem[] = [];
+    for (const item of slice) {
+      if (shouldCancel()) return;
+      const rel = item.relativePath || item.file.webkitRelativePath || item.file.name;
+      if (!dryRun && (await isFileDoneInSession(targetBatch!.id, rel, item.file.size, item.file.lastModified))) {
+        counters.resumedSkippedCount++;
+        counters.deduplicated++;
+        counters.processedFiles++;
+        if (counters.totalFiles < counters.processedFiles) counters.totalFiles = counters.processedFiles;
+        continue;
+      }
+      pendingSlice.push(item);
+    }
 
-      for (const item of slice) {
-        if (shouldCancel()) break;
-        const f = item.file;
-        const rel = item.relativePath || f.webkitRelativePath || f.name;
-        const parts = rel.split('/').filter(Boolean);
-        const childUnitMatch =
-          parts.length >= 3 ? matchUnitFromFolderName(parts[1], targetUnits) : null;
+    if (pendingSlice.length === 0) {
+      commitState();
+      return;
+    }
 
-        let unitFolderName = selectedRootName;
-        let pathSegmentsFromUnit: string[] = parts.length >= 2 ? parts.slice(1) : [f.name];
+    let lastRelInChunk = '';
+    let lastFolderInChunk = '';
 
-        if (childUnitMatch && parts.length >= 3) {
-          unitFolderName = parts[1];
-          pathSegmentsFromUnit = parts.slice(2);
-        } else if (fallbackUnit) {
-          unitFolderName = fallbackUnit.code;
-          pathSegmentsFromUnit = parts.length >= 2 ? parts.slice(1) : [f.name];
+    for (let chunkAttempt = 1; chunkAttempt <= 3; chunkAttempt++) {
+      if (shouldCancel()) return;
+      try {
+        const manifest: Array<{
+          unitFolderName: string;
+          pathSegmentsFromUnit: string[];
+          fileName: string;
+          legacySourcePath: string;
+          displayFolderPath: string;
+          mimeType: string;
+          sizeBytes: number;
+          sha256Hash: string;
+          _file: File;
+        }> = [];
+
+        for (const item of pendingSlice) {
+          if (shouldCancel()) break;
+          const f = item.file;
+          const rel = item.relativePath || f.webkitRelativePath || f.name;
+          const parts = rel.split('/').filter(Boolean);
+          const childUnitMatch =
+            parts.length >= 3 ? matchUnitFromFolderName(parts[1], targetUnits) : null;
+
+          let unitFolderName = selectedRootName;
+          let pathSegmentsFromUnit: string[] = parts.length >= 2 ? parts.slice(1) : [f.name];
+
+          if (childUnitMatch && parts.length >= 3) {
+            unitFolderName = parts[1];
+            pathSegmentsFromUnit = parts.slice(2);
+          } else if (fallbackUnit) {
+            unitFolderName = fallbackUnit.code;
+            pathSegmentsFromUnit = parts.length >= 2 ? parts.slice(1) : [f.name];
+          }
+
+          if (pathSegmentsFromUnit.length === 0) pathSegmentsFromUnit = [f.name];
+
+          const folderParts = parts.slice(1, -1);
+          const displayFolderPath = folderParts.length > 0 ? folderParts.join('/') : selectedRootName;
+          lastRelInChunk = rel;
+          lastFolderInChunk = displayFolderPath;
+          upsertProcessingEntry(rel, displayFolderPath, f.name, 'hashing', f.size);
+
+          try {
+            const sha256Hash = await computeBrowserSha256(f);
+            manifest.push({
+              unitFolderName,
+              pathSegmentsFromUnit,
+              fileName: f.name,
+              legacySourcePath: rel,
+              displayFolderPath,
+              mimeType: guessBrowserMime(f),
+              sizeBytes: f.size,
+              sha256Hash,
+              _file: f,
+            });
+          } catch (hashErr) {
+            if (isAbortError(hashErr) || shouldCancel()) throw hashErr;
+            const reason = hashErr instanceof Error ? hashErr.message : 'Falha ao ler arquivo local.';
+            counters.failed++;
+            counters.lastError = reason;
+            recordIssue('failed', displayFolderPath, f.name, rel, f.size, reason);
+            upsertProcessingEntry(rel, displayFolderPath, f.name, 'erro', f.size);
+          }
         }
 
-        if (pathSegmentsFromUnit.length === 0) pathSegmentsFromUnit = [f.name];
+        if (shouldCancel() || manifest.length === 0) break;
 
-        const folderParts = parts.slice(1, -1);
-        const displayFolderPath = folderParts.length > 0 ? folderParts.join('/') : selectedRootName;
-        upsertProcessingEntry(rel, displayFolderPath, f.name, 'hashing', f.size);
+        for (const item of manifest) {
+          upsertProcessingEntry(
+            item.legacySourcePath,
+            item.displayFolderPath,
+            item.fileName,
+            'verificando',
+            item.sizeBytes
+          );
+        }
 
-        const sha256Hash = await computeBrowserSha256(f);
-        manifest.push({
-          unitFolderName,
-          pathSegmentsFromUnit,
-          fileName: f.name,
-          legacySourcePath: rel,
-          displayFolderPath,
-          mimeType: guessBrowserMime(f),
-          sizeBytes: f.size,
-          sha256Hash,
-          _file: f,
-        });
-      }
-
-      if (shouldCancel() || manifest.length === 0) return;
-
-      for (const item of manifest) {
-        upsertProcessingEntry(
-          item.legacySourcePath,
-          item.displayFolderPath,
-          item.fileName,
-          'verificando',
-          item.sizeBytes
+        const diffRes = await apiFetchWithRetry<{
+          decisions: Array<{
+            legacySourcePath: string;
+            action: string;
+            reason?: string;
+            itemId?: number;
+            uploadMode?: 'r2_multipart' | 'r2_presigned' | 'server_fallback';
+            presignedPutUrl?: string;
+            objectKey?: string;
+            uploadId?: string;
+            storageUri?: string;
+            deduplicatedInstant?: boolean;
+          }>;
+        }>(
+          `/api/migration/batches/${targetBatch!.id}/manifest-diff`,
+          {
+            method: 'POST',
+            body: JSON.stringify({
+              sourceRootPath: selectedRootName || targetBatch!.sourceRootPath,
+              dryRun,
+              resumable: true,
+              fallbackUnitId: fallbackUnit?.id,
+              preferServerFallback: r2CorsBlocked,
+              files: manifest.map(({ _file, displayFolderPath: _dfp, ...rest }) => rest),
+            }),
+          },
+          { maxAttempts: 4, shouldCancel, signal }
         );
-      }
 
-      const diffRes = await apiFetchWithRetry<{
-        decisions: Array<{
-          legacySourcePath: string;
-          action: string;
-          itemId?: number;
-          uploadMode?: 'r2_multipart' | 'r2_presigned' | 'server_fallback';
-          presignedPutUrl?: string;
-          objectKey?: string;
-          uploadId?: string;
-          storageUri?: string;
-          deduplicatedInstant?: boolean;
-        }>;
-      }>(
-        `/api/migration/batches/${targetBatch!.id}/manifest-diff`,
-        {
-          method: 'POST',
-          body: JSON.stringify({
-            sourceRootPath: selectedRootName || targetBatch!.sourceRootPath,
-            dryRun,
-            resumable: true,
-            fallbackUnitId: fallbackUnit?.id,
-            preferServerFallback: r2CorsBlocked,
-            files: manifest.map(({ _file, displayFolderPath: _dfp, ...rest }) => rest),
-          }),
-        },
-        { maxAttempts: 4, shouldCancel, signal }
-      );
+        const uploadQueue: Array<{
+          decision: (typeof diffRes.decisions)[number];
+          source: (typeof manifest)[number];
+        }> = [];
 
-      const uploadQueue: Array<{
-        decision: (typeof diffRes.decisions)[number];
-        source: (typeof manifest)[number];
-      }> = [];
-
-      for (const d of diffRes.decisions || []) {
-        const source = manifest.find((m) => m.legacySourcePath === d.legacySourcePath);
-        if (d.action === 'unchanged') {
-          counters.deduplicated++;
-          if (source) {
-            upsertProcessingEntry(
-              source.legacySourcePath,
-              source.displayFolderPath,
-              source.fileName,
-              'deduplicado',
-              source.sizeBytes
-            );
-          }
-        } else if (d.action === 'update_path') {
-          counters.moved++;
-          if (source) {
-            upsertProcessingEntry(
-              source.legacySourcePath,
-              source.displayFolderPath,
-              source.fileName,
-              'concluido',
-              source.sizeBytes
-            );
-          }
-        } else if (d.action === 'blocked_ext') {
-          counters.blocked++;
-        } else if (d.action === 'unmatched_unit' || d.action === 'unmatched_contract') {
-          counters.unmatched++;
-        } else if (d.action === 'create' || d.action === 'update_content') {
-          if (dryRun || d.deduplicatedInstant) {
-            if (d.action === 'update_content') counters.updated++;
-            else counters.created++;
+        for (const d of diffRes.decisions || []) {
+          const source = manifest.find((m) => m.legacySourcePath === d.legacySourcePath);
+          if (d.action === 'unchanged') {
+            counters.deduplicated++;
             if (source) {
+              if (!dryRun) {
+                await markFileDoneInSession(targetBatch!.id, source.legacySourcePath, source.sizeBytes, source._file.lastModified);
+              }
               upsertProcessingEntry(
                 source.legacySourcePath,
                 source.displayFolderPath,
                 source.fileName,
-                d.deduplicatedInstant ? 'deduplicado' : 'concluido',
+                'deduplicado',
                 source.sizeBytes
               );
             }
-          } else if (source) {
-            uploadQueue.push({ decision: d, source });
-          }
-        }
-      }
-
-      if (!dryRun && uploadQueue.length > 0) {
-        const committedItems: Array<{
-          itemId: number;
-          storageUri?: string;
-          success: boolean;
-          errorMessage?: string;
-        }> = [];
-        let cursor = 0;
-        const workerCount = Math.min(2, uploadQueue.length);
-        await Promise.all(
-          Array.from({ length: workerCount }, async () => {
-            while (cursor < uploadQueue.length && !shouldCancel()) {
-              const entry = uploadQueue[cursor++];
-              const { decision, source } = entry;
-              const itemId = Number(decision.itemId || 0);
+          } else if (d.action === 'update_path') {
+            counters.moved++;
+            if (source) {
+              if (!dryRun) {
+                await markFileDoneInSession(targetBatch!.id, source.legacySourcePath, source.sizeBytes, source._file.lastModified);
+              }
               upsertProcessingEntry(
                 source.legacySourcePath,
                 source.displayFolderPath,
                 source.fileName,
-                'enviando',
+                'concluido',
                 source.sizeBytes
               );
-              try {
-                if (decision.uploadMode === 'r2_multipart') {
-                  await transferBrowserR2File({
-                    file: source._file,
-                    hash: source.sha256Hash,
-                    batchId: targetBatch!.id,
-                    itemId,
-                    signal,
-                  });
-                } else if (
-                  decision.uploadMode === 'r2_presigned' &&
-                  decision.presignedPutUrl &&
-                  !r2CorsBlocked
-                ) {
-                  let directOk = false;
-                  try {
-                    const putResp = await fetchWithRetry(
-                      decision.presignedPutUrl,
-                      {
-                        method: 'PUT',
-                        headers: { 'content-type': source.mimeType || 'application/octet-stream' },
-                        body: source._file,
-                      },
-                      { maxAttempts: 3, shouldCancel, signal }
-                    );
-                    if (!putResp.ok) throw new Error(`R2 PutObject HTTP ${putResp.status}`);
-                    committedItems.push({ itemId, storageUri: decision.storageUri, success: true });
-                    directOk = true;
-                  } catch (directErr) {
-                    if (isAbortError(directErr)) throw directErr;
-                    if (isNetworkOrCorsTypeError(directErr)) {
-                      r2CorsBlocked = true;
-                    }
-                    if (source._file.size <= 28 * 1024 * 1024) {
-                      const fbResp = await fetchWithRetry(
-                        `/api/migration/batches/${targetBatch!.id}/upload-fallback/${itemId}`,
-                        {
-                          method: 'PUT',
-                          headers: {
-                            'x-unit-id': String(getActiveUnitHeader()),
-                            ...(token ? { Authorization: `Bearer ${token}` } : {}),
-                            'content-type': source.mimeType || 'application/octet-stream',
-                          },
-                          body: source._file,
-                        },
-                        { maxAttempts: 4, shouldCancel, signal }
-                      );
-                      if (!fbResp.ok) {
-                        const errData = await fbResp.json().catch(() => ({}));
-                        throw new Error(
-                          (errData as { error?: string }).error || `Upload HTTP ${fbResp.status}`
-                        );
-                      }
-                      directOk = true;
-                    } else {
-                      throw directErr;
-                    }
-                  }
-                  if (!directOk) throw new Error('Falha no envio do arquivo.');
-                } else {
-                  const fbResp = await fetchWithRetry(
-                    `/api/migration/batches/${targetBatch!.id}/upload-fallback/${itemId}`,
-                    {
-                      method: 'PUT',
-                      headers: {
-                        'x-unit-id': String(getActiveUnitHeader()),
-                        ...(token ? { Authorization: `Bearer ${token}` } : {}),
-                        'content-type': source.mimeType || 'application/octet-stream',
-                      },
-                      body: source._file,
-                    },
-                    { maxAttempts: 4, shouldCancel, signal }
-                  );
-                  if (!fbResp.ok) {
-                    const errData = await fbResp.json().catch(() => ({}));
-                    throw new Error(
-                      (errData as { error?: string }).error || `Upload HTTP ${fbResp.status}`
-                    );
-                  }
+            }
+          } else if (d.action === 'blocked_ext') {
+            counters.blocked++;
+            if (source) {
+              recordIssue(
+                'blocked',
+                source.displayFolderPath,
+                source.fileName,
+                source.legacySourcePath,
+                source.sizeBytes,
+                d.reason || 'Extensão ignorada/bloqueada pela política do cofre R2.'
+              );
+            }
+          } else if (d.action === 'unmatched_unit' || d.action === 'unmatched_contract') {
+            counters.unmatched++;
+            if (source) {
+              recordIssue(
+                'unmatched',
+                source.displayFolderPath,
+                source.fileName,
+                source.legacySourcePath,
+                source.sizeBytes,
+                d.reason ||
+                  (d.action === 'unmatched_unit'
+                    ? 'Unidade não identificada pelo nome da pasta.'
+                    : 'Contrato/dossiê não identificado automaticamente.')
+              );
+            }
+          } else if (d.action === 'create' || d.action === 'update_content') {
+            if (dryRun || d.deduplicatedInstant) {
+              if (d.action === 'update_content') counters.updated++;
+              else counters.created++;
+              if (source) {
+                if (!dryRun) {
+                  await markFileDoneInSession(targetBatch!.id, source.legacySourcePath, source.sizeBytes, source._file.lastModified);
                 }
-
-                counters.uploadedBytes += source.sizeBytes;
-                if (decision.action === 'update_content') counters.updated++;
-                else counters.created++;
-
                 upsertProcessingEntry(
                   source.legacySourcePath,
                   source.displayFolderPath,
                   source.fileName,
-                  'concluido',
-                  source.sizeBytes
-                );
-              } catch (err) {
-                if (isAbortError(err) || shouldCancel()) {
-                  return;
-                }
-                counters.failed++;
-                counters.lastError = err instanceof Error ? err.message : String(err);
-                committedItems.push({
-                  itemId,
-                  success: false,
-                  errorMessage: counters.lastError,
-                });
-                upsertProcessingEntry(
-                  source.legacySourcePath,
-                  source.displayFolderPath,
-                  source.fileName,
-                  'erro',
+                  d.deduplicatedInstant ? 'deduplicado' : 'concluido',
                   source.sizeBytes
                 );
               }
+            } else if (source) {
+              uploadQueue.push({ decision: d, source });
             }
-          })
-        );
+          }
+        }
 
-        const needCommit = committedItems.filter((c) => c.storageUri || !c.success);
-        if (needCommit.length > 0 && !shouldCancel()) {
-          await apiFetchWithRetry(
-            `/api/migration/batches/${targetBatch!.id}/commit-items`,
-            {
-              method: 'POST',
-              body: JSON.stringify({ items: needCommit }),
-            },
-            { maxAttempts: 4, shouldCancel, signal }
-          );
+        if (!dryRun && uploadQueue.length > 0) {
+          const committedItems: Array<{
+            itemId: number;
+            storageUri?: string;
+            success: boolean;
+            errorMessage?: string;
+          }> = [];
+
+          // Envio estritamente sequencial (1 arquivo por vez) para não sobrecarregar o R2 nem o Replit
+          for (const entry of uploadQueue) {
+            if (shouldCancel()) break;
+            const { decision, source } = entry;
+            const itemId = Number(decision.itemId || 0);
+            upsertProcessingEntry(
+              source.legacySourcePath,
+              source.displayFolderPath,
+              source.fileName,
+              'enviando',
+              source.sizeBytes
+            );
+            try {
+              if (decision.uploadMode === 'r2_multipart') {
+                await transferBrowserR2File({
+                  file: source._file,
+                  hash: source.sha256Hash,
+                  batchId: targetBatch!.id,
+                  itemId,
+                  signal,
+                });
+              } else if (
+                decision.uploadMode === 'r2_presigned' &&
+                decision.presignedPutUrl &&
+                !r2CorsBlocked
+              ) {
+                let directOk = false;
+                try {
+                  const putResp = await fetchWithRetry(
+                    decision.presignedPutUrl,
+                    {
+                      method: 'PUT',
+                      headers: { 'content-type': source.mimeType || 'application/octet-stream' },
+                      body: source._file,
+                    },
+                    { maxAttempts: 3, shouldCancel, signal }
+                  );
+                  if (!putResp.ok) throw new Error(`R2 PutObject HTTP ${putResp.status}`);
+                  committedItems.push({ itemId, storageUri: decision.storageUri, success: true });
+                  directOk = true;
+                } catch (directErr) {
+                  if (isAbortError(directErr)) throw directErr;
+                  if (isNetworkOrCorsTypeError(directErr)) {
+                    r2CorsBlocked = true;
+                  }
+                  if (source._file.size <= 28 * 1024 * 1024) {
+                    const fbResp = await fetchWithRetry(
+                      `/api/migration/batches/${targetBatch!.id}/upload-fallback/${itemId}`,
+                      {
+                        method: 'PUT',
+                        headers: {
+                          'x-unit-id': String(getActiveUnitHeader()),
+                          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+                          'content-type': source.mimeType || 'application/octet-stream',
+                        },
+                        body: source._file,
+                      },
+                      { maxAttempts: 4, shouldCancel, signal }
+                    );
+                    if (!fbResp.ok) {
+                      const errData = await fbResp.json().catch(() => ({}));
+                      throw new Error(
+                        (errData as { error?: string }).error || `Upload HTTP ${fbResp.status}`
+                      );
+                    }
+                    directOk = true;
+                  } else {
+                    throw directErr;
+                  }
+                }
+                if (!directOk) throw new Error('Falha no envio do arquivo.');
+              } else {
+                const fbResp = await fetchWithRetry(
+                  `/api/migration/batches/${targetBatch!.id}/upload-fallback/${itemId}`,
+                  {
+                    method: 'PUT',
+                    headers: {
+                      'x-unit-id': String(getActiveUnitHeader()),
+                      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+                      'content-type': source.mimeType || 'application/octet-stream',
+                    },
+                    body: source._file,
+                  },
+                  { maxAttempts: 4, shouldCancel, signal }
+                );
+                if (!fbResp.ok) {
+                  const errData = await fbResp.json().catch(() => ({}));
+                  throw new Error(
+                    (errData as { error?: string }).error || `Upload HTTP ${fbResp.status}`
+                  );
+                }
+              }
+
+              counters.uploadedBytes += source.sizeBytes;
+              if (decision.action === 'update_content') counters.updated++;
+              else counters.created++;
+
+              await markFileDoneInSession(
+                targetBatch!.id,
+                source.legacySourcePath,
+                source.sizeBytes,
+                source._file.lastModified
+              );
+
+              upsertProcessingEntry(
+                source.legacySourcePath,
+                source.displayFolderPath,
+                source.fileName,
+                'concluido',
+                source.sizeBytes
+              );
+              await sleepCancellable(FILE_BREATHE_MS);
+            } catch (err) {
+              if (isAbortError(err) || shouldCancel()) {
+                return;
+              }
+              const errMsg = err instanceof Error ? err.message : String(err);
+              counters.failed++;
+              counters.lastError = errMsg;
+              recordIssue(
+                'failed',
+                source.displayFolderPath,
+                source.fileName,
+                source.legacySourcePath,
+                source.sizeBytes,
+                errMsg
+              );
+              committedItems.push({
+                itemId,
+                success: false,
+                errorMessage: errMsg,
+              });
+              upsertProcessingEntry(
+                source.legacySourcePath,
+                source.displayFolderPath,
+                source.fileName,
+                'erro',
+                source.sizeBytes
+              );
+              // Marca ponto de parada e libera memória transitória antes de continuar
+              await persistCheckpoint('error', source.legacySourcePath, source.displayFolderPath);
+              await releaseTransientMemory(1000);
+            }
+          }
+
+          const needCommit = committedItems.filter((c) => c.storageUri || !c.success);
+          if (needCommit.length > 0 && !shouldCancel()) {
+            await apiFetchWithRetry(
+              `/api/migration/batches/${targetBatch!.id}/commit-items`,
+              {
+                method: 'POST',
+                body: JSON.stringify({ items: needCommit }),
+              },
+              { maxAttempts: 4, shouldCancel, signal }
+            );
+          }
+        }
+        break; // pacote concluído com sucesso
+      } catch (chunkErr) {
+        if (isAbortError(chunkErr) || shouldCancel()) return;
+        const msg = chunkErr instanceof Error ? chunkErr.message : String(chunkErr);
+        counters.lastError = msg;
+        // Marca o ponto de parada, limpa memória transitória e tenta retomar automaticamente
+        await persistCheckpoint('error', lastRelInChunk, lastFolderInChunk);
+        await releaseTransientMemory(chunkAttempt * 3000);
+        if (chunkAttempt >= 3) {
+          counters.failed += pendingSlice.length;
+          for (const item of pendingSlice) {
+            const rel = item.relativePath || item.file.webkitRelativePath || item.file.name;
+            const folder = rel.includes('/') ? rel.split('/').slice(1, -1).join('/') : selectedRootName;
+            recordIssue('failed', folder, item.file.name, rel, item.file.size, msg);
+          }
         }
       }
-    } catch (chunkErr) {
-      if (isAbortError(chunkErr) || shouldCancel()) return;
-      counters.failed += slice.length;
-      counters.lastError = chunkErr instanceof Error ? chunkErr.message : String(chunkErr);
     }
 
     if (shouldCancel()) return;
 
-    counters.processedFiles += slice.length;
+    counters.processedFiles += pendingSlice.length;
+    filesSinceCleanup += pendingSlice.length;
     if (counters.totalFiles < counters.processedFiles) {
       counters.totalFiles = counters.processedFiles;
     }
-    commitState(true);
+
+    // Salva o ponto de parada atualizado após cada pacote pequeno
+    await persistCheckpoint('running', lastRelInChunk, lastFolderInChunk);
+
+    // Limpeza periódica de memória transitória e respiro entre pacotes
+    if (filesSinceCleanup >= CLEANUP_EVERY_FILES) {
+      filesSinceCleanup = 0;
+      await releaseTransientMemory(1000);
+    } else {
+      commitState(true);
+      await sleepCancellable(CHUNK_BREATHE_MS);
+    }
+
     notifyActivityStamp();
 
     const now = Date.now();
     if (
       chunkIndex % 4 === 0 ||
-      now - lastUiRefreshAt >= 3500 ||
+      now - lastUiRefreshAt >= 4500 ||
       (counters.totalKnown && counters.processedFiles >= counters.totalFiles)
     ) {
       lastUiRefreshAt = now;
@@ -955,8 +1212,22 @@ export async function startBrowserFolderSync(params: StartBrowserFolderSyncParam
             commitState();
           }
         },
-        onSkippedRootFile: () => {
+        onTopSubfolderStart: (folderName, index, total) => {
+          counters.currentTopSubfolder = folderName;
+          counters.subfolderIndex = index;
+          counters.totalTopSubfolders = total;
+          commitState(true);
+        },
+        onSkippedRootFile: (fileName, sizeBytes) => {
           counters.skippedRootFiles++;
+          recordIssue(
+            'skipped_root',
+            selectedRootName || '(raiz)',
+            fileName,
+            `${selectedRootName || ''}/${fileName}`,
+            sizeBytes,
+            'Arquivo solto na pasta raiz (opção de enviar somente subpastas marcada).'
+          );
         },
       })) {
         if (shouldCancel()) break;
@@ -980,12 +1251,31 @@ export async function startBrowserFolderSync(params: StartBrowserFolderSyncParam
         );
       }
     } else {
-      for (let offset = 0; offset < filesToUpload.length; offset += CHUNK_SIZE) {
-        if (shouldCancel()) break;
-        const slice = filesToUpload.slice(offset, offset + CHUNK_SIZE).map((file) => ({
+      // Ordena sequencialmente por subpasta e arquivo para manter ordem determinística de retomada
+      const sortedItems: BrowserSyncSourceItem[] = filesToUpload
+        .map((file) => ({
           file,
           relativePath: file.webkitRelativePath || (selectedRootName ? `${selectedRootName}/${file.name}` : file.name),
-        }));
+        }))
+        .sort((a, b) => a.relativePath.localeCompare(b.relativePath, 'pt-BR', { numeric: true, sensitivity: 'base' }));
+
+      const topFolders: string[] = [];
+      for (const it of sortedItems) {
+        const parts = it.relativePath.split('/').filter(Boolean);
+        if (parts.length >= 3 && !topFolders.includes(parts[1])) {
+          topFolders.push(parts[1]);
+        }
+      }
+      counters.totalTopSubfolders = topFolders.length;
+
+      for (let offset = 0; offset < sortedItems.length; offset += CHUNK_SIZE) {
+        if (shouldCancel()) break;
+        const slice = sortedItems.slice(offset, offset + CHUNK_SIZE);
+        const firstParts = slice[0]?.relativePath.split('/').filter(Boolean) || [];
+        if (firstParts.length >= 3) {
+          counters.currentTopSubfolder = firstParts[1];
+          counters.subfolderIndex = Math.max(1, topFolders.indexOf(firstParts[1]) + 1);
+        }
         await processChunk(slice);
       }
     }
@@ -993,6 +1283,7 @@ export async function startBrowserFolderSync(params: StartBrowserFolderSyncParam
     if (shouldCancel()) {
       counters.cancelled = true;
       counters.cancelling = false;
+      await persistCheckpoint('paused');
       try {
         await apiFetch(`/api/migration/batches/${targetBatch.id}/cancel`, {
           method: 'POST',
@@ -1002,7 +1293,7 @@ export async function startBrowserFolderSync(params: StartBrowserFolderSyncParam
         // best effort
       }
       emitBatchUpdate(targetBatch.id, true);
-      onToast?.('Processo de envio cancelado pelo usuário.');
+      onToast?.('Ponto de parada salvo. Quando quiser continuar, selecione a mesma pasta e clique em Retomar.');
     } else if (!dryRun && counters.failed === 0) {
       const finalResult = await apiFetchWithRetry<{ batch: { status: string } }>(
         `/api/migration/batches/${targetBatch.id}/finalize`,
@@ -1013,14 +1304,13 @@ export async function startBrowserFolderSync(params: StartBrowserFolderSyncParam
         { maxAttempts: 4 }
       );
       counters.completed = finalResult.batch?.status === 'concluido';
-      if (!counters.completed) counters.lastError = 'O lote ainda possui pendências. Confira os itens antes de considerar a transferência concluída.';
+      await persistCheckpoint(counters.completed ? 'completed' : 'paused');
+      if (!counters.completed) counters.lastError = 'O lote ainda possui pendências. Confira a aba Falhas & Ignorados.';
       emitBatchUpdate(targetBatch.id, true);
       onToast?.(
-        counters.failed > 0
-          ? `Subpastas processadas: ${counters.created} novos, ${counters.updated} atualizados, ${counters.deduplicated} deduplicados e ${counters.failed} falha(s).`
-          : counters.completed
-            ? `Envio concluído: ${counters.created} novos, ${counters.updated} atualizados, ${counters.deduplicated} deduplicados.`
-            : counters.lastError
+        counters.completed
+          ? `Envio concluído: ${counters.created} novos, ${counters.updated} atualizados, ${counters.deduplicated} deduplicados.`
+          : counters.lastError
       );
     } else if (dryRun) {
       counters.completed = true;
@@ -1029,7 +1319,8 @@ export async function startBrowserFolderSync(params: StartBrowserFolderSyncParam
         `Simulação concluída: ${counters.created} seriam criados, ${counters.unmatched} sem contrato identificado.`
       );
     } else {
-      counters.lastError = `${counters.failed} arquivo(s) com falha. Selecione a mesma pasta e o mesmo lote para retomar.`;
+      await persistCheckpoint('error');
+      counters.lastError = `${counters.failed} arquivo(s) com falha. Avalie na aba "Falhas & Ignorados" ou clique em Retomar de Onde Parou.`;
       onToast?.(counters.lastError);
       emitBatchUpdate(targetBatch.id, true);
     }

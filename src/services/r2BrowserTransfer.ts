@@ -2,6 +2,24 @@ import { sha256 } from '@noble/hashes/sha2.js';
 import { apiFetch, getActiveUnitHeader, getAuthToken } from '../lib/api.ts';
 
 const PART_BYTES = 8 * 1024 * 1024;
+const PART_BREATHE_MS = 150;
+
+export interface R2SessionCheckpoint {
+  sessionKey: string;
+  batchId: number;
+  batchCode: string;
+  rootLabel: string;
+  lastFolder: string;
+  lastFilePath: string;
+  processedCount: number;
+  createdCount: number;
+  updatedCount: number;
+  deduplicatedCount: number;
+  failedCount: number;
+  ignoredCount: number;
+  updatedAt: number;
+  status: 'running' | 'paused' | 'error' | 'completed';
+}
 
 export async function hashBrowserFile(file: Blob, signal?: AbortSignal): Promise<string> {
   const hash = sha256.create();
@@ -17,22 +35,154 @@ export async function hashBrowserFile(file: Blob, signal?: AbortSignal): Promise
 
 function openCheckpoints(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
-    const request = indexedDB.open('fp-r2-upload-checkpoints', 1);
-    request.onupgradeneeded = () => request.result.createObjectStore('uploads');
+    const request = indexedDB.open('fp-r2-upload-checkpoints', 2);
+    request.onupgradeneeded = () => {
+      const db = request.result;
+      if (!db.objectStoreNames.contains('uploads')) db.createObjectStore('uploads');
+      if (!db.objectStoreNames.contains('session_state')) db.createObjectStore('session_state');
+      if (!db.objectStoreNames.contains('done_files')) db.createObjectStore('done_files');
+    };
     request.onsuccess = () => resolve(request.result);
     request.onerror = () => reject(new Error('Não foi possível abrir os checkpoints de retomada deste navegador.'));
     request.onblocked = () => reject(new Error('Feche outras abas para atualizar os checkpoints R2.'));
   });
 }
 
-async function checkpoint<T>(db: IDBDatabase, key: string, write?: T, remove = false): Promise<T | undefined> {
+async function storeOp<T>(
+  db: IDBDatabase,
+  storeName: 'uploads' | 'session_state' | 'done_files',
+  key: string,
+  write?: T,
+  remove = false
+): Promise<T | undefined> {
   return new Promise((resolve, reject) => {
-    const tx = db.transaction('uploads', write !== undefined || remove ? 'readwrite' : 'readonly');
-    const store = tx.objectStore('uploads');
+    const tx = db.transaction(storeName, write !== undefined || remove ? 'readwrite' : 'readonly');
+    const store = tx.objectStore(storeName);
     const op = remove ? store.delete(key) : write === undefined ? store.get(key) : store.put(write, key);
     tx.oncomplete = () => resolve(op.result as T | undefined);
     tx.onerror = tx.onabort = () => reject(new Error('Falha ao persistir checkpoint R2.'));
   });
+}
+
+async function checkpoint<T>(db: IDBDatabase, key: string, write?: T, remove = false): Promise<T | undefined> {
+  return storeOp<T>(db, 'uploads', key, write, remove);
+}
+
+export function buildDoneFileKey(batchId: number, relativePath: string, size: number, lastModified: number): string {
+  return `${batchId}|${relativePath}|${size}|${lastModified}`;
+}
+
+export async function isFileDoneInSession(
+  batchId: number,
+  relativePath: string,
+  size: number,
+  lastModified: number
+): Promise<boolean> {
+  try {
+    const db = await openCheckpoints();
+    try {
+      const val = await storeOp<number>(db, 'done_files', buildDoneFileKey(batchId, relativePath, size, lastModified));
+      return Boolean(val);
+    } finally {
+      db.close();
+    }
+  } catch {
+    return false;
+  }
+}
+
+export async function markFileDoneInSession(
+  batchId: number,
+  relativePath: string,
+  size: number,
+  lastModified: number
+): Promise<void> {
+  try {
+    const db = await openCheckpoints();
+    try {
+      await storeOp<number>(db, 'done_files', buildDoneFileKey(batchId, relativePath, size, lastModified), Date.now());
+    } finally {
+      db.close();
+    }
+  } catch {
+    // non-fatal
+  }
+}
+
+export async function saveSessionCheckpoint(state: R2SessionCheckpoint): Promise<void> {
+  try {
+    const db = await openCheckpoints();
+    try {
+      await storeOp<R2SessionCheckpoint>(db, 'session_state', state.sessionKey, state);
+    } finally {
+      db.close();
+    }
+  } catch {
+    // non-fatal
+  }
+}
+
+export async function readSessionCheckpoint(sessionKey: string): Promise<R2SessionCheckpoint | null> {
+  try {
+    const db = await openCheckpoints();
+    try {
+      return (await storeOp<R2SessionCheckpoint>(db, 'session_state', sessionKey)) || null;
+    } finally {
+      db.close();
+    }
+  } catch {
+    return null;
+  }
+}
+
+export async function listSessionCheckpoints(): Promise<R2SessionCheckpoint[]> {
+  try {
+    const db = await openCheckpoints();
+    try {
+      return await new Promise<R2SessionCheckpoint[]>((resolve) => {
+        const tx = db.transaction('session_state', 'readonly');
+        const req = tx.objectStore('session_state').getAll();
+        tx.oncomplete = () =>
+          resolve(
+            ((req.result as R2SessionCheckpoint[]) || []).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
+          );
+        tx.onerror = tx.onabort = () => resolve([]);
+      });
+    } finally {
+      db.close();
+    }
+  } catch {
+    return [];
+  }
+}
+
+export async function clearSessionCheckpoint(sessionKey: string, batchId?: number): Promise<void> {
+  try {
+    const db = await openCheckpoints();
+    try {
+      await storeOp(db, 'session_state', sessionKey, undefined, true);
+      if (batchId) {
+        await new Promise<void>((resolve) => {
+          const tx = db.transaction('done_files', 'readwrite');
+          const store = tx.objectStore('done_files');
+          const req = store.openCursor();
+          const prefix = `${batchId}|`;
+          req.onsuccess = () => {
+            const cursor = req.result;
+            if (!cursor) return;
+            if (String(cursor.key).startsWith(prefix)) cursor.delete();
+            cursor.continue();
+          };
+          tx.oncomplete = () => resolve();
+          tx.onerror = tx.onabort = () => resolve();
+        });
+      }
+    } finally {
+      db.close();
+    }
+  } catch {
+    // non-fatal
+  }
 }
 
 export function retryAfterMs(value: string | null, now = Date.now()) {
@@ -130,6 +280,9 @@ export async function transferBrowserR2File(params: {
         }
         if (!etag) throw new Error('Envio de bloco não confirmado pelo R2.');
         parts.push({ partNumber: p, etag });
+        if (p < total) {
+          await waitForRetry(PART_BREATHE_MS, signal);
+        }
       }
       await api('/multipart/complete', { itemId, objectKey: session.objectKey, uploadId: session.uploadId, parts });
     }
