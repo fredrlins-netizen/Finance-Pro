@@ -1,4 +1,5 @@
 import { apiFetch, getActiveUnitHeader, getAuthToken } from '../lib/api.ts';
+import { hashBrowserFile, transferBrowserR2File } from './r2BrowserTransfer.ts';
 
 export interface LookupTargetUnit {
   id: number;
@@ -188,11 +189,7 @@ function guessBrowserMime(file: File): string {
 }
 
 async function computeBrowserSha256(file: File): Promise<string> {
-  const buf = await file.arrayBuffer();
-  const digest = await crypto.subtle.digest('SHA-256', buf);
-  return Array.from(new Uint8Array(digest))
-    .map((b) => b.toString(16).padStart(2, '0'))
-    .join('');
+  return hashBrowserFile(file, activeAbortController?.signal);
 }
 
 const RETRYABLE_HTTP_STATUS = new Set([408, 425, 429, 500, 502, 503, 504]);
@@ -487,7 +484,10 @@ export async function startBrowserFolderSync(params: StartBrowserFolderSyncParam
     lastUpdatedAt: Date.now(),
   };
 
-  const commitState = () => {
+  let lastCommit = 0;
+  const commitState = (force = false) => {
+    if (!force && Date.now() - lastCommit < 200) return;
+    lastCommit = Date.now();
     counters.lastUpdatedAt = Date.now();
     currentSyncState = {
       ...counters,
@@ -627,6 +627,7 @@ export async function startBrowserFolderSync(params: StartBrowserFolderSyncParam
             body: JSON.stringify({
               sourceRootPath: selectedRootName || targetBatch.sourceRootPath,
               dryRun,
+              resumable: true,
               fallbackUnitId: fallbackUnit?.id,
               preferServerFallback: r2CorsBlocked,
               files: manifest.map(({ _file, displayFolderPath: _dfp, ...rest }) => rest),
@@ -695,7 +696,7 @@ export async function startBrowserFolderSync(params: StartBrowserFolderSyncParam
             errorMessage?: string;
           }> = [];
           let cursor = 0;
-          const workerCount = Math.min(3, uploadQueue.length);
+          const workerCount = Math.min(2, uploadQueue.length);
           await Promise.all(
             Array.from({ length: workerCount }, async () => {
               while (cursor < uploadQueue.length && !shouldCancel()) {
@@ -711,105 +712,12 @@ export async function startBrowserFolderSync(params: StartBrowserFolderSyncParam
                 );
                 try {
                   if (
-                    decision.uploadMode === 'r2_multipart' &&
-                    decision.objectKey &&
-                    decision.uploadId
+                    decision.uploadMode === 'r2_multipart'
                   ) {
-                    const totalParts = Math.ceil(source._file.size / PART_SIZE);
-                    const completedParts: Array<{ partNumber: number; etag: string }> = [];
-                    let signedUrls: Record<string, string> | null = null;
-
-                    if (!r2CorsBlocked) {
-                      const signedRes = await apiFetchWithRetry<{ partUrls: Record<string, string> }>(
-                        `/api/migration/batches/${targetBatch!.id}/multipart/sign-parts`,
-                        {
-                          method: 'POST',
-                          body: JSON.stringify({
-                            itemId,
-                            objectKey: decision.objectKey,
-                            uploadId: decision.uploadId,
-                            partNumbers: Array.from({ length: totalParts }, (_, i) => i + 1),
-                          }),
-                        },
-                        { maxAttempts: 4, shouldCancel, signal }
-                      );
-                      signedUrls = signedRes.partUrls;
-                    }
-
-                    for (let p = 1; p <= totalParts; p++) {
-                      if (shouldCancel()) {
-                        throw new DOMException('Operação cancelada pelo usuário.', 'AbortError');
-                      }
-                      const start = (p - 1) * PART_SIZE;
-                      const end = Math.min(start + PART_SIZE, source._file.size);
-                      const partSlice = source._file.slice(start, end);
-                      let partEtag = '';
-
-                      if (!r2CorsBlocked && signedUrls?.[String(p)]) {
-                        try {
-                          const putResp = await fetchWithRetry(
-                            signedUrls[String(p)],
-                            { method: 'PUT', body: partSlice },
-                            { maxAttempts: 3, shouldCancel, signal }
-                          );
-                          if (!putResp.ok) {
-                            throw new Error(`R2 UploadPart #${p} HTTP ${putResp.status}`);
-                          }
-                          partEtag = putResp.headers.get('etag') || putResp.headers.get('ETag') || '';
-                        } catch (directPartErr) {
-                          if (isAbortError(directPartErr)) throw directPartErr;
-                          if (isNetworkOrCorsTypeError(directPartErr)) {
-                            r2CorsBlocked = true;
-                          } else {
-                            throw directPartErr;
-                          }
-                        }
-                      }
-
-                      if (!partEtag) {
-                        const proxyResp = await fetchWithRetry(
-                          `/api/migration/batches/${targetBatch!.id}/multipart/proxy-part?objectKey=${encodeURIComponent(
-                            decision.objectKey
-                          )}&uploadId=${encodeURIComponent(decision.uploadId)}&partNumber=${p}`,
-                          {
-                            method: 'PUT',
-                            headers: {
-                              'x-unit-id': String(getActiveUnitHeader()),
-                              ...(token ? { Authorization: `Bearer ${token}` } : {}),
-                              'content-type': 'application/octet-stream',
-                            },
-                            body: partSlice,
-                          },
-                          { maxAttempts: 4, shouldCancel, signal }
-                        );
-                        if (!proxyResp.ok) {
-                          const errData = await proxyResp.json().catch(() => ({}));
-                          throw new Error(
-                            (errData as { error?: string }).error ||
-                              `Proxy UploadPart #${p} HTTP ${proxyResp.status}`
-                          );
-                        }
-                        const proxyJson = (await proxyResp.json().catch(() => ({}))) as { etag?: string };
-                        partEtag = proxyJson.etag || '';
-                      }
-
-                      completedParts.push({ partNumber: p, etag: partEtag });
-                    }
-
-                    await apiFetchWithRetry(
-                      `/api/migration/batches/${targetBatch!.id}/multipart/complete`,
-                      {
-                        method: 'POST',
-                        body: JSON.stringify({
-                          itemId,
-                          objectKey: decision.objectKey,
-                          uploadId: decision.uploadId,
-                          parts: completedParts,
-                        }),
-                      },
-                      { maxAttempts: 4, shouldCancel, signal }
-                    );
-                    committedItems.push({ itemId, storageUri: decision.storageUri, success: true });
+                    await transferBrowserR2File({
+                      file: source._file, hash: source.sha256Hash,
+                      batchId: targetBatch!.id, itemId, signal,
+                    });
                   } else if (
                     decision.uploadMode === 'r2_presigned' &&
                     decision.presignedPutUrl &&
@@ -963,8 +871,8 @@ export async function startBrowserFolderSync(params: StartBrowserFolderSyncParam
       }
       emitBatchUpdate(targetBatch.id, true);
       onToast?.('Processo de envio cancelado pelo usuário.');
-    } else if (!dryRun) {
-      await apiFetchWithRetry(
+    } else if (!dryRun && counters.failed === 0) {
+      const finalResult = await apiFetchWithRetry<{ batch: { status: string } }>(
         `/api/migration/batches/${targetBatch.id}/finalize`,
         {
           method: 'POST',
@@ -972,19 +880,26 @@ export async function startBrowserFolderSync(params: StartBrowserFolderSyncParam
         },
         { maxAttempts: 4 }
       );
-      counters.completed = true;
+      counters.completed = finalResult.batch?.status === 'concluido';
+      if (!counters.completed) counters.lastError = 'O lote ainda possui pendências. Confira os itens antes de considerar a transferência concluída.';
       emitBatchUpdate(targetBatch.id, true);
       onToast?.(
         counters.failed > 0
           ? `Subpastas processadas: ${counters.created} novos, ${counters.updated} atualizados, ${counters.deduplicated} deduplicados e ${counters.failed} falha(s).`
-          : `Subpastas criadas e envio concluído: ${counters.created} novos, ${counters.updated} atualizados, ${counters.deduplicated} deduplicados.`
+          : counters.completed
+            ? `Envio concluído: ${counters.created} novos, ${counters.updated} atualizados, ${counters.deduplicated} deduplicados.`
+            : counters.lastError
       );
-    } else {
+    } else if (dryRun) {
       counters.completed = true;
       emitBatchUpdate(targetBatch.id, true);
       onToast?.(
         `Simulação concluída: ${counters.created} seriam criados, ${counters.unmatched} sem contrato identificado.`
       );
+    } else {
+      counters.lastError = `${counters.failed} arquivo(s) com falha. Selecione a mesma pasta e o mesmo lote para retomar.`;
+      onToast?.(counters.lastError);
+      emitBatchUpdate(targetBatch.id, true);
     }
   } catch (err) {
     if (shouldCancel() || isAbortError(err)) {
@@ -1000,7 +915,7 @@ export async function startBrowserFolderSync(params: StartBrowserFolderSyncParam
     counters.running = false;
     counters.cancelling = false;
     counters.finishedAt = Date.now();
-    commitState();
+    commitState(true);
     notifyActivityStamp();
     apiFetch('/api/auth/activity', { method: 'POST' }).catch(() => {});
   }

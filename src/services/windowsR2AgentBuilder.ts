@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+
 export function buildWindowsR2AgentScript(params: {
   serverUrl: string;
   batchId: number;
@@ -8,14 +10,14 @@ export function buildWindowsR2AgentScript(params: {
   const safeServer = params.serverUrl.replace(/\/+$/, '');
   return `#!/usr/bin/env node
 /**
- * Invicta / FinancePro — Agente Local de Migração & Sincronização 64 GB -> Cloudflare R2 (bucketdainvicta)
+ * Invicta / FinancePro — Agente Local de Migração & Sincronização 70 GB -> Cloudflare R2 (bucketdainvicta)
  * Lote: ${params.batchCode} (#${params.batchId}) | Modo: ${params.syncMode}
  *
- * Requisitos: Node.js 18+ (zero dependências externas)
+ * Requisitos: Node.js 22+ (zero dependências externas)
  * Uso no Windows (PowerShell ou CMD):
  *   node invicta-r2-sync-${params.batchCode}.mjs --dir "D:\\Dados_Unidades"
  * Opções úteis:
- *   --concurrency 6     Número de uploads simultâneos (padrão: 6)
+ *   --concurrency 2     Número de uploads simultâneos (padrão: 2, máximo: 4)
  *   --dry-run           Apenas analisa pastas, vínculos e deduplicação sem enviar bytes
  *   --force-rescan      Ignora checkpoint local e revalida todos os hashes com o servidor
  */
@@ -74,7 +76,7 @@ function parseArgs(argv) {
     dir: '',
     unit: '',
     cookie: process.env.INVICTA_PROXY_COOKIE || '',
-    concurrency: 6,
+    concurrency: 2,
     dryRun: false,
     forceRescan: false,
   };
@@ -83,7 +85,7 @@ function parseArgs(argv) {
     if (k === '--dir' && argv[i + 1]) args.dir = argv[++i];
     else if (k === '--unit' && argv[i + 1]) args.unit = argv[++i];
     else if (k === '--cookie' && argv[i + 1]) args.cookie = argv[++i];
-    else if (k === '--concurrency' && argv[i + 1]) args.concurrency = Math.max(1, Math.min(16, Number(argv[++i]) || 6));
+    else if (k === '--concurrency' && argv[i + 1]) args.concurrency = Math.max(1, Math.min(4, Number(argv[++i]) || 2));
     else if (k === '--dry-run') args.dryRun = true;
     else if (k === '--force-rescan') args.forceRescan = true;
     else if (k === '--server' && argv[i + 1]) CONFIG.serverUrl = argv[++i].replace(/\\/+$/, '');
@@ -175,8 +177,11 @@ async function apiJson(endpointPath, method = 'GET', bodyObj = undefined, attemp
         throw err;
       }
 
-      if ((res.status === 429 || res.status === 502 || res.status === 503 || res.status === 504) && attempt < attempts - 1) {
-        await new Promise((r) => setTimeout(r, 1000 * Math.pow(2, attempt)));
+      if ([408, 425, 429, 500, 502, 503, 504].includes(res.status) && attempt < attempts - 1) {
+        const retry = res.headers.get('retry-after');
+        const seconds = Number(retry);
+        const retryMs = retry ? (Number.isFinite(seconds) ? seconds * 1000 : Date.parse(retry) - Date.now()) : 0;
+        await new Promise((r) => setTimeout(r, Math.max(Math.min(retryMs || 0, 900000), 1000 * Math.pow(2, attempt))));
         continue;
       }
 
@@ -187,7 +192,9 @@ async function apiJson(endpointPath, method = 'GET', bodyObj = undefined, attemp
         throw new Error(\`Resposta inválida (não-JSON, HTTP \${res.status}) de \${endpointPath}: \${text.slice(0, 160)}\`);
       }
       if (!res.ok) {
-        throw new Error(data?.error || \`HTTP \${res.status}: \${text.slice(0, 200)}\`);
+        const error = new Error(\`HTTP \${res.status}: \${data?.error || 'Falha na API'}\`);
+        error.noRetry = res.status >= 400 && res.status < 500 && ![408, 425, 429].includes(res.status);
+        throw error;
       }
       return data;
     } catch (err) {
@@ -486,7 +493,9 @@ async function main() {
   console.log('[Concluído] Sincronização finalizada com sucesso.');
 }
 
-main().catch((err) => {
+${readFileSync(new URL('./r2AgentRuntime.mjs', import.meta.url), 'utf8')}
+
+runResumableR2Agent({ args: parseArgs(process.argv), config: CONFIG, apiJson, matchUnit: matchUnitForFolder, guessMime }).catch((err) => {
   console.error('[Erro Fatal]', err?.message || err);
   process.exit(1);
 });
@@ -505,7 +514,7 @@ export function buildWindowsBatchLauncher(params: {
 chcp 65001 >nul
 setlocal
 echo ============================================================================
-echo   Invicta / FinancePro - Agente de Migracao 64GB -> Cloudflare R2
+ echo   Invicta / FinancePro - Agente de Migracao 70GB -> Cloudflare R2
 echo   Lote: ${params.batchCode}
 echo ============================================================================
 ${
@@ -523,7 +532,7 @@ if "%ROOT_DIR%"=="" (
   exit /b 1
 )
 if "%ROOT_DIR:~-1%"=="\\" set "ROOT_DIR=%ROOT_DIR:~0,-1%"
-node "%~dp0${params.scriptFileName}" --dir "%ROOT_DIR%" --concurrency 6
+node "%~dp0${params.scriptFileName}" --dir "%ROOT_DIR%" --concurrency 2
 echo.
 if errorlevel 1 (
   echo [ATENCAO] O envio via terminal foi interrompido. Se exibiu "[BLOQUEIO PROXY HTML]",

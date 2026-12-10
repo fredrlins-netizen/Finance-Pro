@@ -194,6 +194,13 @@ export function securityFirewallMiddleware(req: Request, res: Response, next: Ne
         res.setHeader('Retry-After', String(check.retryAfterSec));
         return res.status(429).json({ error: 'Taxa máxima de webhook excedida.' });
       }
+    } else if (/^\/api\/migration(?:\/|$)/.test(pathname)) {
+      // Separate bounded budget. Authentication/agent scope is still enforced by the routes.
+      const check = consumeRateLimit(`waf:migration:${ip}`, 600, 60 * 1000, now);
+      if (!check.allowed) {
+        res.setHeader('Retry-After', String(check.retryAfterSec));
+        return res.status(429).json({ error: 'Limite temporário da migração. O agente deve aguardar e retomar.' });
+      }
     } else if (pathname !== '/api/health') {
       const check = consumeRateLimit(`waf:api:${ip}`, 600, 60 * 1000, now);
       if (!check.allowed) {

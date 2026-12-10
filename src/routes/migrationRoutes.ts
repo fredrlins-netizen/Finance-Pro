@@ -16,9 +16,12 @@ import {
 import { type AuthRequest, requireAdmin, requireAuth } from '../middleware/auth.ts';
 import { parsePositiveIntId, sanitizeErrorMessage } from '../utils/validation.ts';
 import { resolveTrustedPublicOrigin } from '../utils/networkSecurity.ts';
+import { migrationHasPending, migrationObjectKey, R2_PART_BYTES, validPartNumbers, validateTransferSize } from '../utils/r2TransferPolicy.ts';
 import {
   canPreviewInline,
   completeR2MultipartUpload,
+  listMigrationR2Parts,
+  verifyMigrationR2Object,
   createR2PresignedUrl,
   getActiveR2ConfigForMigration,
   getBucketObjectBuffer,
@@ -373,7 +376,15 @@ export function registerMigrationRoutes(
         }>;
       };
 
-      if (!Array.isArray(files)) return res.status(400).json({ error: 'Manifesto inválido.' });
+      if (!Array.isArray(files) || files.length > 100) return res.status(400).json({ error: 'Manifesto inválido (máximo 100 arquivos por bloco).' });
+      for (const file of files) {
+        try {
+          migrationObjectKey(file.sha256Hash);
+          validateTransferSize(Number(file.sizeBytes));
+        } catch (error) {
+          return res.status(400).json({ error: (error as Error).message });
+        }
+      }
 
       const [allUnits, allAdmissions, allClients, allDocs, pendingResolvedItems, r2Cfg] = await Promise.all([
         db.select().from(units),
@@ -984,7 +995,14 @@ export function registerMigrationRoutes(
           continue;
         }
 
-        const [migItem] = await db
+        // Reuse unfinished items after a network/agent restart, rather than multiplying pending rows.
+        const [pendingItem] = await db.select().from(vaultMigrationItems).where(and(
+          eq(vaultMigrationItems.batchId, batchId),
+          eq(vaultMigrationItems.legacySourcePath, f.legacySourcePath || ''),
+          eq(vaultMigrationItems.sha256Hash, f.sha256Hash),
+          inArray(vaultMigrationItems.status, ['awaiting_upload', 'failed']),
+        )).orderBy(desc(vaultMigrationItems.id)).limit(1);
+        const [migItem] = pendingItem ? [pendingItem] : await db
           .insert(vaultMigrationItems)
           .values({
             batchId,
@@ -1010,10 +1028,17 @@ export function registerMigrationRoutes(
           .returning();
 
         const cleanHash = String(f.sha256Hash || '').toLowerCase();
-        const objectKey = `bucketdainvicta/objects/${cleanHash.slice(0, 2) || '00'}/${cleanHash || migItem.id}.bin`;
+        const objectKey = migrationObjectKey(cleanHash);
 
         if (r2Cfg) {
           const storageUri = `r2-s3://${r2Cfg.bucketName}/${objectKey}`;
+          if (req.body?.resumable === true) {
+            decisions.push({
+              legacySourcePath: f.legacySourcePath, action: actionType, itemScope, itemId: migItem.id,
+              uploadMode: 'r2_multipart', objectKey, storageUri,
+            });
+            continue;
+          }
           if (Number(f.sizeBytes || 0) >= 28 * 1024 * 1024) {
             const uploadId = await initiateR2MultipartUpload(r2Cfg, objectKey, {
               sha256: cleanHash,
@@ -1108,6 +1133,47 @@ export function registerMigrationRoutes(
   });
 
   // Sign R2 Multipart UploadPart URLs
+  // Reconstruct resumable sessions from the provider, not from client-supplied ETags.
+  app.post('/api/migration/batches/:id/items/:itemId/upload-session', requireAdminOrBatchAgent, async (req: AuthRequest, res) => {
+    try {
+      const batchId = parsePositiveIntId(req.params.id);
+      const itemId = parsePositiveIntId(req.params.itemId);
+      if (!batchId || !itemId) return res.status(400).json({ error: 'Item inválido.' });
+      const [item] = await db.select().from(vaultMigrationItems).where(and(
+        eq(vaultMigrationItems.id, itemId), eq(vaultMigrationItems.batchId, batchId),
+      )).limit(1);
+      if (!item) return res.status(404).json({ error: 'Item não encontrado neste lote.' });
+      const cfg = await getActiveR2ConfigForMigration();
+      if (!cfg) return res.status(409).json({ error: 'Configure Cloudflare R2 para envio direto e retomável.' });
+      validateTransferSize(Number(item.sizeBytes));
+      const objectKey = migrationObjectKey(item.sha256Hash);
+      const storageUri = `r2-s3://${cfg.bucketName}/${objectKey}`;
+      if (await verifyMigrationR2Object(cfg, objectKey, Number(item.sizeBytes))) {
+        return res.json({ complete: true, objectKey, storageUri, itemId });
+      }
+      const suppliedId = String(req.body?.uploadId || '');
+      if (suppliedId.length > 2048) return res.status(400).json({ error: 'UploadId inválido.' });
+      const remoteParts = suppliedId ? await listMigrationR2Parts(cfg, objectKey, suppliedId) : null;
+      const uploadId = remoteParts === null
+        ? await initiateR2MultipartUpload(cfg, objectKey, {
+          sha256: item.sha256Hash, originalName: item.fileName,
+          originalMime: item.mimeType || 'application/octet-stream', logicalFolder: item.unitFolderPath || '',
+        })
+        : suppliedId;
+      res.json({ complete: false, itemId, objectKey, storageUri, uploadId, partSize: R2_PART_BYTES, parts: remoteParts || [] });
+    } catch (error) {
+      res.status(500).json({ error: sanitizeErrorMessage(error, 'Falha ao recuperar sessão de envio R2.') });
+    }
+  });
+
+  async function uploadItemMatches(batchId: number, itemId: unknown, objectKey: string) {
+    const id = parsePositiveIntId(itemId);
+    if (!id) return false;
+    const [item] = await db.select({ sha256Hash: vaultMigrationItems.sha256Hash }).from(vaultMigrationItems)
+      .where(and(eq(vaultMigrationItems.id, id), eq(vaultMigrationItems.batchId, batchId))).limit(1);
+    return Boolean(item && migrationObjectKey(item.sha256Hash) === objectKey);
+  }
+
   app.post('/api/migration/batches/:id/multipart/sign-parts', requireAdminOrBatchAgent, async (req: AuthRequest, res) => {
     try {
       const batchId = parsePositiveIntId(req.params.id);
@@ -1122,11 +1188,12 @@ export function registerMigrationRoutes(
         uploadId: string;
         partNumbers: number[];
       };
-      if (!objectKey || !uploadId || !Array.isArray(partNumbers) || !String(objectKey).startsWith('bucketdainvicta/objects/')) {
+      if (!objectKey || !uploadId || !validPartNumbers(partNumbers) ||
+        !await uploadItemMatches(batchId, req.body.itemId, objectKey)) {
         return res.status(400).json({ error: 'Parâmetros multipart inválidos.' });
       }
       const partUrls: Record<string, string> = {};
-      for (const pn of partNumbers.slice(0, 10000)) {
+      for (const pn of partNumbers) {
         partUrls[String(pn)] = createR2PresignedUrl({
           method: 'PUT',
           endpoint: r2Cfg.endpoint,
@@ -1166,7 +1233,8 @@ export function registerMigrationRoutes(
         const objectKey = String(req.query.objectKey || '').trim();
         const uploadId = String(req.query.uploadId || '').trim();
         const partNumber = parsePositiveIntId(req.query.partNumber);
-        if (!objectKey || !uploadId || !partNumber || !objectKey.startsWith('bucketdainvicta/objects/')) {
+        if (!objectKey || !uploadId || !partNumber || partNumber > 10000 ||
+          !await uploadItemMatches(batchId, req.query.itemId, objectKey)) {
           return res.status(400).json({ error: 'Parâmetros multipart proxy inválidos.' });
         }
 
@@ -1214,10 +1282,19 @@ export function registerMigrationRoutes(
         uploadId: string;
         parts: Array<{ partNumber: number; etag: string }>;
       };
-      if (!objectKey || !uploadId || !String(objectKey).startsWith('bucketdainvicta/objects/')) {
+      if (!objectKey || !uploadId || !Array.isArray(parts) || parts.length > 10000 ||
+        !parts.length || parts.some((p, i) => p.partNumber !== i + 1 || typeof p.etag !== 'string' || !p.etag) ||
+        !await uploadItemMatches(batchId, req.body.itemId, objectKey)) {
         return res.status(400).json({ error: 'Parâmetros multipart inválidos.' });
       }
-      await completeR2MultipartUpload(r2Cfg, objectKey, uploadId, parts || []);
+      const [item] = await db.select({ sizeBytes: vaultMigrationItems.sizeBytes }).from(vaultMigrationItems)
+        .where(and(eq(vaultMigrationItems.id, Number(req.body.itemId)), eq(vaultMigrationItems.batchId, batchId))).limit(1);
+      if (!await verifyMigrationR2Object(r2Cfg, objectKey, Number(item.sizeBytes))) {
+        await completeR2MultipartUpload(r2Cfg, objectKey, uploadId, parts);
+        if (!await verifyMigrationR2Object(r2Cfg, objectKey, Number(item.sizeBytes))) {
+          return res.status(409).json({ error: 'Objeto ainda não confirmado no R2.' });
+        }
+      }
       res.json({ ok: true });
     } catch (error) {
       res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao concluir multipart R2.') });
@@ -1441,7 +1518,14 @@ export function registerMigrationRoutes(
           continue;
         }
 
+        if (item.status === 'completed') { committed++; continue; }
         if (entry.storageUri) {
+          const cfg = await getActiveR2ConfigForMigration();
+          const objectKey = migrationObjectKey(item.sha256Hash);
+          if (!cfg || entry.storageUri !== `r2-s3://${cfg.bucketName}/${objectKey}` ||
+              !await verifyMigrationR2Object(cfg, objectKey, Number(item.sizeBytes))) {
+            return res.status(409).json({ error: 'Upload R2 não confirmado. Retome o item antes de concluir.' });
+          }
           await finalizeSingleCommittedItem({ batchId, item, storageUri: entry.storageUri });
           committed++;
         }
@@ -1466,15 +1550,20 @@ export function registerMigrationRoutes(
         .limit(1);
       if (!batch) return res.status(404).json({ error: 'Lote não encontrado.' });
 
-      const batchItems = await db
-        .select({ status: vaultMigrationItems.status })
+      const [counts] = await db
+        .select({
+          unmatched: sql<number>`count(*) filter (where ${vaultMigrationItems.status} = 'unmatched')::int`,
+          failed: sql<number>`count(*) filter (where ${vaultMigrationItems.status} = 'failed')::int`,
+          awaiting: sql<number>`count(*) filter (where ${vaultMigrationItems.status} not in ('completed', 'unmatched', 'failed', 'blocked'))::int`,
+          blocked: sql<number>`count(*) filter (where ${vaultMigrationItems.status} = 'blocked')::int`,
+        })
         .from(vaultMigrationItems)
         .where(eq(vaultMigrationItems.batchId, batchId));
-      const actualUnmatched = batchItems.filter((i) => i.status === 'unmatched').length;
-      const actualFailed = batchItems.filter((i) => i.status === 'failed').length;
+      const actualUnmatched = counts.unmatched;
+      const actualFailed = counts.failed;
 
       const nextStatus =
-        actualUnmatched > 0 || actualFailed > 0 ? 'concluido_com_pendencias' : 'concluido';
+        migrationHasPending(counts) ? 'concluido_com_pendencias' : 'concluido';
       const [updated] = await db
         .update(vaultMigrationBatches)
         .set({

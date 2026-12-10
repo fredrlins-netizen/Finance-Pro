@@ -345,10 +345,53 @@ export async function completeR2MultipartUpload(
     body: new Uint8Array(bodyBuf),
     signal: AbortSignal.timeout(60000),
   });
-  if (!res.ok) {
-    const txt = await res.text().catch(() => '');
+  const txt = await res.text();
+  if (!res.ok || /<Error[\s>]/.test(txt)) {
     throw new Error(`Falha ao concluir Multipart Upload no R2 (HTTP ${res.status}): ${txt.slice(0, 200)}`);
   }
+}
+
+// Check remote size before registering a direct upload. ETag is not a SHA-256 checksum.
+export async function verifyMigrationR2Object(cfg: CloudflareR2Config, objectKey: string, size: number) {
+  const res = await fetchR2Signed(cfg, 'HEAD', cfg.bucketName, objectKey);
+  if (res.status === 404) return false;
+  if (!res.ok) throw new Error(`Falha ao conferir objeto R2 (HTTP ${res.status}).`);
+  if (Number(res.headers.get('content-length')) !== size || !res.headers.has('content-length')) {
+    throw new Error('O tamanho armazenado no R2 não corresponde ao arquivo de origem.');
+  }
+  return true;
+}
+
+export async function listMigrationR2Parts(cfg: CloudflareR2Config, objectKey: string, uploadId: string) {
+  const parts: Array<{ partNumber: number; etag: string; size: number }> = [];
+  let marker = '';
+  for (let page = 0; page < 11; page++) {
+    const signed = signR2Request({
+      method: 'GET', endpoint: cfg.endpoint,
+      path: `/${cfg.bucketName}/${objectKey}`,
+      query: { uploadId, 'max-parts': '1000', ...(marker ? { 'part-number-marker': marker } : {}) },
+      accessKeyId: cfg.accessKeyId, secretAccessKey: cfg.secretAccessKey, region: 'auto',
+    });
+    const res = await fetch(signed.url, {
+      headers: Object.fromEntries(Object.entries(signed.headers).filter(([k]) => k !== 'host')),
+      signal: AbortSignal.timeout(30_000),
+    });
+    if (res.status === 404) return null; // Expired / aborted upload; start a new one.
+    const xml = await res.text();
+    if (!res.ok || /<Error[\s>]/.test(xml)) throw new Error(`Falha ao retomar partes R2 (HTTP ${res.status}).`);
+    for (const match of xml.matchAll(/<Part>([\s\S]*?)<\/Part>/g)) {
+      const partNumber = Number(match[1].match(/<PartNumber>(\d+)<\/PartNumber>/)?.[1]);
+      const etag = (match[1].match(/<ETag>([\s\S]*?)<\/ETag>/)?.[1] || '').replace(/&quot;/g, '"');
+      const size = Number(match[1].match(/<Size>(\d+)<\/Size>/)?.[1]);
+      if (!partNumber || !etag || !Number.isSafeInteger(size)) throw new Error('Resposta de partes R2 inválida.');
+      parts.push({ partNumber, etag, size });
+    }
+    if (!/<IsTruncated>true<\/IsTruncated>/.test(xml)) return parts;
+    const next = xml.match(/<NextPartNumberMarker>(\d+)<\/NextPartNumberMarker>/)?.[1];
+    if (!next || next === marker) throw new Error('Paginação de partes R2 inválida.');
+    marker = next;
+  }
+  throw new Error('Quantidade de partes R2 acima do limite.');
 }
 
 export async function abortR2MultipartUpload(

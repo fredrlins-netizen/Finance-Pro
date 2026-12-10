@@ -194,7 +194,7 @@ export const ConfigR2MigrationView: React.FC<ConfigR2MigrationViewProps> = ({ ws
   const [itemsLoading, setItemsLoading] = useState(false);
 
   // New batch form
-  const [newTitle, setNewTitle] = useState('Sincronização Matriz & Filiais (Base 64 GB)');
+  const [newTitle, setNewTitle] = useState('Sincronização Matriz & Filiais (Base 70 GB)');
   const [newSyncMode, setNewSyncMode] = useState<'incremental' | 'mirror_review'>('incremental');
   const [newSourcePath, setNewSourcePath] = useState(DEFAULT_WINDOWS_ROOT);
   const [busy, setBusy] = useState(false);
@@ -217,7 +217,7 @@ export const ConfigR2MigrationView: React.FC<ConfigR2MigrationViewProps> = ({ ws
   // Direct Browser Folder Sync (background singleton manager — survives route/screen switches)
   const dirInputRef = useRef<HTMLInputElement | null>(null);
   const [browserDryRun, setBrowserDryRun] = useState(false);
-  const [browserSubfoldersOnly, setBrowserSubfoldersOnly] = useState(true);
+  const [browserSubfoldersOnly, setBrowserSubfoldersOnly] = useState(false);
   const [browserTargetUnitId, setBrowserTargetUnitId] = useState<string>('auto');
   const [pendingFolderPick, setPendingFolderPick] = useState<PendingFolderPick | null>(null);
   const browserSync = useSyncExternalStore(subscribeR2Sync, getR2SyncSnapshot);
@@ -354,7 +354,7 @@ export const ConfigR2MigrationView: React.FC<ConfigR2MigrationViewProps> = ({ ws
     const timer = window.setInterval(() => {
       loadBatchesOnly(true);
       loadItems(true);
-    }, 3000);
+    }, 10_000);
     return () => window.clearInterval(timer);
   }, [selectedBatch, browserSync?.running, loadBatchesOnly, loadItems]);
 
@@ -1037,6 +1037,13 @@ export const ConfigR2MigrationView: React.FC<ConfigR2MigrationViewProps> = ({ ws
       </div>
 
       {/* Direct Browser Folder Sync — always available even when no batch exists yet */}
+      <p className="rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm text-amber-950 dark:bg-amber-950 dark:text-amber-100">
+        Para bases de 70 GB, prefira o Agente Windows (.mjs + .bat), com Node.js 22 ou superior.
+        Ele envia dois arquivos simultaneamente, salva checkpoints na origem e retoma blocos recebidos pelo R2.
+        Baixe a versão atualizada e execute no computador que contém as pastas. Mantenha esse computador ligado.
+        No navegador, a aba precisa permanecer aberta; após uma queda, selecione a mesma pasta e o mesmo lote para retomar.
+        Os arquivos originais não são excluídos.
+      </p>
       <div className="rounded-xl border-2 border-emerald-400 bg-emerald-50/70 p-4 text-black space-y-3 dark:border-emerald-700 dark:bg-emerald-950/30 dark:text-slate-100">
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
           <div>
