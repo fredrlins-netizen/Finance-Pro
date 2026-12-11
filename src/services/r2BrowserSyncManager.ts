@@ -70,6 +70,8 @@ export type MigrationIssueCategory = 'failed' | 'blocked' | 'unmatched' | 'skipp
 export interface MigrationIssueEntry {
   id: string;
   category: MigrationIssueCategory;
+  /** Unidade (pasta da unidade ou unidade padrão) do arquivo com problema. */
+  unitName?: string;
   folderPath: string;
   fileName: string;
   relativePath: string;
@@ -742,6 +744,16 @@ export async function startBrowserFolderSync(params: StartBrowserFolderSyncParam
     emitSync();
   };
 
+  // Identifica a unidade do arquivo pela mesma regra usada no manifesto de envio
+  const resolveIssueUnitLabel = (relativePath: string): string => {
+    const parts = String(relativePath || '').split('/').filter(Boolean);
+    const childUnit = parts.length >= 3 ? matchUnitFromFolderName(parts[1], targetUnits) : null;
+    const unit = childUnit || fallbackUnit;
+    if (unit) return `${unit.code} - ${unit.name}`;
+    if (parts.length >= 3) return limitFolderName(parts[1]);
+    return selectedRootName || '(não identificada)';
+  };
+
   const recordIssue = (
     category: MigrationIssueCategory,
     folderPath: string,
@@ -756,6 +768,7 @@ export async function startBrowserFolderSync(params: StartBrowserFolderSyncParam
       {
         id,
         category,
+        unitName: resolveIssueUnitLabel(relativePath),
         folderPath: folderPath || '(raiz)',
         fileName,
         relativePath,
@@ -868,6 +881,27 @@ export async function startBrowserFolderSync(params: StartBrowserFolderSyncParam
   let filesSinceCleanup = 0;
   let lastUiRefreshAt = Date.now();
 
+  // Nunca deixa um pacote com erro interromper a fila: registra os arquivos em "Falhas" e segue
+  const processChunkSafely = async (slice: BrowserSyncSourceItem[]) => {
+    try {
+      await processChunk(slice);
+    } catch (err) {
+      if (shouldCancel()) throw err;
+      const msg = err instanceof Error ? err.message : String(err);
+      counters.lastError = msg;
+      for (const item of slice) {
+        const rel = item.relativePath || item.file.webkitRelativePath || item.file.name;
+        const folder = rel.includes('/') ? rel.split('/').slice(1, -1).map(limitFolderName).join('/') : selectedRootName;
+        counters.failed++;
+        recordIssue('failed', folder, item.file.name, rel, item.file.size, msg);
+        upsertProcessingEntry(rel, folder, item.file.name, 'erro', item.file.size);
+      }
+      counters.processedFiles += slice.length;
+      if (counters.totalFiles < counters.processedFiles) counters.totalFiles = counters.processedFiles;
+      commitState(true);
+    }
+  };
+
   const processChunk = async (slice: BrowserSyncSourceItem[]) => {
     if (shouldCancel() || slice.length === 0) return;
     chunkIndex++;
@@ -955,7 +989,7 @@ export async function startBrowserFolderSync(params: StartBrowserFolderSyncParam
               _file: f,
             });
           } catch (hashErr) {
-            if (isAbortError(hashErr) || shouldCancel()) throw hashErr;
+            if (shouldCancel()) throw hashErr;
             const reason = formatFsAccessError(hashErr, false);
             counters.failed++;
             counters.lastError = reason;
@@ -1210,7 +1244,8 @@ export async function startBrowserFolderSync(params: StartBrowserFolderSyncParam
               );
               await sleepCancellable(FILE_BREATHE_MS);
             } catch (err) {
-              if (isAbortError(err) || shouldCancel()) {
+              // Só interrompe se o usuário cancelou; qualquer outra falha vai para "Falhas" e a fila segue
+              if (shouldCancel()) {
                 return;
               }
               const errMsg = err instanceof Error ? err.message : String(err);
@@ -1236,9 +1271,13 @@ export async function startBrowserFolderSync(params: StartBrowserFolderSyncParam
                 'erro',
                 source.sizeBytes
               );
-              // Marca ponto de parada e libera memória transitória antes de continuar
-              await persistCheckpoint('error', source.legacySourcePath, source.displayFolderPath);
-              await releaseTransientMemory(1000);
+              // Marca ponto de parada e libera memória transitória antes de continuar (sem derrubar a fila)
+              try {
+                await persistCheckpoint('error', source.legacySourcePath, source.displayFolderPath);
+                await releaseTransientMemory(1000);
+              } catch {
+                // best effort
+              }
             }
           }
 
@@ -1256,12 +1295,16 @@ export async function startBrowserFolderSync(params: StartBrowserFolderSyncParam
         }
         break; // pacote concluído com sucesso
       } catch (chunkErr) {
-        if (isAbortError(chunkErr) || shouldCancel()) return;
+        if (shouldCancel()) return;
         const msg = chunkErr instanceof Error ? chunkErr.message : String(chunkErr);
         counters.lastError = msg;
         // Marca o ponto de parada, limpa memória transitória e tenta retomar automaticamente
-        await persistCheckpoint('error', lastRelInChunk, lastFolderInChunk);
-        await releaseTransientMemory(chunkAttempt * 3000);
+        try {
+          await persistCheckpoint('error', lastRelInChunk, lastFolderInChunk);
+          await releaseTransientMemory(chunkAttempt * 3000);
+        } catch {
+          // best effort
+        }
         if (chunkAttempt >= 3) {
           counters.failed += pendingSlice.length;
           for (const item of pendingSlice) {
@@ -1350,11 +1393,11 @@ export async function startBrowserFolderSync(params: StartBrowserFolderSyncParam
         if (buffer.length >= CHUNK_SIZE) {
           const toRun = buffer;
           buffer = [];
-          await processChunk(toRun);
+          await processChunkSafely(toRun);
         }
       }
       if (!shouldCancel() && buffer.length > 0) {
-        await processChunk(buffer);
+        await processChunkSafely(buffer);
       }
       counters.totalKnown = true;
       if (counters.totalFiles === 0 && !shouldCancel()) {
@@ -1390,7 +1433,7 @@ export async function startBrowserFolderSync(params: StartBrowserFolderSyncParam
           counters.currentTopSubfolder = firstParts[1];
           counters.subfolderIndex = Math.max(1, topFolders.indexOf(firstParts[1]) + 1);
         }
-        await processChunk(slice);
+        await processChunkSafely(slice);
       }
     }
 

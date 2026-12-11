@@ -901,6 +901,7 @@ export const ConfigR2MigrationView: React.FC<ConfigR2MigrationViewProps> = ({ ws
       {
         key: string;
         category: 'failed' | 'blocked' | 'unmatched' | 'skipped_root';
+        unitName: string;
         folderPath: string;
         fileName: string;
         relativePath: string;
@@ -914,6 +915,7 @@ export const ConfigR2MigrationView: React.FC<ConfigR2MigrationViewProps> = ({ ws
       byKey.set(`${live.category}:${live.relativePath}`, {
         key: `${live.category}:${live.relativePath}`,
         category: live.category,
+        unitName: live.unitName || '(não identificada)',
         folderPath: live.folderPath,
         fileName: live.fileName,
         relativePath: live.relativePath,
@@ -931,6 +933,10 @@ export const ConfigR2MigrationView: React.FC<ConfigR2MigrationViewProps> = ({ ws
         byKey.set(k, {
           key: k,
           category: cat,
+          unitName: (() => {
+            const u = it.unitId ? targetUnits.find((x) => x.id === it.unitId) : null;
+            return u ? `${u.code} - ${u.name}` : it.unitFolderName || it.extractedUnitCode || '(não identificada)';
+          })(),
           folderPath: it.unitFolderPath || it.contractFolderName || it.unitFolderName || '(raiz)',
           fileName: it.fileName,
           relativePath: rel,
@@ -948,7 +954,7 @@ export const ConfigR2MigrationView: React.FC<ConfigR2MigrationViewProps> = ({ ws
     }
 
     return Array.from(byKey.values());
-  }, [browserSync?.issues, serverIssueItems]);
+  }, [browserSync?.issues, serverIssueItems, targetUnits]);
 
   const filteredIssues = useMemo(() => {
     return mergedIssues.filter((item) => {
@@ -978,7 +984,7 @@ export const ConfigR2MigrationView: React.FC<ConfigR2MigrationViewProps> = ({ ws
       return;
     }
     const esc = (v: unknown) => `"${String(v ?? '').replace(/"/g, '""')}"`;
-    const header = ['Categoria', 'Pasta/Subpasta', 'Arquivo', 'Caminho Relativo', 'Tamanho (bytes)', 'Motivo'];
+    const header = ['Categoria', 'Unidade', 'Pasta/Subpasta', 'Arquivo', 'Caminho Relativo', 'Tamanho (bytes)', 'Motivo'];
     const rows = filteredIssues.map((it) => [
       it.category === 'failed'
         ? 'Falha'
@@ -987,6 +993,7 @@ export const ConfigR2MigrationView: React.FC<ConfigR2MigrationViewProps> = ({ ws
         : it.category === 'skipped_root'
         ? 'Ignorado (Raiz)'
         : 'Sem Contrato',
+      it.unitName,
       it.folderPath,
       it.fileName,
       it.relativePath,
@@ -1205,10 +1212,11 @@ export const ConfigR2MigrationView: React.FC<ConfigR2MigrationViewProps> = ({ ws
           </div>
 
           <div className="overflow-x-auto max-h-[460px] overflow-y-auto rounded-lg border border-slate-200 dark:border-slate-700">
-            <table className="w-full min-w-[780px] text-left text-xs">
+            <table className="w-full min-w-[960px] text-left text-xs">
               <thead className="sticky top-0 z-10 bg-slate-100 border-b border-slate-200 text-[11px] font-semibold text-slate-700 dark:bg-slate-800 dark:border-slate-700 dark:text-slate-200">
                 <tr>
                   <th className="px-3 py-2">Categoria</th>
+                  <th className="px-3 py-2">Unidade</th>
                   <th className="px-3 py-2">Pasta / Subpasta</th>
                   <th className="px-3 py-2">Arquivo</th>
                   <th className="px-3 py-2">Tamanho</th>
@@ -1218,14 +1226,14 @@ export const ConfigR2MigrationView: React.FC<ConfigR2MigrationViewProps> = ({ ws
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
                 {serverIssuesLoading && filteredIssues.length === 0 && (
                   <tr>
-                    <td colSpan={5} className="px-3 py-6 text-center text-slate-500">
+                    <td colSpan={6} className="px-3 py-6 text-center text-slate-500">
                       Carregando registros de falhas e ignorados...
                     </td>
                   </tr>
                 )}
                 {!serverIssuesLoading && filteredIssues.length === 0 && (
                   <tr>
-                    <td colSpan={5} className="px-3 py-8 text-center text-emerald-700 font-semibold dark:text-emerald-300">
+                    <td colSpan={6} className="px-3 py-8 text-center text-emerald-700 font-semibold dark:text-emerald-300">
                       Nenhuma falha ou arquivo ignorado encontrado nesta sessão.
                     </td>
                   </tr>
@@ -1250,6 +1258,9 @@ export const ConfigR2MigrationView: React.FC<ConfigR2MigrationViewProps> = ({ ws
                           ? 'Ignorado (Raiz)'
                           : 'Sem Contrato'}
                       </span>
+                    </td>
+                    <td className="px-3 py-2 text-[11px] font-semibold text-slate-800 dark:text-slate-200 max-w-[200px] truncate" title={it.unitName}>
+                      {it.unitName}
                     </td>
                     <td className="px-3 py-2 font-mono text-[11px] text-slate-700 dark:text-slate-300 max-w-[260px] truncate" title={it.folderPath}>
                       {it.folderPath}
