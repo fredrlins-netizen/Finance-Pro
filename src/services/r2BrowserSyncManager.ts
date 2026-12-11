@@ -871,9 +871,10 @@ export async function startBrowserFolderSync(params: StartBrowserFolderSyncParam
   }, 90_000);
 
   // Carga reduzida para evitar sobrecarga no bucket R2 e no Replit
-  const CHUNK_SIZE = 6;
-  const FILE_BREATHE_MS = 250;
-  const CHUNK_BREATHE_MS = 400;
+  const CHUNK_SIZE = 12;
+  const UPLOAD_CONCURRENCY = 3;
+  const FILE_BREATHE_MS = 40;
+  const CHUNK_BREATHE_MS = 120;
   const CLEANUP_EVERY_FILES = 48;
   const token = getAuthToken();
   let r2CorsBlocked = false;
@@ -1131,9 +1132,10 @@ export async function startBrowserFolderSync(params: StartBrowserFolderSyncParam
             errorMessage?: string;
           }> = [];
 
-          // Envio estritamente sequencial (1 arquivo por vez) para não sobrecarregar o R2 nem o Replit
-          for (const entry of uploadQueue) {
-            if (shouldCancel()) break;
+          // Envio paralelo moderado: poucos arquivos ao mesmo tempo, direto do navegador para o R2
+          let uploadCursor = 0;
+          const uploadOne = async (entry: (typeof uploadQueue)[number]) => {
+            if (shouldCancel()) return;
             const { decision, source } = entry;
             const itemId = Number(decision.itemId || 0);
             upsertProcessingEntry(
@@ -1279,7 +1281,14 @@ export async function startBrowserFolderSync(params: StartBrowserFolderSyncParam
                 // best effort
               }
             }
-          }
+          };
+          await Promise.all(
+            Array.from({ length: Math.min(UPLOAD_CONCURRENCY, uploadQueue.length) }, async () => {
+              while (uploadCursor < uploadQueue.length && !shouldCancel()) {
+                await uploadOne(uploadQueue[uploadCursor++]);
+              }
+            })
+          );
 
           const needCommit = committedItems.filter((c) => c.storageUri || !c.success);
           if (needCommit.length > 0 && !shouldCancel()) {

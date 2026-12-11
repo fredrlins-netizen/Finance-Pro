@@ -1631,7 +1631,7 @@ export const ConfigR2MigrationView: React.FC<ConfigR2MigrationViewProps> = ({ ws
                   <span className="font-mono">{browserSync.currentTopSubfolder}</span>
                 </span>
                 <span className="font-mono text-[10px] text-slate-600 dark:text-slate-300">
-                  Carga leve (6/pacote · 1 envio por vez)
+                  Carga equilibrada (12/pacote · 3 envios simultâneos)
                   {browserSync.memoryCleanupCount > 0 ? ` · Memória limpa ${browserSync.memoryCleanupCount}x` : ''}
                   {browserSync.resumedSkippedCount > 0 ? ` · ${browserSync.resumedSkippedCount} pulado(s) na retomada` : ''}
                 </span>

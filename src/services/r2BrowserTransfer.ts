@@ -2,7 +2,7 @@ import { sha256 } from '@noble/hashes/sha2.js';
 import { apiFetch, getActiveUnitHeader, getAuthToken } from '../lib/api.ts';
 
 const PART_BYTES = 8 * 1024 * 1024;
-const PART_BREATHE_MS = 150;
+const PART_CONCURRENCY = 2;
 
 export interface R2SessionCheckpoint {
   sessionKey: string;
@@ -242,11 +242,13 @@ export async function transferBrowserR2File(params: {
       const remote = new Map((session.parts || []).map((p) => [p.partNumber, p]));
       const parts: Array<{ partNumber: number; etag: string }> = [];
       let useProxy = false;
-      for (let p = 1; p <= total; p++) {
+      // Até 2 blocos de 8 MB em paralelo por arquivo (memória limitada a ~16 MB por arquivo)
+      let nextPart = 1;
+      const sendPart = async (p: number) => {
         signal.throwIfAborted();
         const bytes = file.slice((p - 1) * PART_BYTES, p * PART_BYTES);
         const previous = remote.get(p);
-        if (previous?.size === bytes.size && previous.etag) { parts.push({ partNumber: p, etag: previous.etag }); continue; }
+        if (previous?.size === bytes.size && previous.etag) { parts.push({ partNumber: p, etag: previous.etag }); return; }
         let etag = '';
         if (!useProxy) {
           try {
@@ -283,10 +285,16 @@ export async function transferBrowserR2File(params: {
         }
         if (!etag) throw new Error('Envio de bloco não confirmado pelo R2.');
         parts.push({ partNumber: p, etag });
-        if (p < total) {
-          await waitForRetry(PART_BREATHE_MS, signal);
-        }
-      }
+      };
+      await Promise.all(
+        Array.from({ length: Math.min(PART_CONCURRENCY, total) }, async () => {
+          while (nextPart <= total) {
+            const p = nextPart++;
+            await sendPart(p);
+          }
+        })
+      );
+      parts.sort((x, y) => x.partNumber - y.partNumber);
       await api('/multipart/complete', { itemId, objectKey: session.objectKey, uploadId: session.uploadId, parts });
     }
     const commit = await api<{ committed: number }>('/commit-items', {
