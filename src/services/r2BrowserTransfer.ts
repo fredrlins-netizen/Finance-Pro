@@ -275,7 +275,10 @@ export async function transferBrowserR2File(params: {
               ...(token ? { Authorization: `Bearer ${token}` } : {}),
             },
           }, signal);
-          if (!res.ok) { await res.body?.cancel(); throw new Error(`Falha ao enviar bloco R2 (HTTP ${res.status}).`); }
+          if (!res.ok) {
+            const detail = ((await res.json().catch(() => ({}))) as { error?: string }).error;
+            throw new Error(`Falha ao enviar bloco R2 (HTTP ${res.status})${detail ? `: ${detail}` : '.'}`);
+          }
           etag = ((await res.json()) as { etag: string }).etag;
         }
         if (!etag) throw new Error('Envio de bloco não confirmado pelo R2.');

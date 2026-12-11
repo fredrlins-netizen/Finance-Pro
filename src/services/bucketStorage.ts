@@ -134,7 +134,7 @@ export function signR2Request(params: {
   const basePath = endpointUrl.pathname.replace(/\/+$/, '');
   const canonicalUri = encodeS3Path(`${basePath}${params.path.startsWith('/') ? params.path : `/${params.path}`}`);
 
-  const queryEntries = Object.entries(params.query || {}).sort(([a], [b]) => a.localeCompare(b));
+  const queryEntries = Object.entries(params.query || {}).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)); // SigV4 exige ordenação por byte
   const canonicalQueryString = queryEntries
     .map(([k, v]) => `${encodeRfc3986(k)}=${encodeRfc3986(v)}`)
     .join('&');
@@ -228,7 +228,7 @@ export function createR2PresignedUrl(params: {
   };
 
   const canonicalQueryString = Object.entries(allQuery)
-    .sort(([a], [b]) => a.localeCompare(b))
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)) // SigV4 exige ordenação por byte (maiúsculas antes de minúsculas)
     .map(([k, v]) => `${encodeRfc3986(k)}=${encodeRfc3986(v)}`)
     .join('&');
 
