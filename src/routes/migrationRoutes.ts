@@ -493,8 +493,12 @@ export function registerMigrationRoutes(
       const docByUnitLogicalKey = new Map<string, (typeof allDocs)[number]>();
       const docByUnitAndHash = new Map<string, (typeof allDocs)[number]>();
       const storageUriBySha = new Map<string, string>();
+      // Com o R2 ativo, arquivos gravados no armazenamento local do servidor (bucket:// ou vault://)
+      // não contam como "já enviados": são reenviados ao R2 e o registro é corrigido.
+      const isLocalStoredUri = (uri?: string | null) =>
+        Boolean(r2Cfg) && Boolean(uri) && !/^r2(-s3)?:\/\//i.test(String(uri));
       for (const d of allDocs) {
-        if (d.sha256Hash && d.storageUri && !d.storageUri.endsWith('pending-sync')) {
+        if (d.sha256Hash && d.storageUri && !d.storageUri.endsWith('pending-sync') && !isLocalStoredUri(d.storageUri)) {
           storageUriBySha.set(d.sha256Hash, d.storageUri);
         }
         if (d.scope === 'unit' || !d.clientId) {
@@ -799,7 +803,7 @@ export function registerMigrationRoutes(
           : docByUnitLogicalKey.get(logicalKey);
 
         // Case A: Same logical path & same SHA-256 -> Unchanged (0 bytes)
-        if (existingAtPath && existingAtPath.sha256Hash === f.sha256Hash && existingAtPath.storageUri && !existingAtPath.storageUri.endsWith('pending-sync')) {
+        if (existingAtPath && existingAtPath.sha256Hash === f.sha256Hash && existingAtPath.storageUri && !existingAtPath.storageUri.endsWith('pending-sync') && !isLocalStoredUri(existingAtPath.storageUri)) {
           incDedup++;
           incSavedBytes += Number(f.sizeBytes || 0);
           if (!dryRun) {
@@ -843,11 +847,15 @@ export function registerMigrationRoutes(
         }
 
         // Case B: Moved/renamed folder within same scope with identical SHA-256 -> Update folderPath without re-upload
-        const existingMoved = !existingAtPath
+        const existingMovedAny = !existingAtPath
           ? matchedAdm
             ? docByAdmAndHash.get(`${matchedAdm.id}::${f.sha256Hash}`)
             : docByUnitAndHash.get(`UNIT::${matchedUnit.id}::${f.sha256Hash}`)
           : undefined;
+        // Documento existente cujo binário está só no disco local: será reenviado ao R2 (atualizando o mesmo registro)
+        const repairLocalDoc = existingMovedAny && isLocalStoredUri(existingMovedAny.storageUri) ? existingMovedAny : undefined;
+        const existingMoved = repairLocalDoc ? undefined : existingMovedAny;
+        const docForUpdate = existingAtPath || repairLocalDoc;
         if (existingMoved) {
           incUpdatedPath++;
           incSavedBytes += Number(f.sizeBytes || 0);
@@ -896,7 +904,7 @@ export function registerMigrationRoutes(
 
         // Case C: Global CAS deduplication hit (content already stored in R2/CAS)
         const existingStorageUri = f.sha256Hash ? storageUriBySha.get(f.sha256Hash) : undefined;
-        const actionType: 'create' | 'update_content' = existingAtPath ? 'update_content' : 'create';
+        const actionType: 'create' | 'update_content' = docForUpdate ? 'update_content' : 'create';
         if (existingStorageUri) {
           if (dryRun) {
             decisions.push({ legacySourcePath: f.legacySourcePath, action: actionType, itemScope, unitId: matchedUnit.id, deduplicatedInstant: true });
@@ -905,28 +913,28 @@ export function registerMigrationRoutes(
           incDedup++;
           incSavedBytes += Number(f.sizeBytes || 0);
           let docId: number;
-          let intCode = existingAtPath?.integrativeCode || '';
-          if (existingAtPath) {
+          let intCode = docForUpdate?.integrativeCode || '';
+          if (docForUpdate) {
             await db
               .update(documentObjects)
               .set({
-                previousSha256: existingAtPath.sha256Hash,
+                previousSha256: docForUpdate.sha256Hash,
                 sha256Hash: f.sha256Hash,
                 storageUri: existingStorageUri,
                 sizeBytes: Number(f.sizeBytes || 0),
-                mimeType: f.mimeType || existingAtPath.mimeType,
+                mimeType: f.mimeType || docForUpdate.mimeType,
                 folderPath: targetFolderPath,
                 relativeSubpath: relInsideContract,
                 unitFolderPath,
                 isInterlinked,
                 scope: docScope,
                 legacySourcePath: f.legacySourcePath || '',
-                versionNumber: (existingAtPath.versionNumber || 1) + 1,
+                versionNumber: (docForUpdate.versionNumber || 1) + 1,
                 lastSyncedAt: new Date(),
                 migrationBatchId: batchId,
               })
-              .where(eq(documentObjects.id, existingAtPath.id));
-            docId = existingAtPath.id;
+              .where(eq(documentObjects.id, docForUpdate.id));
+            docId = docForUpdate.id;
           } else {
             incCreated++;
             const [insDoc] = await db
@@ -1020,7 +1028,7 @@ export function registerMigrationRoutes(
             extractedContractNumber,
             clientId: matchedAdm?.clientId ?? null,
             admissionId: matchedAdm?.id ?? null,
-            documentObjectId: existingAtPath?.id ?? null,
+            documentObjectId: docForUpdate?.id ?? null,
             relativeSubpath: relInsideContract,
             fileName: safeName,
             legacySourcePath: f.legacySourcePath || '',
