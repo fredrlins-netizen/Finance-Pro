@@ -16,7 +16,8 @@ process.env.R2_MIGRATION_MASTER_KEY_V1 = crypto.randomBytes(32).toString('base64
 const { evaluateDocumentAccess } = await import('../documentAccessService.ts');
 const { folderNodeId, folderNodeChain, folderNodeIdsForPath } = await import('../r2MigrationSecurity.ts');
 const { limitFolderName, limitFileName, limitFolderSegments, versionedFileName } = await import('../../utils/folderNameLimit.ts');
-const { migratedFolderPath, permissionFolderOf } = await import('../../utils/folderPermissionPath.ts');
+const { isAdmissionFolderPrefix, migratedFolderPath, permissionFolderOf } = await import('../../utils/folderPermissionPath.ts');
+const { resolveDocTreePlacement, shouldSeedUnitFolderFromRule } = await import('../../routes/unitFilesRoutes.ts');
 
 type Tri = 'inherit' | 'allow' | 'deny';
 const UNIT = 3;
@@ -343,4 +344,149 @@ test('documento interligado respeita regras de pasta nos contextos direct e unit
   assert.equal(secretInterlinked.direct.download, false);
   assert.equal(secretInterlinked.browser.view, false);
   assert.equal(secretInterlinked.browser.download, false);
+});
+
+const sampleClientMap = new Map([
+  [155, { id: 155, fullName: 'Maria da Silva', cpfCnpj: '12345678900' }],
+]);
+const sampleAdmMap = new Map([
+  [55, { id: 55, protocolCode: 'PROT-55', contractNumber: 'CT-2026-55', integrativeCode: null }],
+]);
+
+function treeDoc(overrides: Partial<{
+  id: number;
+  unitId: number;
+  scope: string;
+  clientId: number | null;
+  admissionId: number | null;
+  unitFolderPath: string;
+  relativeSubpath: string;
+  folderPath: string;
+  isInterlinked: boolean;
+}> = {}) {
+  return {
+    id: 1,
+    unitId: UNIT,
+    scope: 'client',
+    clientId: 155,
+    admissionId: 55,
+    unitFolderPath: '',
+    relativeSubpath: 'rg.pdf',
+    folderPath: 'bucketdainvicta/U3/CLIENTS/C155/ADM-55',
+    isInterlinked: false,
+    ...overrides,
+  };
+}
+
+test('resolveDocTreePlacement gera o mesmo prefixo de permissionFolderOf para nó de admissão e subpastas internas', () => {
+  // 1. Arquivo na raiz da admissão
+  const rootDoc = treeDoc({ relativeSubpath: 'rg.pdf' });
+  const rootPlacement = resolveDocTreePlacement({ doc: rootDoc, clientMap: sampleClientMap, admMap: sampleAdmMap });
+  assert.equal(rootPlacement.branch, 'clients');
+  assert.equal(rootPlacement.rawFolderPrefix, permissionFolderOf(rootDoc));
+  assert.equal(rootPlacement.rawFolderPrefix, 'ADM-55');
+  const rootAdmSeg = rootPlacement.segments.find((s) => s.kind === 'admission');
+  assert.equal(rootAdmSeg?.rawPrefix, permissionFolderOf(rootDoc));
+  assert.equal(rootPlacement.segments.at(-1)?.rawPrefix, permissionFolderOf(rootDoc));
+
+  // Regra preenchida a partir do rawPrefix do nó de admissão bloqueia o documento em evaluateDocumentAccess
+  const denyAdmRule = [rule(rootAdmSeg!.rawPrefix!, { view: 'deny' }, { scope: 'all' })];
+  assert.equal(access(rootDoc, denyAdmRule).direct.view, false);
+  assert.equal(access(rootDoc, denyAdmRule).browser.view, false);
+  assert.equal(access(treeDoc({ admissionId: 56, clientId: 156, relativeSubpath: 'rg.pdf' }), denyAdmRule).direct.view, true);
+
+  // 2. Arquivo em subpastas internas da admissão
+  const nestedDoc = treeDoc({ relativeSubpath: 'Procurações/Assinadas/proc.pdf' });
+  const nestedPlacement = resolveDocTreePlacement({ doc: nestedDoc, clientMap: sampleClientMap, admMap: sampleAdmMap });
+  assert.equal(nestedPlacement.rawFolderPrefix, permissionFolderOf(nestedDoc));
+  assert.equal(nestedPlacement.rawFolderPrefix, 'ADM-55/Procurações/Assinadas');
+
+  const admSeg = nestedPlacement.segments.find((s) => s.kind === 'admission');
+  const sub1Seg = nestedPlacement.segments.find((s) => s.label === 'Procurações');
+  const sub2Seg = nestedPlacement.segments.find((s) => s.label === 'Assinadas');
+  assert.equal(admSeg?.rawPrefix, permissionFolderOf(treeDoc({ relativeSubpath: 'rg.pdf' })));
+  assert.equal(sub1Seg?.rawPrefix, permissionFolderOf(treeDoc({ relativeSubpath: 'Procurações/qualquer.pdf' })));
+  assert.equal(sub2Seg?.rawPrefix, permissionFolderOf(nestedDoc));
+
+  // Regra preenchida com o rawPrefix de subpasta intermediária bloqueia arquivos abaixo dela e preserva pasta irmã
+  const denySubRule = [rule(sub1Seg!.rawPrefix!, { view: 'deny' }, { scope: 'client' })];
+  for (const ctx of Object.values(access(nestedDoc, denySubRule))) {
+    assert.equal(ctx.view, false);
+    assert.equal(ctx.download, false);
+  }
+  const siblingAdmDoc = treeDoc({ relativeSubpath: 'Comprovantes/conta.pdf' });
+  assert.equal(access(siblingAdmDoc, denySubRule).direct.view, true);
+  assert.equal(access(siblingAdmDoc, denySubRule).browser.view, true);
+
+  // 3. Subpasta de admissão com nome longo (> 250) migrado em NFD
+  const longAdmDoc = {
+    ...treeDoc(),
+    ...migratedAdmissionDoc(55, `${LONG.normalize('NFD')}/Sub/contrato.pdf`, 2),
+  };
+  const longPlacement = resolveDocTreePlacement({ doc: longAdmDoc, clientMap: sampleClientMap, admMap: sampleAdmMap });
+  assert.equal(longPlacement.rawFolderPrefix, permissionFolderOf(longAdmDoc));
+  assert.equal(longPlacement.segments.at(-1)?.rawPrefix, permissionFolderOf(longAdmDoc));
+  const denyLongFromTree = [rule(longPlacement.segments.at(-1)!.rawPrefix!, { view: 'deny' }, { scope: 'client' })];
+  assert.equal(access(longAdmDoc, denyLongFromTree).direct.view, false);
+  assert.equal(access(longAdmDoc, denyLongFromTree).browser.view, false);
+});
+
+test('resolveDocTreePlacement mantém prefixo consistente para acervo sem admissão, pastas da unidade e interligados', () => {
+  // Cliente sem admissão (ACERVO) na raiz e em subpasta
+  const acervoRoot = treeDoc({ admissionId: null, relativeSubpath: 'cpf.pdf' });
+  const acervoRootPlace = resolveDocTreePlacement({ doc: acervoRoot, clientMap: sampleClientMap, admMap: sampleAdmMap });
+  assert.equal(acervoRootPlace.rawFolderPrefix, permissionFolderOf(acervoRoot));
+  assert.equal(acervoRootPlace.segments.at(-1)?.rawPrefix, permissionFolderOf(acervoRoot));
+
+  const acervoSub = treeDoc({ admissionId: null, relativeSubpath: 'Documentos/Pessoais/cpf.pdf' });
+  const acervoSubPlace = resolveDocTreePlacement({ doc: acervoSub, clientMap: sampleClientMap, admMap: sampleAdmMap });
+  assert.equal(acervoSubPlace.rawFolderPrefix, permissionFolderOf(acervoSub));
+  assert.equal(acervoSubPlace.segments.at(-1)?.rawPrefix, permissionFolderOf(acervoSub));
+  assert.equal(acervoSubPlace.segments.at(-1)?.rawPrefix, 'Documentos/Pessoais');
+
+  // Documento exclusivo de unidade
+  const unitDoc = {
+    ...treeDoc({ scope: 'unit', clientId: null, admissionId: null }),
+    ...migratedDoc('ADMINISTRAÇÃO/RH/Folha 2024/holerite.pdf'),
+  };
+  const unitPlace = resolveDocTreePlacement({ doc: unitDoc, clientMap: sampleClientMap, admMap: sampleAdmMap });
+  assert.equal(unitPlace.branch, 'unit');
+  assert.equal(unitPlace.rawFolderPrefix, permissionFolderOf(unitDoc));
+  assert.equal(unitPlace.segments.at(-1)?.rawPrefix, permissionFolderOf(unitDoc));
+
+  // Documento interligado (cliente + pasta departamental)
+  const interlinkedDoc = {
+    ...treeDoc(),
+    ...migratedInterlinkedDoc(55, 'ADMINISTRAÇÃO/RH/Contrato 101', 'Procurações/proc.pdf'),
+  };
+  const interlinkedPlace = resolveDocTreePlacement({ doc: interlinkedDoc, clientMap: sampleClientMap, admMap: sampleAdmMap });
+  assert.equal(interlinkedPlace.branch, 'interlinked');
+  assert.equal(interlinkedPlace.rawFolderPrefix, permissionFolderOf(interlinkedDoc));
+  assert.equal(interlinkedPlace.segments.at(-1)?.rawPrefix, permissionFolderOf(interlinkedDoc));
+});
+
+test('regras salvas com scope all para ADM-{id} não criam pastas vazias em Pastas da Unidade', () => {
+  assert.equal(isAdmissionFolderPrefix('ADM-55'), true);
+  assert.equal(isAdmissionFolderPrefix('adm-55/Procurações'), true);
+  assert.equal(isAdmissionFolderPrefix('/ADM-10/Sub/Interna/'), true);
+  assert.equal(isAdmissionFolderPrefix('ADM-GERAL'), false);
+  assert.equal(isAdmissionFolderPrefix('ADMINISTRAÇÃO/ADM-55'), false);
+
+  // Regras scope=all para ADM-{id} (raiz ou subpasta) não devem virar pasta vazia em Pastas da Unidade
+  assert.equal(shouldSeedUnitFolderFromRule(rule('ADM-55', { view: 'allow' }, { scope: 'all' }), UNIT), false);
+  assert.equal(shouldSeedUnitFolderFromRule(rule('ADM-55/Procurações', { view: 'allow' }, { scope: 'all' }), UNIT), false);
+  assert.equal(shouldSeedUnitFolderFromRule(rule('adm-55/Sigiloso', { view: 'deny' }, { scope: 'all' }), UNIT), false);
+
+  // Regras scope=client também não entram em Pastas da Unidade
+  assert.equal(shouldSeedUnitFolderFromRule(rule('ADM-55', { view: 'allow' }, { scope: 'client' }), UNIT), false);
+  assert.equal(shouldSeedUnitFolderFromRule(rule('ADMINISTRAÇÃO/Cliente', { view: 'allow' }, { scope: 'client' }), UNIT), false);
+
+  // Regras scope=all para pastas departamentais (e scope=unit) continuam criando a pasta na unidade certa
+  assert.equal(shouldSeedUnitFolderFromRule(rule('ADMINISTRAÇÃO/NovaPasta', { view: 'allow' }, { scope: 'all' }), UNIT), true);
+  assert.equal(shouldSeedUnitFolderFromRule(rule('ADM-GERAL', { view: 'allow' }, { scope: 'all' }), UNIT), true);
+  assert.equal(shouldSeedUnitFolderFromRule(rule('COMERCIAL/Vazia', { view: 'allow' }, { scope: 'unit' }), UNIT), true);
+
+  // Outra unidade ou prefixo vazio não criam pasta
+  assert.equal(shouldSeedUnitFolderFromRule(rule('ADMINISTRAÇÃO/NovaPasta', { view: 'allow' }, { scope: 'all' }), UNIT + 1), false);
+  assert.equal(shouldSeedUnitFolderFromRule(rule('', { view: 'allow' }, { scope: 'all' }), UNIT), false);
 });

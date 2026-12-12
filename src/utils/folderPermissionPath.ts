@@ -69,6 +69,11 @@ export function folderPrefixDepth(raw: string | null | undefined): number {
   return canonicalFolderKey(raw).split('/').filter(Boolean).length;
 }
 
+/** Verdadeiro quando o prefixo representa uma pasta de admissão (ADM-{id} ou subpasta dela). */
+export function isAdmissionFolderPrefix(raw: string | null | undefined): boolean {
+  return /^ADM-\d+(\/|$)/i.test(cleanPath(raw));
+}
+
 /** Pasta de permissão do documento migrado: caminho na unidade ou subpasta dentro da admissão. */
 export function permissionFolderOf(doc: { unitFolderPath?: string | null; relativeSubpath?: string | null; admissionId?: number | null }): string {
   const unitFolder = cleanPath(doc.unitFolderPath);

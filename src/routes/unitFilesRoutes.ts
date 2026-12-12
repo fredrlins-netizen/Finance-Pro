@@ -1,5 +1,10 @@
 import { folderNodeId } from '../services/r2MigrationSecurity.ts';
-import { canonicalFolderKey, migratedFolderPath, permissionFolderOf } from '../utils/folderPermissionPath.ts';
+import {
+  canonicalFolderKey,
+  isAdmissionFolderPrefix,
+  migratedFolderPath,
+  permissionFolderOf,
+} from '../utils/folderPermissionPath.ts';
 import type { Express, RequestHandler } from 'express';
 import { and, desc, eq, isNull } from 'drizzle-orm';
 import { db } from '../db/index.ts';
@@ -73,7 +78,7 @@ export interface FolderTreeNode {
   totalSizeBytes: number;
 }
 
-function resolveDocTreePlacement(params: {
+export function resolveDocTreePlacement(params: {
   doc: {
     id: number;
     unitId: number;
@@ -197,6 +202,23 @@ function resolveDocTreePlacement(params: {
     rawFolderPrefix: permissionFolderOf(doc),
     treeNodePath: segments[segments.length - 1].key,
   };
+}
+
+/**
+ * Decide se uma regra de permissão por pasta deve gerar pasta vazia sob "Pastas da Unidade" na árvore.
+ * Regras com scope "all" voltadas a admissões (ADM-{id} ou subpastas) pertencem ao ramo de Clientes
+ * e não podem criar pastas vazias indevidas em "Pastas da Unidade".
+ */
+export function shouldSeedUnitFolderFromRule(
+  rule: { unitId: number; scope: string; folderPrefix: string },
+  unitId: number
+): boolean {
+  if (rule.unitId !== unitId) return false;
+  const cleanRulePrefix = normalizeFolderPath(rule.folderPrefix);
+  if (!cleanRulePrefix) return false;
+  if (rule.scope === 'unit') return true;
+  if (rule.scope === 'all') return !isAdmissionFolderPrefix(cleanRulePrefix);
+  return false;
 }
 
 /**
@@ -398,12 +420,8 @@ export function registerUnitFilesRoutes(app: Express, deps: UnitFilesDeps) {
 
         // Inclui pastas com regras explícitas onde o usuário tem permissão de visualizar (mesmo que vazias)
         for (const rule of allRules) {
-          const cleanRulePrefix = normalizeFolderPath(rule.folderPrefix);
-          if (
-            rule.unitId === u.id &&
-            cleanRulePrefix &&
-            (rule.scope === 'unit' || (rule.scope === 'all' && !/^ADM-\d+(\/|$)/i.test(cleanRulePrefix)))
-          ) {
+          if (shouldSeedUnitFolderFromRule(rule, u.id)) {
+            const cleanRulePrefix = normalizeFolderPath(rule.folderPrefix);
             const p = evaluateScopePermissions({
               authUser: req.authUser!,
               unitId: u.id,

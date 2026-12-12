@@ -443,3 +443,80 @@ test('GET /api/unit-files/tree omite subpasta negada e não conta o arquivo nega
   assert.equal(finFolder.directCount, 1);
   assert.equal(finFolder.recursiveCount, 1);
 });
+
+test('GET /api/unit-files/tree não cria pastas vazias em Pastas da Unidade para regras scope=all de ADM-{id}', async () => {
+  const admRuleRes = await apiFetch('/api/config/folder-permissions/save', adminToken, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      unitId: testUnitId,
+      scope: 'all',
+      folderPrefix: 'ADM-999',
+      targetType: 'group',
+      targetId: testGroupId,
+      canView: 'allow',
+      canPrint: 'inherit',
+      canDownload: 'inherit',
+      canEdit: 'inherit',
+      canDelete: 'inherit',
+    }),
+  });
+  assert.equal(admRuleRes.status, 200);
+
+  const admSubRuleRes = await apiFetch('/api/config/folder-permissions/save', adminToken, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      unitId: testUnitId,
+      scope: 'all',
+      folderPrefix: 'ADM-999/Procurações',
+      targetType: 'group',
+      targetId: testGroupId,
+      canView: 'allow',
+      canPrint: 'inherit',
+      canDownload: 'inherit',
+      canEdit: 'inherit',
+      canDelete: 'inherit',
+    }),
+  });
+  assert.equal(admSubRuleRes.status, 200);
+
+  const unitEmptyRuleRes = await apiFetch('/api/config/folder-permissions/save', adminToken, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      unitId: testUnitId,
+      scope: 'all',
+      folderPrefix: 'COMERCIAL/PastaVaziaRegra',
+      targetType: 'group',
+      targetId: testGroupId,
+      canView: 'allow',
+      canPrint: 'inherit',
+      canDownload: 'inherit',
+      canEdit: 'inherit',
+      canDelete: 'inherit',
+    }),
+  });
+  assert.equal(unitEmptyRuleRes.status, 200);
+
+  for (const token of [adminToken, nonAdminToken]) {
+    const resTree = await apiFetch(`/api/unit-files/tree?unitId=${testUnitId}`, token);
+    assert.equal(resTree.status, 200);
+    const treeBody = (await resTree.json()) as {
+      folders: Array<{ path: string; rawFolderPrefix: string; nodeKind: string }>;
+    };
+
+    const unitBranchFolders = treeBody.folders.filter((f) => f.path.startsWith(`U${testUnitId}/UNIDADE/`));
+    assert.equal(
+      unitBranchFolders.some((f) => f.path.includes('ADM-999') || /^ADM-999(\/|$)/i.test(f.rawFolderPrefix)),
+      false,
+      'regra scope=all para ADM-{id} não pode criar pasta vazia sob Pastas da Unidade'
+    );
+
+    const seededUnitFolder = unitBranchFolders.find(
+      (f) => f.path === `U${testUnitId}/UNIDADE/COMERCIAL/PastaVaziaRegra`
+    );
+    assert.ok(seededUnitFolder, 'controle positivo: regra scope=all de pasta departamental deve aparecer em Pastas da Unidade');
+    assert.equal(seededUnitFolder.rawFolderPrefix, 'COMERCIAL/PastaVaziaRegra');
+  }
+});
