@@ -53,6 +53,7 @@ import {
   requireAuth,
   requireModule,
 } from '../middleware/auth.ts';
+import { withUploadLimit } from '../middleware/uploadError.ts';
 import { syncClientLegalAndEscavadorStatus } from '../services/legalSync.ts';
 import {
   isChunkEncryptedStorageUri,
@@ -1758,7 +1759,7 @@ export function registerCollectionRoutes(
     '/api/financial-titles/:id/receipt',
     requireAuth,
     requireAnyModule('finance', 'collection'),
-    receiptUpload.single('file'),
+    withUploadLimit(receiptUpload.single('file'), RECEIPT_UPLOAD_MAX_BYTES),
     async (req: AuthRequest, res) => {
       const tempFilePath = req.file?.path;
       try {

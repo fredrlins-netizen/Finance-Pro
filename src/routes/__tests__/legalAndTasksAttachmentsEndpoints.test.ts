@@ -194,6 +194,7 @@ const {
   users,
 } = await import('../../db/schema.ts');
 const { signCorporateToken } = await import('../../middleware/auth.ts');
+const { handleMulterLimitError } = await import('../../middleware/uploadError.ts');
 const { registerCompanyLegalRoutes } = await import('../companyLegalRoutes.ts');
 const { registerCollectionTasksRoutes } = await import('../collectionTasksRoutes.ts');
 const { R2_MIGRATION_PART_BYTES, R2_MIGRATION_KEY_VERSION } = await import('../../services/r2MigrationSecurity.ts');
@@ -391,13 +392,8 @@ before(async () => {
   app.use((err: unknown, req: express.Request, res: express.Response, next: express.NextFunction) => {
     if (req.path.startsWith('/api')) {
       if (res.headersSent) return next(err);
+      if (handleMulterLimitError(err, res)) return;
       const errObj = typeof err === 'object' && err !== null ? (err as { status?: number; code?: string }) : {};
-      if (errObj.code === 'LIMIT_FILE_SIZE') {
-        return res.status(413).json({
-          error: 'O arquivo enviado excede o limite máximo suportado.',
-          code: 'LIMIT_FILE_SIZE',
-        });
-      }
       const status = typeof errObj.status === 'number' ? errObj.status : 500;
       return res.status(status).json({ error: 'Erro interno na API de teste.' });
     }
@@ -1007,6 +1003,13 @@ test('Limite de 100 MB rejeita uploads acima do teto em processos e tarefas sem 
     'acima-100mb.pdf'
   );
   assert.equal(legalRes.status, 413, `Upload > 100 MB em processos deve retornar 413, veio ${legalRes.status}`);
+  const legalErrJson = JSON.parse(legalRes.bodyText) as { error?: string; code?: string; maxBytes?: number };
+  assert.equal(legalErrJson.code, 'LIMIT_FILE_SIZE');
+  assert.equal(legalErrJson.maxBytes, ONE_HUNDRED_MB);
+  assert.ok(
+    legalErrJson.error?.includes('100 MB') && !legalErrJson.error?.includes('500 MB'),
+    `Mensagem 413 em processos deve informar 100 MB, veio: ${legalErrJson.error}`
+  );
   assert.equal(putObjectCalls, 0, 'Upload rejeitado por limite não deve enviar nada ao R2');
   assert.equal(initiateCalls, 0);
   assert.deepEqual(
@@ -1023,6 +1026,13 @@ test('Limite de 100 MB rejeita uploads acima do teto em processos e tarefas sem 
     'tarefa-acima-100mb.pdf'
   );
   assert.equal(taskRes.status, 413, `Upload > 100 MB em tarefas deve retornar 413, veio ${taskRes.status}`);
+  const taskErrJson = JSON.parse(taskRes.bodyText) as { error?: string; code?: string; maxBytes?: number };
+  assert.equal(taskErrJson.code, 'LIMIT_FILE_SIZE');
+  assert.equal(taskErrJson.maxBytes, ONE_HUNDRED_MB);
+  assert.ok(
+    taskErrJson.error?.includes('100 MB') && !taskErrJson.error?.includes('500 MB'),
+    `Mensagem 413 em tarefas deve informar 100 MB, veio: ${taskErrJson.error}`
+  );
   assert.equal(putObjectCalls, 0, 'Upload rejeitado por limite não deve enviar nada ao R2');
   assert.equal(initiateCalls, 0);
   assert.deepEqual(

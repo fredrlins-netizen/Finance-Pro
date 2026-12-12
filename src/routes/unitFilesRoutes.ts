@@ -21,6 +21,7 @@ import {
   units,
 } from '../db/schema.ts';
 import { type AuthRequest, getAllowedUnitIds, isUnitPermitted, requireAdmin, requireAuth } from '../middleware/auth.ts';
+import { withUploadLimit } from '../middleware/uploadError.ts';
 import { parsePositiveIntId, sanitizeErrorMessage } from '../utils/validation.ts';
 import {
   isChunkEncryptedStorageUri,
@@ -725,7 +726,7 @@ export function registerUnitFilesRoutes(app: Express, deps: UnitFilesDeps) {
   // ---------------------------------------------------------------------------
   // 3. UPLOAD DIRETO PARA PASTA DA UNIDADE (Respeitando Permissão Alterar)
   // ---------------------------------------------------------------------------
-  app.post('/api/unit-files/upload', requireAuth, unitFileUpload.single('file'), async (req: AuthRequest, res) => {
+  app.post('/api/unit-files/upload', requireAuth, withUploadLimit(unitFileUpload.single('file'), UNIT_FILE_MAX_BYTES), async (req: AuthRequest, res) => {
     const tempFilePath = req.file?.path;
     try {
       const unitId = parsePositiveIntId((req.body || {}).unitId) || req.activeUnitId || 1;

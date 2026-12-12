@@ -8,6 +8,7 @@ import multer from 'multer';
 import { db } from '../db/index.ts';
 import { auditLogs, backupExecutions, backupSchedules } from '../db/schema.ts';
 import { type AuthRequest, requireAdmin, requireAuth } from '../middleware/auth.ts';
+import { withUploadLimit } from '../middleware/uploadError.ts';
 import { streamBucketObject } from '../services/bucketObjectStream.ts';
 import {
   computeNextRunAt,
@@ -26,12 +27,13 @@ import {
 } from '../services/databaseBackup.ts';
 import { parsePositiveIntId, sanitizeErrorMessage } from '../utils/validation.ts';
 
+const BACKUP_UPLOAD_MAX_BYTES = 100 * 1024 * 1024;
 const backupUpload = multer({
   storage: multer.diskStorage({
     destination: (_req, _file, cb) => cb(null, os.tmpdir()),
     filename: (_req, _file, cb) => cb(null, `fp-backup-upload-${crypto.randomUUID()}`),
   }),
-  limits: { fileSize: 100 * 1024 * 1024 },
+  limits: { fileSize: BACKUP_UPLOAD_MAX_BYTES },
 });
 
 export function registerBackupRoutes(
@@ -255,7 +257,7 @@ export function registerBackupRoutes(
     '/api/admin/backup/inspect',
     requireAuth,
     requireAdmin,
-    backupUpload.single('file'),
+    withUploadLimit(backupUpload.single('file'), BACKUP_UPLOAD_MAX_BYTES),
     async (req: AuthRequest, res) => {
       try {
         let source: BackupByteSource | null = null;
@@ -299,7 +301,7 @@ export function registerBackupRoutes(
     '/api/admin/backup/restore',
     requireAuth,
     requireAdmin,
-    backupUpload.single('file'),
+    withUploadLimit(backupUpload.single('file'), BACKUP_UPLOAD_MAX_BYTES),
     async (req: AuthRequest, res) => {
       try {
         let source: BackupByteSource | null = null;

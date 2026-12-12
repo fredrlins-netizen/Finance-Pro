@@ -24,6 +24,7 @@ import {
   users,
 } from '../db/schema.ts';
 import { isUnitPermitted, requireAdmin, requireAuth, requireModule, type AuthRequest } from '../middleware/auth.ts';
+import { withUploadLimit } from '../middleware/uploadError.ts';
 import {
   canPreviewInline,
   isChunkEncryptedStorageUri,
@@ -1308,7 +1309,7 @@ export function registerCompanyLegalRoutes(app: Express, deps: CompanyLegalRoute
   app.post(
     '/api/company-legal/attachments/upload',
     requireAuth,
-    legalAttachmentUpload.single('file'),
+    withUploadLimit(legalAttachmentUpload.single('file'), LEGAL_ATTACHMENT_MAX_BYTES),
     async (req: AuthRequest, res) => {
       const tempFilePath = req.file?.path;
       try {

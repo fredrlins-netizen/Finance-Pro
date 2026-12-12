@@ -34,6 +34,7 @@ import {
   type NegotiationProposalItem,
 } from '../db/schema.ts';
 import { type AuthRequest, requireAuth, requireModule } from '../middleware/auth.ts';
+import { withUploadLimit } from '../middleware/uploadError.ts';
 import { parsePositiveIntId, parseSafeDate, sanitizeErrorMessage } from '../utils/validation.ts';
 import {
   iviAnalyzeNegotiationAdvisor,
@@ -2345,7 +2346,7 @@ export function registerNegotiationsRoutes(app: Express, deps: NegotiationsRoute
     '/api/negotiations/:id/whatsapp/send-file',
     requireAuth,
     requireModule('negotiations'),
-    upload.single('file'),
+    withUploadLimit(upload.single('file'), NEGOTIATION_UPLOAD_MAX_BYTES),
     async (req: AuthRequest, res: Response) => {
       const tempFilePath = req.file?.path;
       try {

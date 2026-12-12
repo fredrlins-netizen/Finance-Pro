@@ -28,6 +28,7 @@ import {
   requireAuth,
   requireModule,
 } from '../middleware/auth.ts';
+import { withUploadLimit } from '../middleware/uploadError.ts';
 import {
   canPreviewInline,
   isChunkEncryptedStorageUri,
@@ -1402,7 +1403,7 @@ export function registerCollectionTasksRoutes(
     '/api/collection/coordinator/tasks/:id/attachments',
     requireAuth,
     requireCollection,
-    taskAttachmentUpload.single('file'),
+    withUploadLimit(taskAttachmentUpload.single('file'), TASK_ATTACHMENT_MAX_BYTES),
     async (req: AuthRequest, res) => {
       const tempFilePath = req.file?.path;
       try {

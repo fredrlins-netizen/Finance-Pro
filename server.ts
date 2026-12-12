@@ -224,6 +224,7 @@ import {
 } from './src/services/bucketStorage.ts';
 import { R2_MIGRATION_KEY_VERSION } from './src/services/r2MigrationSecurity.ts';
 import { streamChunkEncryptedObject } from './src/services/bucketObjectStream.ts';
+import { handleMulterLimitError, withUploadLimit } from './src/middleware/uploadError.ts';
 import { and, asc, count, desc, eq, inArray, isNull, or, sql } from 'drizzle-orm';
 
 const upload = multer({
@@ -4565,7 +4566,7 @@ async function startServer() {
   });
 
   // Upload document to bucketdainvicta (AES-256-GCM chunked streaming upload; zero binary bloat in DB or RAM)
-  app.post('/api/documents/upload', requireAuth, streamingDocUpload.single('file'), async (req: AuthRequest, res) => {
+  app.post('/api/documents/upload', requireAuth, withUploadLimit(streamingDocUpload.single('file'), STREAMING_DOC_MAX_BYTES), async (req: AuthRequest, res) => {
     const tempFilePath = req.file?.path || '';
     try {
       const { clientId, admissionId, docCategory, unitFolderPath } = req.body as {
@@ -4851,7 +4852,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/documents/:id/replace', requireAuth, streamingDocUpload.single('file'), async (req: AuthRequest, res) => {
+  app.post('/api/documents/:id/replace', requireAuth, withUploadLimit(streamingDocUpload.single('file'), STREAMING_DOC_MAX_BYTES), async (req: AuthRequest, res) => {
     const tempFilePath = req.file?.path || '';
     try {
       const id = parsePositiveIntId(req.params.id);
@@ -7981,7 +7982,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/whatsapp/threads/:id/send-file', requireAuth, streamingDocUpload.single('file'), async (req: AuthRequest, res) => {
+  app.post('/api/whatsapp/threads/:id/send-file', requireAuth, withUploadLimit(streamingDocUpload.single('file'), STREAMING_DOC_MAX_BYTES), async (req: AuthRequest, res) => {
     const tempFilePath = req.file?.path || '';
     try {
       const threadId = parsePositiveIntId(req.params.id);
@@ -12929,12 +12930,8 @@ async function startServer() {
   app.use((err: unknown, req: express.Request, res: express.Response, next: express.NextFunction) => {
     if (req.path.startsWith('/api')) {
       if (res.headersSent) return next(err);
+      if (handleMulterLimitError(err, res)) return;
       const errObj = typeof err === 'object' && err !== null ? (err as { status?: number; code?: string }) : {};
-      if (errObj.code === 'LIMIT_FILE_SIZE') {
-        return res.status(413).json({
-          error: 'O arquivo enviado excede o limite máximo suportado de 500 MB.',
-        });
-      }
       const status = typeof errObj.status === 'number' ? errObj.status : 500;
       const message = sanitizeErrorMessage(err, 'Erro interno no servidor API.');
       console.error(`API Error [${req.method} ${req.path}]:`, err);
