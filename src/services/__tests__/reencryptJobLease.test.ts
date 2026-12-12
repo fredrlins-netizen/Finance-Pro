@@ -19,6 +19,7 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
+import express from 'express';
 
 // ---------------------------------------------------------------------------
 // R2 simulado em memória: HEAD/GET (com Range)/PUT/DELETE + registro de operações
@@ -108,6 +109,9 @@ process.env.R2_MIGRATION_MASTER_KEY_V1 = crypto.randomBytes(32).toString('base64
 
 const { sql } = await import('drizzle-orm');
 const { db, pool } = await import('../../db/index.ts');
+const { users } = await import('../../db/schema.ts');
+const { signCorporateToken } = await import('../../middleware/auth.ts');
+const { registerMigrationRoutes } = await import('../../routes/migrationRoutes.ts');
 const { getBucketObjectBuffer } = await import('../bucketStorage.ts');
 const { migrationObjectKey } = await import('../r2MigrationSecurity.ts');
 const { LEGACY_SOURCES } = await import('../r2LegacyReencrypt.ts');
@@ -126,6 +130,7 @@ const TAG = `tst-resume-${process.pid}`;
 const sha = (b: Buffer) => crypto.createHash('sha256').update(b).digest('hex');
 
 const createdUnitIds: number[] = [];
+const createdUserIds: number[] = [];
 
 async function quiet<T>(fn: (tx: Parameters<Parameters<typeof db.transaction>[0]>[0]) => Promise<T>): Promise<T> {
   return db.transaction(async (tx) => {
@@ -202,6 +207,10 @@ before(() => __testing.setStateKey(KEY));
 after(async () => {
   r2Interceptor = null;
   await quiet(async (tx) => {
+    for (const userId of createdUserIds) {
+      await tx.execute(sql`DELETE FROM audit_logs WHERE user_id = ${userId}`);
+      await tx.execute(sql`DELETE FROM users WHERE id = ${userId}`);
+    }
     for (const unitId of createdUnitIds) {
       await tx.execute(sql`
         DELETE FROM company_legal_process_attachments
@@ -1251,6 +1260,399 @@ test('queda dentro de whatsapp_messages (após pular fontes vazias) retoma prese
   } finally {
     r2Interceptor = null;
     for (const res of heldResponses.splice(0)) res.destroy();
+    __testing.resetInstanceId();
+  }
+});
+
+test('releaseReencryptLeaseOnShutdown com stopRequested=true (encerramento gracioso) marca stopped, grava audit_logs e bloqueia retomada', async () => {
+  r2Log.length = 0;
+  const { unitId, docs } = await createTestUnitWithDocs('e2e-sigterm-stop-graceful', [7_000, 8_500, 9_000]);
+  const [, d2] = docs;
+
+  await setJob({ status: 'idle', ownerId: null, heartbeatAt: null, stopRequested: false, lastProgressAt: null });
+  __testing.setInstanceId('instancia-STOP-GRACEFUL');
+
+  const heldResponses: http.ServerResponse[] = [];
+  let d2Held = false;
+  r2Interceptor = (req, res, reqPath) => {
+    if (req.method === 'GET' && reqPath === d2.legacyPath) {
+      d2Held = true;
+      heldResponses.push(res);
+      return true;
+    }
+    return false;
+  };
+
+  try {
+    await startReencryptJob({
+      unitId,
+      schemes: ['r2-s3'],
+      concurrency: 1,
+      actor: { id: 0, name: 'Admin Shutdown Gracioso' },
+    });
+
+    await waitFor(
+      async () => {
+        const s = await getReencryptJobState();
+        return d2Held && s.processed === 1;
+      },
+      5_000,
+      'd1 concluir e d2 ficar retido'
+    );
+
+    // Usuário pede interrupção enquanto o worker está vivo.
+    assert.equal(await requestReencryptJobStop(), true);
+
+    // SIGTERM chega com prazo suficiente para o worker atual concluir após liberarmos a resposta retida.
+    const shutdownPromise = releaseReencryptLeaseOnShutdown(5_000);
+    r2Interceptor = null;
+    for (const res of heldResponses.splice(0)) {
+      const obj = objects.get(d2.legacyPath);
+      if (obj) {
+        res.writeHead(200, { 'Content-Length': String(obj.length) });
+        res.end(obj);
+      } else {
+        res.destroy();
+      }
+    }
+    assert.equal(await shutdownPromise, true);
+
+    const state = await getReencryptJobState();
+    assert.equal(state.status, 'stopped');
+    assert.equal(state.running, false);
+    assert.equal(state.waitingResume, false);
+    assert.equal(state.stopRequested, true);
+    assert.equal(state.heartbeatAt, null);
+    assert.ok(state.finishedAt, 'finishedAt deve ser preenchido ao encerrar como stopped');
+    assert.equal(state.processed, 2, 'd1 e d2 concluídos; d3 não deve ser iniciado após stopRequested');
+
+    // Registro em audit_logs deve existir com stopped=true e status='stopped'.
+    const auditRows = (
+      await db.execute(sql`
+        SELECT action, entity_type, entity_id, user_name, details
+          FROM audit_logs
+         WHERE unit_id = ${unitId}
+           AND action = 'R2_LEGACY_REENCRYPT'
+         ORDER BY id DESC`)
+    ).rows as Array<{
+      action: string;
+      entity_type: string;
+      entity_id: string;
+      user_name: string;
+      details: Record<string, unknown>;
+    }>;
+    assert.equal(auditRows.length, 1, 'deve gravar exatamente um registro em audit_logs');
+    assert.equal(auditRows[0].entity_type, 'document_object');
+    assert.equal(auditRows[0].entity_id, `unit:${unitId}`);
+    assert.equal(auditRows[0].user_name, 'Admin Shutdown Gracioso');
+    assert.equal(auditRows[0].details.stopped, true);
+    assert.equal(auditRows[0].details.status, 'stopped');
+    assert.equal(auditRows[0].details.processed, 2);
+
+    // Outra instância não pode retomar um reenvio encerrado como stopped.
+    __testing.setInstanceId('instancia-STOP-GRACEFUL-B');
+    assert.equal(await claimReencryptLease('instancia-STOP-GRACEFUL-B'), null);
+    assert.equal(await resumeReencryptJobIfOrphaned(), false);
+  } finally {
+    r2Interceptor = null;
+    for (const res of heldResponses.splice(0)) res.destroy();
+    __testing.resetInstanceId();
+  }
+});
+
+test('releaseReencryptLeaseOnShutdown com stopRequested=true (prazo esgotado) marca stopped, grava audit_logs e bloqueia retomada', async () => {
+  r2Log.length = 0;
+  const { unitId, docs } = await createTestUnitWithDocs('e2e-sigterm-stop-timeout', [7_500, 9_500, 10_000]);
+  const [, d2, d3] = docs;
+
+  await setJob({ status: 'idle', ownerId: null, heartbeatAt: null, stopRequested: false, lastProgressAt: null });
+  __testing.setInstanceId('instancia-STOP-TIMEOUT');
+
+  const heldResponses: http.ServerResponse[] = [];
+  let d2Held = false;
+  r2Interceptor = (req, res, reqPath) => {
+    if (req.method === 'GET' && reqPath === d2.legacyPath) {
+      d2Held = true;
+      heldResponses.push(res);
+      return true;
+    }
+    return false;
+  };
+
+  try {
+    await startReencryptJob({
+      unitId,
+      schemes: ['r2-s3'],
+      concurrency: 1,
+      actor: { id: 0, name: 'Admin Shutdown Forcado' },
+    });
+
+    await waitFor(
+      async () => {
+        const s = await getReencryptJobState();
+        return d2Held && s.processed === 1;
+      },
+      5_000,
+      'd1 concluir e d2 ficar retido'
+    );
+
+    // Marca stopRequested antes do SIGTERM.
+    assert.equal(await requestReencryptJobStop(), true);
+
+    // SIGTERM chega com prazo curto (100 ms): d2 segue retido, então releaseLeaseInDb encerra à força.
+    assert.equal(await releaseReencryptLeaseOnShutdown(100), true);
+
+    // Derruba a conexão retida da instância A (que já marcou leaseLost=true).
+    r2Interceptor = null;
+    for (const res of heldResponses.splice(0)) res.destroy();
+
+    const state = await getReencryptJobState();
+    assert.equal(state.status, 'stopped');
+    assert.equal(state.running, false);
+    assert.equal(state.waitingResume, false);
+    assert.equal(state.stopRequested, true);
+    assert.equal(state.heartbeatAt, null);
+    assert.ok(state.finishedAt);
+    assert.equal(state.processed, 1);
+
+    // Registro em audit_logs deve ser gravado mesmo no caminho de timeout do shutdown.
+    const auditRows = (
+      await db.execute(sql`
+        SELECT action, entity_id, user_name, details
+          FROM audit_logs
+         WHERE unit_id = ${unitId}
+           AND action = 'R2_LEGACY_REENCRYPT'
+         ORDER BY id DESC`)
+    ).rows as Array<{
+      action: string;
+      entity_id: string;
+      user_name: string;
+      details: Record<string, unknown>;
+    }>;
+    assert.equal(auditRows.length, 1, 'deve gravar exatamente um registro em audit_logs no timeout do shutdown');
+    assert.equal(auditRows[0].entity_id, `unit:${unitId}`);
+    assert.equal(auditRows[0].user_name, 'Admin Shutdown Forcado');
+    assert.equal(auditRows[0].details.stopped, true);
+    assert.equal(auditRows[0].details.status, 'stopped');
+    assert.equal(auditRows[0].details.processed, 1);
+
+    // Não permite nova retomada em outra instância.
+    __testing.setInstanceId('instancia-STOP-TIMEOUT-B');
+    assert.equal(await claimReencryptLease('instancia-STOP-TIMEOUT-B'), null);
+    assert.equal(await resumeReencryptJobIfOrphaned(), false);
+
+    // d2 e d3 permaneceram no formato legado.
+    const remainingRows = (
+      await db.execute(sql`
+        SELECT id, storage_uri
+          FROM document_objects
+         WHERE id IN (${d2.id}, ${d3.id})
+         ORDER BY id`)
+    ).rows as Array<{ id: number; storage_uri: string }>;
+    assert.equal(remainingRows.length, 2);
+    assert.equal(remainingRows[0].storage_uri, d2.legacyUri);
+    assert.equal(remainingRows[1].storage_uri, d3.legacyUri);
+  } finally {
+    r2Interceptor = null;
+    for (const res of heldResponses.splice(0)) res.destroy();
+    __testing.resetInstanceId();
+  }
+});
+
+test('POST /api/migration/legacy-storage/reencrypt/resume exige perfil administrador e retoma reenvio em waitingResume', async () => {
+  r2Log.length = 0;
+  const { unitId, docs } = await createTestUnitWithDocs('e2e-endpoint-resume', [6_500, 8_200, 7_400]);
+
+  const suffix = `${process.pid}_${crypto.randomBytes(3).toString('hex')}`;
+  let nonAdminToken = '';
+  let adminToken = '';
+
+  await quiet(async (tx) => {
+    const [nonAdmin] = await tx
+      .insert(users)
+      .values({
+        uid: `uid_reenc_colab_${suffix}`,
+        email: `reenc_colab_${suffix}@teste.local`,
+        name: 'Colaborador Teste Resume',
+        role: 'consultant',
+        groupId: null,
+        defaultUnitId: unitId,
+        allowedUnitIds: [unitId],
+        active: true,
+        suspended: false,
+        sessionVersion: 1,
+      })
+      .returning();
+    createdUserIds.push(nonAdmin.id);
+
+    const [admin] = await tx
+      .insert(users)
+      .values({
+        uid: `uid_reenc_admin_${suffix}`,
+        email: `reenc_admin_${suffix}@teste.local`,
+        name: 'Admin Teste Resume',
+        role: 'admin',
+        groupId: null,
+        defaultUnitId: unitId,
+        allowedUnitIds: [unitId],
+        active: true,
+        suspended: false,
+        sessionVersion: 1,
+      })
+      .returning();
+    createdUserIds.push(admin.id);
+
+    nonAdminToken = signCorporateToken({
+      userId: nonAdmin.id,
+      uid: nonAdmin.uid,
+      email: nonAdmin.email,
+      role: nonAdmin.role,
+      sessionVersion: nonAdmin.sessionVersion,
+    });
+    adminToken = signCorporateToken({
+      userId: admin.id,
+      uid: admin.uid,
+      email: admin.email,
+      role: admin.role,
+      sessionVersion: admin.sessionVersion,
+    });
+  });
+
+  const app = express();
+  app.use(express.json());
+  registerMigrationRoutes(app, { broadcast: () => {} });
+  const apiServer = http.createServer(app);
+  await new Promise<void>((resolve) => apiServer.listen(0, '127.0.0.1', () => resolve()));
+  const baseUrl = `http://127.0.0.1:${(apiServer.address() as AddressInfo).port}`;
+
+  try {
+    // Coloca um reenvio em waitingResume (running sem dono/heartbeat).
+    await setJob({
+      status: 'running',
+      stopRequested: false,
+      startedAt: new Date().toISOString(),
+      finishedAt: null,
+      startedBy: 'Admin Teste Resume',
+      actorId: 0,
+      unitId,
+      schemes: ['r2-s3'],
+      limit: null,
+      concurrency: 2,
+      sourceIndex: 0,
+      cursor: 0,
+      total: docs.length,
+      processed: 0,
+      migrated: 0,
+      failed: 0,
+      oldObjectsDeleted: 0,
+      oldObjectsKept: 0,
+      bytes: 0,
+      recentErrors: [],
+      lastError: null,
+      ownerId: null,
+      heartbeatAt: null,
+      lastProgressAt: null,
+      resumeCount: 0,
+      lastResumedAt: null,
+      crashCount: 0,
+    });
+
+    const initial = await getReencryptJobState();
+    assert.equal(initial.running, true);
+    assert.equal(initial.waitingResume, true);
+
+    // 1. Sem autenticação -> 401
+    const unauthRes = await fetch(`${baseUrl}/api/migration/legacy-storage/reencrypt/resume`, {
+      method: 'POST',
+    });
+    assert.equal(unauthRes.status, 401);
+    assert.equal((await getReencryptJobState()).waitingResume, true);
+
+    // 2. Autenticado sem perfil administrador -> 403 e mantém waitingResume=true
+    const forbiddenRes = await fetch(`${baseUrl}/api/migration/legacy-storage/reencrypt/resume`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${nonAdminToken}`,
+        'x-unit-id': String(unitId),
+      },
+    });
+    assert.equal(forbiddenRes.status, 403);
+    const forbiddenBody = (await forbiddenRes.json()) as { error?: string };
+    assert.match(String(forbiddenBody.error || ''), /administrador/i);
+    assert.equal((await getReencryptJobState()).waitingResume, true);
+
+    // 3. Perfil administrador -> 200 e retoma imediatamente
+    __testing.setInstanceId('instancia-ENDPOINT-RESUME');
+    const resumeRes = await fetch(`${baseUrl}/api/migration/legacy-storage/reencrypt/resume`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${adminToken}`,
+        'x-unit-id': String(unitId),
+      },
+    });
+    assert.equal(resumeRes.status, 200);
+    const resumeBody = (await resumeRes.json()) as { resumed: boolean; state: Record<string, unknown> };
+    assert.equal(resumeBody.resumed, true);
+    assert.equal(resumeBody.state.running, true);
+    assert.equal(resumeBody.state.waitingResume, false);
+    assert.equal(resumeBody.state.total, docs.length);
+
+    await __testing.waitForActiveRun();
+
+    const finalState = await getReencryptJobState();
+    assert.equal(finalState.status, 'finished', JSON.stringify(finalState));
+    assert.equal(finalState.running, false);
+    assert.equal(finalState.waitingResume, false);
+    assert.equal(finalState.processed, docs.length);
+    assert.equal(finalState.migrated, docs.length);
+    assert.equal(finalState.failed, 0);
+    assert.equal(finalState.oldObjectsDeleted, docs.length);
+
+    // Confirma todos os documentos em r2-enc-v1:// e íntegros byte a byte.
+    const rows = (
+      await db.execute(sql`
+        SELECT id, storage_uri
+          FROM document_objects
+         WHERE unit_id = ${unitId}
+         ORDER BY id`)
+    ).rows as Array<{ id: number; storage_uri: string }>;
+    assert.equal(rows.length, docs.length);
+    for (let i = 0; i < docs.length; i++) {
+      assert.ok(rows[i].storage_uri.startsWith('r2-enc-v1://'));
+      const decrypted = await getBucketObjectBuffer(docs[i].sha256, rows[i].storage_uri);
+      assert.ok(decrypted && decrypted.equals(docs[i].plain));
+    }
+
+    // 4. Chamar resume novamente com o reenvio já finalizado retorna resumed=false.
+    const alreadyDoneRes = await fetch(`${baseUrl}/api/migration/legacy-storage/reencrypt/resume`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${adminToken}`,
+        'x-unit-id': String(unitId),
+      },
+    });
+    assert.equal(alreadyDoneRes.status, 200);
+    const alreadyDoneBody = (await alreadyDoneRes.json()) as { resumed: boolean; state: Record<string, unknown> };
+    assert.equal(alreadyDoneBody.resumed, false);
+    assert.equal(alreadyDoneBody.state.status, 'finished');
+    assert.equal(alreadyDoneBody.state.running, false);
+
+    // 5. Reenvio encerrado como stopped também não é retomado pelo endpoint.
+    await setJob({ status: 'stopped', stopRequested: true, ownerId: null, heartbeatAt: null });
+    const stoppedRes = await fetch(`${baseUrl}/api/migration/legacy-storage/reencrypt/resume`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${adminToken}`,
+        'x-unit-id': String(unitId),
+      },
+    });
+    assert.equal(stoppedRes.status, 200);
+    const stoppedBody = (await stoppedRes.json()) as { resumed: boolean; state: Record<string, unknown> };
+    assert.equal(stoppedBody.resumed, false);
+    assert.equal(stoppedBody.state.status, 'stopped');
+    assert.equal(stoppedBody.state.running, false);
+  } finally {
+    await new Promise<void>((resolve) => apiServer.close(() => resolve()));
     __testing.resetInstanceId();
   }
 });

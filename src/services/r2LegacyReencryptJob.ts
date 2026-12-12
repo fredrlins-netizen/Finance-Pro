@@ -476,11 +476,36 @@ export function stopReencryptResumeWatcher(): void {
   }
 }
 
-async function releaseLeaseInDb(run: LocalRun): Promise<boolean> {
+async function recordReencryptAuditLog(final: PersistedJob): Promise<void> {
+  await db.insert(auditLogs).values({
+    userId: final.actorId && final.actorId > 0 ? final.actorId : null,
+    userName: final.startedBy || 'Sistema',
+    action: 'R2_LEGACY_REENCRYPT',
+    entityType: 'document_object',
+    entityId: final.unitId ? `unit:${final.unitId}` : 'all',
+    details: {
+      schemes: final.schemes,
+      limit: final.limit,
+      processed: final.processed,
+      migrated: final.migrated,
+      failed: final.failed,
+      oldObjectsDeleted: final.oldObjectsDeleted,
+      oldObjectsKept: final.oldObjectsKept,
+      bytes: final.bytes,
+      stopped: final.status === 'stopped',
+      status: final.status,
+      resumeCount: final.resumeCount,
+      lastError: final.status === 'error' ? final.lastError : undefined,
+    },
+    unitId: final.unitId,
+  });
+}
+
+async function releaseLeaseInDb(run: LocalRun): Promise<'released' | 'stopped' | null> {
   if (flushing) await flushing;
   const snapshot = { ...run.job, recentErrors: [...run.job.recentErrors] };
-  return mutateJob((cur, nowMs) => {
-    if (cur.status !== 'running' || cur.ownerId !== run.ownerId) return { next: null, result: false };
+  const outcome = await mutateJob<PersistedJob | 'released' | null>((cur, nowMs) => {
+    if (cur.status !== 'running' || cur.ownerId !== run.ownerId) return { next: null, result: null };
     const stopRequested = cur.stopRequested || snapshot.stopRequested;
     if (stopRequested) {
       const next: PersistedJob = {
@@ -493,7 +518,7 @@ async function releaseLeaseInDb(run: LocalRun): Promise<boolean> {
         resumeCount: cur.resumeCount,
         lastResumedAt: cur.lastResumedAt,
       };
-      return { next, result: true };
+      return { next, result: next };
     }
     const next: PersistedJob = {
       ...snapshot,
@@ -504,8 +529,12 @@ async function releaseLeaseInDb(run: LocalRun): Promise<boolean> {
       resumeCount: cur.resumeCount,
       lastResumedAt: cur.lastResumedAt,
     };
-    return { next, result: true };
+    return { next, result: 'released' as const };
   });
+  if (!outcome) return null;
+  if (outcome === 'released') return 'released';
+  await recordReencryptAuditLog(outcome);
+  return 'stopped';
 }
 
 /**
@@ -544,13 +573,17 @@ export async function releaseReencryptLeaseOnShutdown(graceMs = 3_000): Promise<
   // Algum worker ainda está em transferência pesada e o prazo de encerramento esgotou:
   // marca a concessão como perdida localmente (evita sobrescrita tardia) e libera no banco agora.
   run.leaseLost = true;
-  const released = await releaseLeaseInDb(run);
-  if (released) {
+  const outcome = await releaseLeaseInDb(run);
+  if (outcome === 'released') {
     console.log(
       `[r2-reencrypt] concessão liberada no encerramento (${run.job.processed}/${run.job.total}); retomada imediata disponível.`
     );
+  } else if (outcome === 'stopped') {
+    console.log(
+      `[r2-reencrypt] reenvio encerrado como interrompido no shutdown (${run.job.processed}/${run.job.total}).`
+    );
   }
-  return released;
+  return outcome !== null;
 }
 
 // ---------------------------------------------------------------------------
@@ -666,27 +699,7 @@ async function finish(run: LocalRun, err: unknown) {
       return;
     }
     if (!outcome) return;
-    await db.insert(auditLogs).values({
-      userId: outcome.actorId,
-      userName: outcome.startedBy || 'Sistema',
-      action: 'R2_LEGACY_REENCRYPT',
-      entityType: 'document_object',
-      entityId: outcome.unitId ? `unit:${outcome.unitId}` : 'all',
-      details: {
-        schemes: outcome.schemes,
-        limit: outcome.limit,
-        processed: outcome.processed,
-        migrated: outcome.migrated,
-        failed: outcome.failed,
-        oldObjectsDeleted: outcome.oldObjectsDeleted,
-        oldObjectsKept: outcome.oldObjectsKept,
-        bytes: outcome.bytes,
-        stopped: true,
-        status: outcome.status,
-        resumeCount: outcome.resumeCount,
-      },
-      unitId: outcome.unitId,
-    });
+    await recordReencryptAuditLog(outcome);
     return;
   }
 
@@ -730,28 +743,7 @@ async function finish(run: LocalRun, err: unknown) {
   });
   if (!final) return;
 
-  await db.insert(auditLogs).values({
-    userId: final.actorId,
-    userName: final.startedBy || 'Sistema',
-    action: 'R2_LEGACY_REENCRYPT',
-    entityType: 'document_object',
-    entityId: final.unitId ? `unit:${final.unitId}` : 'all',
-    details: {
-      schemes: final.schemes,
-      limit: final.limit,
-      processed: final.processed,
-      migrated: final.migrated,
-      failed: final.failed,
-      oldObjectsDeleted: final.oldObjectsDeleted,
-      oldObjectsKept: final.oldObjectsKept,
-      bytes: final.bytes,
-      stopped: final.status === 'stopped',
-      status: final.status,
-      resumeCount: final.resumeCount,
-      lastError: final.status === 'error' ? final.lastError : undefined,
-    },
-    unitId: final.unitId,
-  });
+  await recordReencryptAuditLog(final);
 }
 
 function pushError(job: PersistedJob, source: LegacySourceKey, documentId: number, error: string) {
