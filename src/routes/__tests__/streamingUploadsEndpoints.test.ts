@@ -202,6 +202,19 @@ let testClientId = 0;
 let testTitleId = 0;
 let testNegId = 0;
 const createdDocIds: number[] = [];
+let gotalkSendHandler: (params: {
+  phone: string;
+  fileBuffer: Buffer;
+  fileName: string;
+  mimeType: string;
+  caption?: string;
+  channelId?: string | number | null;
+}) => Promise<{ dispatched: boolean; provider: string; externalMessageId?: string | null; detail?: string }> = async () => ({
+  dispatched: true,
+  provider: 'gotalk_media',
+  externalMessageId: `gt-mock-${SUFFIX}`,
+  detail: 'mocked',
+});
 
 function listTmpByPrefix(prefix: string): string[] {
   return fs.readdirSync(os.tmpdir()).filter((name) => name.startsWith(prefix));
@@ -218,18 +231,22 @@ function makeLargePayload(seed: string): Buffer {
   return buf;
 }
 
-async function verifyRangeDownloadAndTamperDetection(docId: number, expectedPayload: Buffer, storageUri: string) {
+async function verifyPathRangeDownloadAndTamperDetection(
+  downloadPath: string,
+  expectedPayload: Buffer,
+  storageUri: string
+) {
   // Intervalo cruzando a fronteira de 8 MB (bloco 1 -> bloco 2)
   const rangeStart = R2_MIGRATION_PART_BYTES - 4096;
   const rangeEnd = R2_MIGRATION_PART_BYTES + 4095;
-  const res = await fetch(`${baseUrl}/api/documents/${docId}/download`, {
+  const res = await fetch(`${baseUrl}${downloadPath}`, {
     headers: {
       Authorization: `Bearer ${adminToken}`,
       'x-unit-id': String(testUnitId),
       Range: `bytes=${rangeStart}-${rangeEnd}`,
     },
   });
-  assert.equal(res.status, 206, 'Download com Range deve retornar 206');
+  assert.equal(res.status, 206, `Download com Range em ${downloadPath} deve retornar 206`);
   const body = Buffer.from(await res.arrayBuffer());
   assert.deepEqual(body, expectedPayload.subarray(rangeStart, rangeEnd + 1));
 
@@ -240,7 +257,7 @@ async function verifyRangeDownloadAndTamperDetection(docId: number, expectedPayl
   const originalByte = rawCipher[R2_MIGRATION_PART_BYTES + 16 + 100];
   rawCipher[R2_MIGRATION_PART_BYTES + 16 + 100] = originalByte ^ 0xff;
   try {
-    const tamperedRes = await fetch(`${baseUrl}/api/documents/${docId}/download`, {
+    const tamperedRes = await fetch(`${baseUrl}${downloadPath}`, {
       headers: {
         Authorization: `Bearer ${adminToken}`,
         'x-unit-id': String(testUnitId),
@@ -253,6 +270,10 @@ async function verifyRangeDownloadAndTamperDetection(docId: number, expectedPayl
   }
 }
 
+async function verifyRangeDownloadAndTamperDetection(docId: number, expectedPayload: Buffer, storageUri: string) {
+  return verifyPathRangeDownloadAndTamperDetection(`/api/documents/${docId}/download`, expectedPayload, storageUri);
+}
+
 before(async () => {
   const app = express();
   app.use(express.json());
@@ -261,6 +282,7 @@ before(async () => {
   registerCollectionRoutes(app, { broadcast: () => {} });
   registerNegotiationsRoutes(app, {
     broadcast: () => {},
+    sendGotalkFile: async (params) => gotalkSendHandler(params),
     sendUazapiMediaWithFallback: async () => ({
       dispatched: true,
       provider: 'uazapi_mock',
@@ -384,6 +406,9 @@ after(async () => {
           await tx.delete(whatsappThreads).where(inArray(whatsappThreads.id, tIds));
         }
       }
+      if (testUnitId) {
+        await tx.delete(documentObjects).where(eq(documentObjects.unitId, testUnitId));
+      }
       if (createdDocIds.length > 0) {
         await tx.delete(documentObjects).where(inArray(documentObjects.id, createdDocIds));
       }
@@ -391,7 +416,14 @@ after(async () => {
       if (testTitleId) await tx.delete(financialTitles).where(eq(financialTitles.id, testTitleId));
       if (testClientId) await tx.delete(clients).where(eq(clients.id, testClientId));
       if (testUnitId) await tx.delete(auditLogs).where(eq(auditLogs.unitId, testUnitId));
-      if (adminUserId) await tx.delete(users).where(eq(users.id, adminUserId));
+      if (adminUserId) {
+        await tx
+          .update(whatsappThreads)
+          .set({ assignedOperatorId: null })
+          .where(eq(whatsappThreads.assignedOperatorId, adminUserId));
+        await tx.delete(auditLogs).where(eq(auditLogs.userId, adminUserId));
+        await tx.delete(users).where(eq(users.id, adminUserId));
+      }
       if (testUnitId) await tx.delete(units).where(eq(units.id, testUnitId));
     });
   } finally {
@@ -536,4 +568,126 @@ test('POST /api/negotiations/:id/whatsapp/send-file envia anexo > 8 MB em r2-enc
   assert.deepEqual(afterErrorTmp, [], 'Arquivo temporário não pode sobrar após erro 404 em negociações');
 
   await verifyRangeDownloadAndTamperDetection(docRow.id, payload, docRow.storageUri);
+});
+
+test('POST /api/negotiations/:id/whatsapp/send-file (GoTalk) abre via /api/bucket/objects/:sha256 sem document_objects e limpa tmp em sucesso e falha', async () => {
+  const beforeTmp = new Set(listTmpByPrefix('fp-neg-att-'));
+
+  const [gotalkThread] = await db
+    .insert(whatsappThreads)
+    .values({
+      unitId: testUnitId,
+      clientId: null,
+      provider: 'gotalk',
+      contactName: `Contato GoTalk ${SUFFIX}`,
+      contactPhone: '5511988887777',
+    })
+    .returning();
+
+  // 1. GoTalk sucesso (provider padrão = gotalk, payload > 8 MB)
+  let gotalkCalledCount = 0;
+  gotalkSendHandler = async (params) => {
+    gotalkCalledCount += 1;
+    assert.equal(params.fileName, 'proposta-gotalk.pdf');
+    return {
+      dispatched: true,
+      provider: 'gotalk_media',
+      externalMessageId: `gt-ok-${SUFFIX}`,
+      detail: 'sent',
+    };
+  };
+
+  const payload = makeLargePayload(`neg-gotalk-${SUFFIX}`);
+  const okForm = new FormData();
+  okForm.append('target', 'CLIENTE');
+  okForm.append('threadId', String(gotalkThread.id));
+  okForm.append('caption', 'Proposta GoTalk');
+  okForm.append('file', new Blob([new Uint8Array(payload)], { type: 'application/pdf' }), 'proposta-gotalk.pdf');
+
+  const okRes = await fetch(`${baseUrl}/api/negotiations/${testNegId}/whatsapp/send-file`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${adminToken}`, 'x-unit-id': String(testUnitId) },
+    body: okForm,
+  });
+  assert.equal(okRes.status, 201);
+  assert.equal(gotalkCalledCount, 1);
+
+  const okJson = (await okRes.json()) as {
+    ok: boolean;
+    delivery: { dispatched: boolean; provider: string };
+    message: { mediaStorageUri: string; mediaSha256: string; attachmentUrl: string; deliveryStatus: string };
+  };
+  assert.equal(okJson.ok, true);
+  assert.equal(okJson.delivery.dispatched, true);
+  assert.equal(okJson.message.deliveryStatus, 'sent');
+  assert.ok(okJson.message.mediaStorageUri.startsWith('r2-enc-v1://'));
+  assert.equal(initiateCalls, 1);
+  assert.equal(completeCalls, 1);
+  assert.equal(uploadedParts.length, 2);
+
+  const afterOkTmp = listTmpByPrefix('fp-neg-att-').filter((f) => !beforeTmp.has(f));
+  assert.deepEqual(afterOkTmp, [], 'Nenhum temporário pode sobrar após sucesso GoTalk');
+
+  // Remove o registro de document_objects para simular anexo sem documento de cliente vinculado
+  // (referenciado apenas em whatsapp_messages / communication_archives) e valida GET /api/bucket/objects/:sha256 com Range.
+  await db.delete(documentObjects).where(eq(documentObjects.sha256Hash, okJson.message.mediaSha256));
+  const remainingDocs = await db
+    .select({ id: documentObjects.id })
+    .from(documentObjects)
+    .where(eq(documentObjects.sha256Hash, okJson.message.mediaSha256));
+  assert.equal(remainingDocs.length, 0);
+
+  await verifyPathRangeDownloadAndTamperDetection(
+    `/api/bucket/objects/${okJson.message.mediaSha256}?name=${encodeURIComponent('proposta-gotalk.pdf')}`,
+    payload,
+    okJson.message.mediaStorageUri
+  );
+
+  // 2. GoTalk falha HTTP (gotalk_api_error) -> salva histórico como failed e limpa temporário
+  gotalkSendHandler = async () => ({
+    dispatched: false,
+    provider: 'gotalk_api_error',
+    detail: 'GoTalk send_file HTTP 502: Bad Gateway',
+  });
+
+  const apiErrForm = new FormData();
+  apiErrForm.append('target', 'CLIENTE');
+  apiErrForm.append('threadId', String(gotalkThread.id));
+  apiErrForm.append('file', new Blob([Buffer.from('%PDF-1.4 erro-api')], { type: 'application/pdf' }), 'erro-api.pdf');
+
+  const apiErrRes = await fetch(`${baseUrl}/api/negotiations/${testNegId}/whatsapp/send-file`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${adminToken}`, 'x-unit-id': String(testUnitId) },
+    body: apiErrForm,
+  });
+  assert.equal(apiErrRes.status, 201);
+  const apiErrJson = (await apiErrRes.json()) as {
+    message: { mediaSha256: string; deliveryStatus: string; deliveryProvider: string };
+  };
+  assert.equal(apiErrJson.message.deliveryStatus, 'failed');
+  assert.equal(apiErrJson.message.deliveryProvider, 'gotalk_api_error');
+  await db.delete(documentObjects).where(eq(documentObjects.sha256Hash, apiErrJson.message.mediaSha256));
+
+  const afterApiErrTmp = listTmpByPrefix('fp-neg-att-').filter((f) => !beforeTmp.has(f));
+  assert.deepEqual(afterApiErrTmp, [], 'Nenhum temporário pode sobrar após erro HTTP do GoTalk');
+
+  // 3. GoTalk lança exceção de rede -> responde 500 e limpa temporário no finally
+  gotalkSendHandler = async () => {
+    throw new Error('ECONNRESET simulated GoTalk network failure');
+  };
+
+  const throwForm = new FormData();
+  throwForm.append('target', 'CLIENTE');
+  throwForm.append('threadId', String(gotalkThread.id));
+  throwForm.append('file', new Blob([Buffer.from('%PDF-1.4 erro-rede')], { type: 'application/pdf' }), 'erro-rede.pdf');
+
+  const throwRes = await fetch(`${baseUrl}/api/negotiations/${testNegId}/whatsapp/send-file`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${adminToken}`, 'x-unit-id': String(testUnitId) },
+    body: throwForm,
+  });
+  assert.equal(throwRes.status, 500);
+
+  const afterThrowTmp = listTmpByPrefix('fp-neg-att-').filter((f) => !beforeTmp.has(f));
+  assert.deepEqual(afterThrowTmp, [], 'Nenhum temporário pode sobrar após exceção no GoTalk');
 });

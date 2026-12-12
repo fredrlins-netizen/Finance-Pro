@@ -68,6 +68,7 @@ import { R2_MIGRATION_KEY_VERSION } from '../services/r2MigrationSecurity.ts';
 
 export interface NegotiationsRoutesDeps {
   broadcast: (event: string, payload: unknown) => void;
+  sendGotalkFile?: typeof sendGotalkFile;
   resolveUazapiCredentials?: (opts?: {
     instanceId?: string | null;
     unitId?: number | null;
@@ -2469,7 +2470,8 @@ export function registerNegotiationsRoutes(app: Express, deps: NegotiationsRoute
           const resolvedChannelId = await resolveGotalkChannelExternalId(
             (req.body?.gotalkChannelDbId ? Number(req.body.gotalkChannelDbId) : null) || thread.channelDbId
           );
-          delivery = await sendGotalkFile({
+          const dispatchGotalkFile = deps.sendGotalkFile || sendGotalkFile;
+          delivery = await dispatchGotalkFile({
             phone: targetPhone,
             fileBuffer,
             fileName: safeFileName,
