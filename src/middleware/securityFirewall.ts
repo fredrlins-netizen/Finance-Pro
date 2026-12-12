@@ -38,6 +38,9 @@ const PROBE_WINDOW_MS = 5 * 60 * 1000; // 5 minutes
 const PROBE_BAN_THRESHOLD = 10; // 10 malicious probes in 5 min -> temporary ban
 const PROBE_BAN_DURATION_MS = 15 * 60 * 1000; // 15 minutes
 
+export const REENCRYPT_CRON_RATE_LIMIT = 30;
+export const REENCRYPT_CRON_WINDOW_MS = 60 * 1000;
+
 function isLoopbackIp(ip: string): boolean {
   return ip === '127.0.0.1' || ip === '::1' || ip === '::ffff:127.0.0.1' || ip === 'localhost';
 }
@@ -193,6 +196,14 @@ export function securityFirewallMiddleware(req: Request, res: Response, next: Ne
       if (!check.allowed) {
         res.setHeader('Retry-After', String(check.retryAfterSec));
         return res.status(429).json({ error: 'Taxa máxima de webhook excedida.' });
+      }
+    } else if (/^\/api\/migration\/legacy-storage\/reencrypt\/cron\/?$/.test(pathname)) {
+      const check = consumeRateLimit(`waf:reencrypt-cron:${ip}`, REENCRYPT_CRON_RATE_LIMIT, REENCRYPT_CRON_WINDOW_MS, now);
+      if (!check.allowed) {
+        res.setHeader('Retry-After', String(check.retryAfterSec));
+        return res.status(429).json({
+          error: 'Muitas tentativas no acionamento agendado do reenvio. Aguarde antes de tentar novamente.',
+        });
       }
     } else if (/^\/api\/migration(?:\/|$)/.test(pathname)) {
       // Separate bounded budget. Authentication/agent scope is still enforced by the routes.

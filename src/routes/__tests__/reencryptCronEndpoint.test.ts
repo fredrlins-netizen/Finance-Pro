@@ -77,6 +77,7 @@ process.env.R2_MIGRATION_MASTER_KEY_V1 = crypto.randomBytes(32).toString('base64
 const { sql } = await import('drizzle-orm');
 const { db, pool } = await import('../../db/index.ts');
 const { registerMigrationRoutes } = await import('../migrationRoutes.ts');
+const { securityFirewallMiddleware, REENCRYPT_CRON_RATE_LIMIT } = await import('../../middleware/securityFirewall.ts');
 const { __testing, getReencryptJobState, releaseReencryptLeaseOnShutdown, REENCRYPT_CRON_SECRET_ENV } = await import(
   '../../services/r2LegacyReencryptJob.ts'
 );
@@ -144,6 +145,7 @@ async function createTestUnitWithDocs(suffix: string, sizes: number[]): Promise<
 before(async () => {
   __testing.setStateKey(KEY);
   const app = express();
+  app.use(securityFirewallMiddleware);
   app.use(express.json());
   registerMigrationRoutes(app, { broadcast: () => {} });
   apiServer = http.createServer(app);
@@ -396,4 +398,56 @@ test('releaseReencryptLeaseOnShutdown preserva lastCronCallAt e lastCronResumed 
     true,
     'releaseReencryptLeaseOnShutdown deve preservar lastCronResumed'
   );
+});
+
+test('firewall aplica rate limit dedicado em /api/migration/legacy-storage/reencrypt/cron e retorna 429 com Retry-After', async () => {
+  process.env[REENCRYPT_CRON_SECRET_ENV] = TEST_SECRET;
+  const attackerIp = `198.51.100.${(process.pid % 200) + 10}`;
+  const otherIp = `198.51.100.${(process.pid % 200) + 11}`;
+
+  // Até REENCRYPT_CRON_RATE_LIMIT tentativas inválidas retornam 401 (não 429)
+  for (let i = 0; i < REENCRYPT_CRON_RATE_LIMIT; i++) {
+    const res = await fetch(`${baseUrl}/api/migration/legacy-storage/reencrypt/cron`, {
+      method: 'POST',
+      headers: {
+        'x-forwarded-for': attackerIp,
+        Authorization: 'Bearer segredo-invalido',
+      },
+    });
+    assert.equal(res.status, 401, `tentativa ${i + 1} deveria retornar 401 antes do limite`);
+  }
+
+  // A tentativa seguinte do mesmo IP é bloqueada pelo firewall com 429 + Retry-After
+  const blockedRes = await fetch(`${baseUrl}/api/migration/legacy-storage/reencrypt/cron`, {
+    method: 'POST',
+    headers: {
+      'x-forwarded-for': attackerIp,
+      Authorization: 'Bearer segredo-invalido',
+    },
+  });
+  assert.equal(blockedRes.status, 429);
+  const retryAfter = Number(blockedRes.headers.get('retry-after'));
+  assert.ok(Number.isInteger(retryAfter) && retryAfter >= 1, `Retry-After inválido: ${blockedRes.headers.get('retry-after')}`);
+  const blockedBody = (await blockedRes.json()) as { error?: string };
+  assert.ok(String(blockedBody.error || '').length > 0);
+
+  // Barra final não contorna o limite dedicado
+  const trailingSlashRes = await fetch(`${baseUrl}/api/migration/legacy-storage/reencrypt/cron/`, {
+    method: 'POST',
+    headers: {
+      'x-forwarded-for': attackerIp,
+      Authorization: 'Bearer segredo-invalido',
+    },
+  });
+  assert.equal(trailingSlashRes.status, 429);
+
+  // Outro IP continua sendo atendido normalmente
+  const otherIpRes = await fetch(`${baseUrl}/api/migration/legacy-storage/reencrypt/cron`, {
+    method: 'POST',
+    headers: {
+      'x-forwarded-for': otherIp,
+      Authorization: 'Bearer segredo-invalido',
+    },
+  });
+  assert.equal(otherIpRes.status, 401);
 });
