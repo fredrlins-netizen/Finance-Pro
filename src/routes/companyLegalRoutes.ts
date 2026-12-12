@@ -1309,13 +1309,16 @@ export function registerCompanyLegalRoutes(app: Express, deps: CompanyLegalRoute
   app.post(
     '/api/company-legal/attachments/upload',
     requireAuth,
+    (req: AuthRequest, res, next) => {
+      if (!canAccessAnyLegalModule(req)) {
+        return res.status(403).json({ error: 'Acesso negado.' });
+      }
+      return next();
+    },
     withUploadLimit(legalAttachmentUpload.single('file'), LEGAL_ATTACHMENT_MAX_BYTES),
     async (req: AuthRequest, res) => {
       const tempFilePath = req.file?.path;
       try {
-        if (!canAccessAnyLegalModule(req)) {
-          return res.status(403).json({ error: 'Acesso negado.' });
-        }
         const file = req.file;
         if (!file || !tempFilePath) {
           return res.status(400).json({ error: 'Selecione um arquivo para anexar.' });

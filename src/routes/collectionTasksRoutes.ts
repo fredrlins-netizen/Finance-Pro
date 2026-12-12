@@ -1403,24 +1403,32 @@ export function registerCollectionTasksRoutes(
     '/api/collection/coordinator/tasks/:id/attachments',
     requireAuth,
     requireCollection,
-    withUploadLimit(taskAttachmentUpload.single('file'), TASK_ATTACHMENT_MAX_BYTES),
-    async (req: AuthRequest, res) => {
-      const tempFilePath = req.file?.path;
+    async (req: AuthRequest, res, next) => {
       try {
-        await ensureCoordinatorTaskAttachmentColumns();
         const taskId = parsePositiveIntId(req.params.id);
         if (!taskId) return res.status(400).json({ error: 'ID de tarefa inválido.' });
         const access = await getTaskWithAccess(taskId, req.authUser!.id);
         if (!access.task || access.permission === 'view') {
           return res.status(403).json({ error: 'Sem permissão para anexar arquivos nesta tarefa.' });
         }
+        res.locals.verifiedTask = access.task;
+        return next();
+      } catch (error) {
+        return res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao validar permissão na tarefa.') });
+      }
+    },
+    withUploadLimit(taskAttachmentUpload.single('file'), TASK_ATTACHMENT_MAX_BYTES),
+    async (req: AuthRequest, res) => {
+      const tempFilePath = req.file?.path;
+      try {
+        await ensureCoordinatorTaskAttachmentColumns();
+        const task = res.locals.verifiedTask as NonNullable<Awaited<ReturnType<typeof getTaskWithAccess>>['task']>;
 
         const file = req.file;
         if (!file || !tempFilePath) return res.status(400).json({ error: 'Selecione um arquivo para anexar.' });
         const validationError = validateUploadFile(file.originalname, file.mimetype, file.size, TASK_ATTACHMENT_MAX_BYTES);
         if (validationError) return res.status(400).json({ error: validationError });
 
-        const task = access.task;
         const unitId = task.unitId || req.activeUnitId || 1;
         const folderPath = `bucketdainvicta/U${unitId}/COORDENACAO/TAREFAS/T${task.id}`;
         const safeName = sanitizeFileName(file.originalname);

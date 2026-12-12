@@ -304,7 +304,8 @@ async function verifyDownloadRangeAndTamper(
 function streamOversizedMultipart(
   reqPath: string,
   totalFileBytes: number,
-  fileName: string
+  fileName: string,
+  token: string = adminToken
 ): Promise<{ status: number; bodyText: string }> {
   return new Promise((resolve, reject) => {
     const boundary = `----FpLimitTest${crypto.randomBytes(8).toString('hex')}`;
@@ -326,7 +327,7 @@ function streamOversizedMultipart(
         path: reqPath,
         method: 'POST',
         headers: {
-          Authorization: `Bearer ${adminToken}`,
+          Authorization: `Bearer ${token}`,
           'x-unit-id': String(testUnitId),
           'Content-Type': `multipart/form-data; boundary=${boundary}`,
           'Content-Length': String(contentLength),
@@ -337,6 +338,7 @@ function streamOversizedMultipart(
         const chunks: Buffer[] = [];
         res.on('data', (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
         res.on('end', () => {
+          req.destroy();
           if (!settled) {
             settled = true;
             resolve({
@@ -550,6 +552,8 @@ beforeEach(() => {
 });
 
 after(async () => {
+  appServer?.closeAllConnections?.();
+  r2Server?.closeAllConnections?.();
   await new Promise<void>((resolve) => appServer?.close(() => resolve()));
   await new Promise<void>((resolve) => r2Server?.close(() => resolve()));
 
@@ -1040,4 +1044,73 @@ test('Limite de 100 MB rejeita uploads acima do teto em processos e tarefas sem 
     [],
     'Arquivo temporário parcial não pode sobrar após rejeição de limite de 100 MB em tarefas'
   );
+});
+
+test('Uploads sem permissão em processos e tarefas retornam 403 ANTES do multer sem gravar arquivos em os.tmpdir()', async () => {
+  const oversizedBytes = ONE_HUNDRED_MB + 64 * 1024;
+  const createdTmpEvents: string[] = [];
+  const watcher = fs.watch(os.tmpdir(), (_eventType, filename) => {
+    if (filename && (filename.startsWith('fp-legal-att-') || filename.startsWith('fp-task-att-'))) {
+      createdTmpEvents.push(filename);
+    }
+  });
+
+  try {
+    // 1. Processos jurídicos: usuário sem módulo jurídico enviando > 100 MB deve receber 403 (não 413), sem criar arquivo em tmp
+    const legalRes = await streamOversizedMultipart(
+      '/api/company-legal/attachments/upload',
+      oversizedBytes,
+      'proibido-juridico.pdf',
+      restrictedToken
+    );
+    assert.equal(
+      legalRes.status,
+      403,
+      `Usuário sem módulo jurídico deve ser bloqueado com 403 antes do multer (não 413), veio ${legalRes.status}`
+    );
+
+    // 2. Tarefas da coordenação: usuário com permissão apenas view (ou sem acesso) enviando > 100 MB deve receber 403 (não 413)
+    const taskViewRes = await streamOversizedMultipart(
+      `/api/collection/coordinator/tasks/${taskWithClientId}/attachments`,
+      oversizedBytes,
+      'proibido-tarefa-view.pdf',
+      restrictedToken
+    );
+    assert.equal(
+      taskViewRes.status,
+      403,
+      `Usuário somente visualização na tarefa deve ser bloqueado com 403 antes do multer (não 413), veio ${taskViewRes.status}`
+    );
+
+    const taskNoAccessRes = await streamOversizedMultipart(
+      `/api/collection/coordinator/tasks/${taskWithoutClientId}/attachments`,
+      oversizedBytes,
+      'proibido-tarefa-sem-acesso.pdf',
+      restrictedToken
+    );
+    assert.equal(
+      taskNoAccessRes.status,
+      403,
+      `Usuário sem acesso na tarefa deve ser bloqueado com 403 antes do multer (não 413), veio ${taskNoAccessRes.status}`
+    );
+
+    // 3. ID de tarefa inválido também é rejeitado com 400 antes do multer
+    const taskBadIdRes = await streamOversizedMultipart(
+      '/api/collection/coordinator/tasks/invalido/attachments',
+      oversizedBytes,
+      'id-invalido.pdf',
+      adminToken
+    );
+    assert.equal(taskBadIdRes.status, 400, `ID inválido deve retornar 400 antes do multer, veio ${taskBadIdRes.status}`);
+
+    assert.deepEqual(
+      createdTmpEvents,
+      [],
+      `Nenhum arquivo temporário pode ser criado em os.tmpdir() em rejeições pré-multer, detectados: ${createdTmpEvents.join(', ')}`
+    );
+    assert.equal(putObjectCalls, 0);
+    assert.equal(initiateCalls, 0);
+  } finally {
+    watcher.close();
+  }
 });
