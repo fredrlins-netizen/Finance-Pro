@@ -22,7 +22,7 @@ import {
 
 /**
  * Reenvio dos arquivos antigos que ficaram fora do formato seguro r2-enc-v1:// — documentos e também
- * anexos de outras tabelas (WhatsApp, gravações, arquivos de comunicação, anexos de processos):
+ * anexos de outras tabelas (WhatsApp, gravações, arquivos de comunicação, anexos de processos e backups do banco):
  *  - r2-s3://  → enviados ao R2 em texto puro, com chave contendo nome/pasta (legado).
  *  - bucket:// → gravados no disco local do servidor (sem R2 configurado na época).
  *
@@ -95,6 +95,17 @@ export const LEGACY_SOURCES = [
     sizeTrusted: false,
     join: '',
     unitExpr: 't.unit_id',
+  },
+  {
+    key: 'backup_executions',
+    label: 'Backups do banco',
+    table: 'backup_executions',
+    uriCol: 'local_vault_uri',
+    shaCol: 'local_vault_sha256',
+    sizeExpr: 't.size_bytes',
+    sizeTrusted: false,
+    join: '',
+    unitExpr: 'NULL::integer',
   },
 ] as const;
 
@@ -242,6 +253,7 @@ async function countRemainingReferences(oldUri: string): Promise<number> {
          + (SELECT COUNT(*) FROM company_legal_process_attachments WHERE storage_uri = ${oldUri})
          + (SELECT COUNT(*) FROM whatsapp_messages WHERE media_storage_uri = ${oldUri})
          + (SELECT COUNT(*) FROM whatsapp_call_logs WHERE recording_storage_uri = ${oldUri})
+         + (SELECT COUNT(*) FROM backup_executions WHERE local_vault_uri = ${oldUri})
          -- Também guardam o endereço do arquivo (não são convertidos aqui, mas impedem apagar o antigo).
          + (SELECT COUNT(*) FROM coordinator_task_attachments WHERE external_url = ${oldUri})
          + (SELECT COUNT(*) FROM collection_notes

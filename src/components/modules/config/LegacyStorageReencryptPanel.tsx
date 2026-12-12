@@ -7,7 +7,8 @@ type SourceKey =
   | 'communication_archives'
   | 'company_legal_process_attachments'
   | 'whatsapp_messages'
-  | 'whatsapp_call_logs';
+  | 'whatsapp_call_logs'
+  | 'backup_executions';
 
 interface ReportRow {
   unitId: number | null;
@@ -79,6 +80,7 @@ const SOURCE_LABEL: Record<SourceKey, string> = {
   company_legal_process_attachments: 'Anexo de processo',
   whatsapp_messages: 'Mídia do WhatsApp',
   whatsapp_call_logs: 'Gravação de chamada',
+  backup_executions: 'Backup do banco',
 };
 
 const SCHEME_LABEL: Record<ReportRow['scheme'], string> = {
@@ -401,8 +403,8 @@ export default function LegacyStorageReencryptPanel() {
         disco local nunca são apagados. O progresso fica salvo no banco: ao desligar por inatividade em Autoscale, a
         concessão é liberada na hora para retomada imediata no próximo acesso (manter esta aba aberta ou agendar um ping
         periódico em /api/health mantém o avanço contínuo). Pode ser interrompido e iniciado de novo: só os arquivos ainda
-        pendentes são processados. Anexos de WhatsApp, gravações de chamadas, arquivos de comunicação e anexos de processos
-        entram no mesmo reenvio.
+        pendentes são processados. Anexos de WhatsApp, gravações de chamadas, arquivos de comunicação, anexos de processos
+        e backups do banco entram no mesmo reenvio.
       </p>
 
       {error && (

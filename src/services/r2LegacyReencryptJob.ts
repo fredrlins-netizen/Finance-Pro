@@ -21,7 +21,7 @@ import {
  * (system_settings, chave `r2_legacy_reencrypt_job`).
  *
  *  - Percorre as fontes de LEGACY_SOURCES em ordem (documentos, arquivos de comunicação, anexos de
- *    processos, mídias e gravações do WhatsApp); a posição é (fonte atual, cursor por id nessa fonte).
+ *    processos, mídias e gravações do WhatsApp, backups do banco); a posição é (fonte atual, cursor por id nessa fonte).
  *  - Progresso, parâmetros e posição ficam salvos no banco a cada poucos segundos.
  *  - Só uma instância processa por vez: quem processa mantém uma "concessão" (ownerId + heartbeatAt).
  *    Outra instância só assume quando o heartbeat fica velho (instância desligada/travada).

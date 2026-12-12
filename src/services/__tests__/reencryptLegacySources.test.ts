@@ -12,7 +12,9 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import http from 'node:http';
+import path from 'node:path';
 import type { AddressInfo } from 'node:net';
 
 // ---------------------------------------------------------------------------
@@ -75,8 +77,15 @@ process.env.R2_MIGRATION_MASTER_KEY_V1 = crypto.randomBytes(32).toString('base64
 
 const { sql } = await import('drizzle-orm');
 const { db, pool } = await import('../../db/index.ts');
-const { getBucketObjectBuffer } = await import('../bucketStorage.ts');
-const { buildLegacyStorageReport } = await import('../r2LegacyReencrypt.ts');
+const { getActiveR2ConfigForMigration, getBucketObjectBuffer, putBucketObject } = await import('../bucketStorage.ts');
+const { createBucketBackupSource } = await import('../databaseBackup.ts');
+const {
+  buildLegacyStorageReport,
+  countLegacyObjects,
+  LEGACY_SOURCES,
+  listLegacyObjects,
+  reencryptLegacyObject,
+} = await import('../r2LegacyReencrypt.ts');
 const { __testing, startReencryptJob, getReencryptJobState } = await import('../r2LegacyReencryptJob.ts');
 
 const sha = (b: Buffer) => crypto.createHash('sha256').update(b).digest('hex');
@@ -104,9 +113,15 @@ function legacy(name: string, plain: Buffer) {
 const A = legacy('compartilhado.pdf', crypto.randomBytes(70_000));
 const B = legacy('audio.ogg', crypto.randomBytes(5_000));
 const C = legacy('gravacao.mp3', crypto.randomBytes(9_000));
+const BK_LOCAL = Buffer.from(JSON.stringify({ format: 'financepro-full-db-backup', tag: TAG, kind: 'local' }), 'utf8');
+const BK_R2_SOLO = legacy('backup_solo.fpbackup.json', Buffer.from(JSON.stringify({ format: 'financepro-full-db-backup', tag: TAG, kind: 'r2-solo' }), 'utf8'));
+const BK_R2_SHARED = legacy('backup_shared.fpbackup.json', Buffer.from(JSON.stringify({ format: 'financepro-full-db-backup', tag: TAG, kind: 'r2-shared' }), 'utf8'));
 
 let unitId = 0;
 const ids: Record<string, number> = {};
+let localBackupFilePath: string | null = null;
+let localBackupSha = '';
+let localBackupUri = '';
 
 before(async () => {
   __testing.setStateKey(KEY);
@@ -149,10 +164,57 @@ before(async () => {
       INSERT INTO whatsapp_call_logs (unit_id, to_number, recording_sha256, recording_storage_uri)
       VALUES (${unitId}, '5500000000000', ${'f'.repeat(64)}, ${C.uri}) RETURNING id`)).rows[0] as { id: number }).id);
   });
+
+  // Grava um backup local (bucket://) sem R2 ativo para testar reenvio do disco local -> r2-enc-v1://.
+  const savedEndpoint = process.env.R2_ENDPOINT;
+  delete process.env.R2_ENDPOINT;
+  try {
+    const storedLocal = await putBucketObject(BK_LOCAL, {
+      folderPath: 'bucketdainvicta/GOVERNANCE/BACKUPS',
+      mimeType: 'application/json',
+      originalName: `${TAG}_local.fpbackup.json`,
+    });
+    assert.ok(storedLocal.storageUri.startsWith('bucket://'), storedLocal.storageUri);
+    localBackupSha = storedLocal.sha256Hash;
+    localBackupUri = storedLocal.storageUri;
+    localBackupFilePath = path.resolve(
+      process.cwd(),
+      'vault_storage',
+      'bucketdainvicta',
+      'objects',
+      localBackupSha.slice(0, 2),
+      `${localBackupSha}.enc`
+    );
+  } finally {
+    process.env.R2_ENDPOINT = savedEndpoint;
+  }
+
+  await quiet(async (tx) => {
+    ids.bkLocal = Number(((await tx.execute(sql`
+      INSERT INTO backup_executions (file_name, local_vault_sha256, local_vault_uri, size_bytes, sha256_hash)
+      VALUES (${`${TAG}_local.fpbackup.json`}, ${localBackupSha}, ${localBackupUri}, ${BK_LOCAL.length}, ${localBackupSha})
+      RETURNING id`)).rows[0] as { id: number }).id);
+    ids.bkR2Solo = Number(((await tx.execute(sql`
+      INSERT INTO backup_executions (file_name, local_vault_sha256, local_vault_uri, size_bytes, sha256_hash)
+      VALUES (${`${TAG}_r2_solo.fpbackup.json`}, ${BK_R2_SOLO.sha256}, ${BK_R2_SOLO.uri}, ${BK_R2_SOLO.plain.length}, ${BK_R2_SOLO.sha256})
+      RETURNING id`)).rows[0] as { id: number }).id);
+    ids.bkR2SharedOk = Number(((await tx.execute(sql`
+      INSERT INTO backup_executions (file_name, local_vault_sha256, local_vault_uri, size_bytes, sha256_hash)
+      VALUES (${`${TAG}_r2_ok.fpbackup.json`}, ${BK_R2_SHARED.sha256}, ${BK_R2_SHARED.uri}, ${BK_R2_SHARED.plain.length}, ${BK_R2_SHARED.sha256})
+      RETURNING id`)).rows[0] as { id: number }).id);
+    ids.bkR2SharedBad = Number(((await tx.execute(sql`
+      INSERT INTO backup_executions (file_name, local_vault_sha256, local_vault_uri, size_bytes, sha256_hash)
+      VALUES (${`${TAG}_r2_bad.fpbackup.json`}, ${'e'.repeat(64)}, ${BK_R2_SHARED.uri}, ${BK_R2_SHARED.plain.length}, ${'e'.repeat(64)})
+      RETURNING id`)).rows[0] as { id: number }).id);
+  });
 });
 
 after(async () => {
   await quiet(async (tx) => {
+    const bkIds = [ids.bkLocal, ids.bkR2Solo, ids.bkR2SharedOk, ids.bkR2SharedBad].filter(Boolean);
+    for (const id of bkIds) {
+      await tx.execute(sql`DELETE FROM backup_executions WHERE id = ${id}`);
+    }
     await tx.execute(sql`DELETE FROM company_legal_process_attachments WHERE process_id = ${ids.process ?? 0}`);
     await tx.execute(sql`DELETE FROM company_legal_processes WHERE id = ${ids.process ?? 0}`);
     await tx.execute(sql`DELETE FROM whatsapp_messages WHERE thread_id = ${ids.thread ?? 0}`);
@@ -163,6 +225,9 @@ after(async () => {
     await tx.execute(sql`DELETE FROM units WHERE id = ${unitId}`);
     await tx.execute(sql`DELETE FROM system_settings WHERE key = ${KEY}`);
   });
+  if (localBackupFilePath) {
+    await fs.promises.unlink(localBackupFilePath).catch(() => {});
+  }
   __testing.resetStateKey();
   await pool.end().catch(() => {});
   r2Server.close();
@@ -235,4 +300,86 @@ test('reenvio converte todas as tabelas e só apaga o objeto antigo sem referên
     left.map((r) => [r.source, r.documents]),
     [['whatsapp_call_logs', 1]]
   );
+});
+
+test('backups do banco (bucket:// e r2-s3://) ficam no fim de LEGACY_SOURCES, são reenviados para r2-enc-v1:// e continuam legíveis', async () => {
+  assert.equal(LEGACY_SOURCES[LEGACY_SOURCES.length - 1].key, 'backup_executions');
+  const backupSrc = LEGACY_SOURCES[LEGACY_SOURCES.length - 1];
+
+  // Backups são globais (unitId null): não entram ao filtrar por unidade específica.
+  assert.equal(await countLegacyObjects(backupSrc, ['r2-s3', 'bucket'], unitId), 0);
+  assert.ok((await countLegacyObjects(backupSrc, ['r2-s3', 'bucket'], null)) >= 4);
+
+  const reportBefore = await buildLegacyStorageReport();
+  const bkRows = reportBefore.rows.filter((r) => r.source === 'backup_executions');
+  assert.ok(bkRows.some((r) => r.unitId === null && r.scheme === 'bucket' && r.documents >= 1));
+  assert.ok(bkRows.some((r) => r.unitId === null && r.scheme === 'r2-s3' && r.documents >= 3));
+  assert.ok(reportBefore.bySource.backup_executions.documents >= 4);
+
+  const cfg = await getActiveR2ConfigForMigration();
+  assert.ok(cfg, 'R2 simulado deveria estar ativo');
+
+  const listed = await listLegacyObjects(backupSrc, {
+    schemes: ['r2-s3', 'bucket'],
+    unitId: null,
+    afterId: Math.min(ids.bkLocal, ids.bkR2Solo, ids.bkR2SharedOk, ids.bkR2SharedBad) - 1,
+    limit: 20,
+  });
+  const byId = new Map(listed.map((r) => [r.id, r]));
+
+  // 1. Backup local (bucket://): vai para r2-enc-v1://, confere SHA-256 e NÃO apaga arquivo local.
+  const localObj = byId.get(ids.bkLocal);
+  assert.ok(localObj);
+  const resLocal = await reencryptLegacyObject(cfg, localObj);
+  assert.equal(resLocal.status, 'migrated');
+  assert.equal(resLocal.oldObjectDeleted, false);
+  assert.ok(localBackupFilePath && fs.existsSync(localBackupFilePath), 'arquivo local bucket:// nunca pode ser apagado');
+
+  const localRow = await one(sql`SELECT local_vault_uri AS uri, local_vault_sha256 AS sha FROM backup_executions WHERE id = ${ids.bkLocal}`);
+  assert.ok(String(localRow.uri).startsWith('r2-enc-v1://'), String(localRow.uri));
+  assert.equal(localRow.sha, localBackupSha);
+  const localSource = await createBucketBackupSource(String(localRow.sha), String(localRow.uri));
+  assert.ok(localSource, 'backup migrado deve abrir via createBucketBackupSource');
+  const localReadChunks: Buffer[] = [];
+  for await (const chunk of localSource.openStream()) localReadChunks.push(chunk);
+  assert.deepEqual(Buffer.concat(localReadChunks), BK_LOCAL);
+
+  // 2. Backup r2-s3:// único: vai para r2-enc-v1://, apaga objeto antigo no R2 e continua legível.
+  const soloObj = byId.get(ids.bkR2Solo);
+  assert.ok(soloObj);
+  const resSolo = await reencryptLegacyObject(cfg, soloObj);
+  assert.equal(resSolo.status, 'migrated');
+  assert.equal(resSolo.oldObjectDeleted, true);
+  assert.equal(objects.has(BK_R2_SOLO.path), false, 'objeto antigo r2-s3:// sem referências deveria ser apagado');
+
+  const soloRow = await one(sql`SELECT local_vault_uri AS uri, local_vault_sha256 AS sha FROM backup_executions WHERE id = ${ids.bkR2Solo}`);
+  assert.ok(String(soloRow.uri).startsWith('r2-enc-v1://'));
+  const soloSource = await createBucketBackupSource(String(soloRow.sha), String(soloRow.uri));
+  assert.ok(soloSource);
+  const soloReadChunks: Buffer[] = [];
+  for await (const chunk of soloSource.openStream()) soloReadChunks.push(chunk);
+  assert.deepEqual(Buffer.concat(soloReadChunks), BK_R2_SOLO.plain);
+
+  // 3. Backup r2-s3:// compartilhado com registro de SHA-256 divergente:
+  //    migra o válido, mantém o divergente intacto e NÃO apaga o objeto antigo no R2.
+  const sharedOkObj = byId.get(ids.bkR2SharedOk);
+  assert.ok(sharedOkObj);
+  const resSharedOk = await reencryptLegacyObject(cfg, sharedOkObj);
+  assert.equal(resSharedOk.status, 'migrated');
+  assert.equal(resSharedOk.oldObjectDeleted, false);
+  assert.ok(resSharedOk.oldObjectKept);
+  assert.equal(objects.has(BK_R2_SHARED.path), true, 'objeto antigo ainda referenciado por registro divergente');
+
+  const sharedRows = await one(sql`
+    SELECT (SELECT local_vault_uri FROM backup_executions WHERE id = ${ids.bkR2SharedOk}) AS ok_uri,
+           (SELECT local_vault_uri FROM backup_executions WHERE id = ${ids.bkR2SharedBad}) AS bad_uri`);
+  assert.ok(String(sharedRows.ok_uri).startsWith('r2-enc-v1://'));
+  assert.equal(sharedRows.bad_uri, BK_R2_SHARED.uri);
+
+  // 4. Registro com SHA-256 divergente falha sem alterar o cadastro.
+  const sharedBadObj = byId.get(ids.bkR2SharedBad);
+  assert.ok(sharedBadObj);
+  const resSharedBad = await reencryptLegacyObject(cfg, sharedBadObj);
+  assert.equal(resSharedBad.status, 'failed');
+  assert.match(resSharedBad.error, /SHA-256/);
 });
