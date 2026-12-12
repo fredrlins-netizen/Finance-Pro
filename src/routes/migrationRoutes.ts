@@ -1981,10 +1981,22 @@ export function registerMigrationRoutes(
         });
         if (!valid) return res.status(403).json({ error: 'Assinatura HMAC do Código Integrativo inválida.' });
 
-        const docs = await db
-          .select()
-          .from(documentObjects)
-          .where(and(eq(documentObjects.admissionId, adm.id), isNull(documentObjects.deletedAt)));
+        const [docs, folderRules] = await Promise.all([
+          db
+            .select()
+            .from(documentObjects)
+            .where(and(eq(documentObjects.admissionId, adm.id), isNull(documentObjects.deletedAt))),
+          loadFolderRulesForUser(adm.unitId),
+        ]);
+        const visibleDocs = docs.filter(
+          (d) =>
+            evaluateDocumentAccess({
+              authUser: req.authUser!,
+              doc: d,
+              folderRules,
+              context: 'client_dossier',
+            }).view
+        );
         return res.json({
           type: 'DOSS',
           integrativeCode: code,
@@ -1995,8 +2007,8 @@ export function registerMigrationRoutes(
             unitCode,
             status: adm.status,
           },
-          documentsCount: docs.length,
-          documents: docs.map((d) => ({
+          documentsCount: visibleDocs.length,
+          documents: visibleDocs.map((d) => ({
             id: d.id,
             fileName: d.fileName,
             relativeSubpath: d.relativeSubpath,

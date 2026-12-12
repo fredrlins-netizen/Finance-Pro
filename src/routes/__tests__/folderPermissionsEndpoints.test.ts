@@ -17,7 +17,9 @@ import express from 'express';
 import { and, eq, inArray, sql } from 'drizzle-orm';
 import { db, pool } from '../../db/index.ts';
 import {
+  admissions,
   auditLogs,
+  clients,
   documentObjects,
   folderPermissionRules,
   units,
@@ -289,6 +291,8 @@ after(async () => {
       await tx.execute(sql`SELECT set_config('app.audit_skip', '1', true)`);
       await tx.delete(auditLogs).where(eq(auditLogs.unitId, testUnitId));
       await tx.delete(documentObjects).where(eq(documentObjects.unitId, testUnitId));
+      await tx.delete(admissions).where(eq(admissions.unitId, testUnitId));
+      await tx.delete(clients).where(eq(clients.unitId, testUnitId));
       await tx.delete(folderPermissionRules).where(eq(folderPermissionRules.unitId, testUnitId));
       const userIds = [nonAdminUserId, adminUserId].filter(Boolean);
       if (userIds.length > 0) {
@@ -519,4 +523,135 @@ test('GET /api/unit-files/tree não cria pastas vazias em Pastas da Unidade para
     assert.ok(seededUnitFolder, 'controle positivo: regra scope=all de pasta departamental deve aparecer em Pastas da Unidade');
     assert.equal(seededUnitFolder.rawFolderPrefix, 'COMERCIAL/PastaVaziaRegra');
   }
+});
+
+test('GET /api/vault/i/:code (DOSS) oculta arquivos de subpasta negada da admissão e alinha documentsCount', async () => {
+  const [clientRow] = await db
+    .insert(clients)
+    .values({
+      fullName: `Cliente Dossie Teste ${SUFFIX}`,
+      cpfCnpj: `999${SUFFIX.replace(/[^0-9]/g, '').slice(0, 8).padEnd(8, '0')}`,
+      unitId: testUnitId,
+    })
+    .returning();
+
+  const [admRow] = await db
+    .insert(admissions)
+    .values({
+      protocolCode: `PROT-DOSS-${SUFFIX}`,
+      clientId: clientRow.id,
+      unitId: testUnitId,
+      bankName: 'Banco Teste',
+      contractNumber: `CTR-${SUFFIX}`,
+    })
+    .returning();
+
+  const dossierCode = generateIntegrativeCode({
+    unitCode: UNIT_CODE,
+    entityType: 'DOSS',
+    entityId: admRow.id,
+    referenceSeed: admRow.contractNumber || admRow.protocolCode,
+  });
+
+  await db
+    .update(admissions)
+    .set({ integrativeCode: dossierCode })
+    .where(eq(admissions.id, admRow.id));
+
+  const insertAdmDoc = async (relativeSubpath: string, fileName: string) => {
+    const sha256Hash = crypto
+      .createHash('sha256')
+      .update(`${SUFFIX}:adm:${admRow.id}:${relativeSubpath}`)
+      .digest('hex');
+    const [inserted] = await db
+      .insert(documentObjects)
+      .values({
+        clientId: clientRow.id,
+        admissionId: admRow.id,
+        scope: 'client',
+        unitFolderPath: '',
+        isInterlinked: false,
+        folderPath: `bucketdainvicta/U${testUnitId}/ADM-${admRow.id}`,
+        fileName,
+        docCategory: 'contrato',
+        mimeType: 'application/pdf',
+        sizeBytes: 1024,
+        sha256Hash,
+        storageUri: `local-test://test/${SUFFIX}/${fileName}`,
+        uploadedBy: 'Teste E2E',
+        unitId: testUnitId,
+        relativeSubpath,
+        versionNumber: 1,
+      })
+      .returning();
+
+    const docCode = generateIntegrativeCode({
+      unitCode: UNIT_CODE,
+      entityType: 'DOC',
+      entityId: inserted.id,
+      referenceSeed: inserted.sha256Hash,
+    });
+    await db
+      .update(documentObjects)
+      .set({ integrativeCode: docCode })
+      .where(eq(documentObjects.id, inserted.id));
+    return { id: inserted.id, fileName, integrativeCode: docCode };
+  };
+
+  const deniedAdmDoc = await insertAdmDoc('Sigiloso/contrato_sigiloso.pdf', 'contrato_sigiloso.pdf');
+  const allowedAdmDoc = await insertAdmDoc('Publico/comprovante_publico.pdf', 'comprovante_publico.pdf');
+
+  const saveDenyAdmSubfolder = await apiFetch('/api/config/folder-permissions/save', adminToken, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      unitId: testUnitId,
+      scope: 'client',
+      folderPrefix: `ADM-${admRow.id}/Sigiloso`,
+      targetType: 'group',
+      targetId: testGroupId,
+      canView: 'deny',
+      canPrint: 'inherit',
+      canDownload: 'inherit',
+      canEdit: 'inherit',
+      canDelete: 'inherit',
+    }),
+  });
+  assert.equal(saveDenyAdmSubfolder.status, 200, 'admin deve conseguir salvar regra deny em subpasta de admissão');
+
+  // Usuário não-admin não pode ver o arquivo da subpasta negada no JSON do dossiê DOSS
+  const resNonAdmin = await apiFetch(`/api/vault/i/${encodeURIComponent(dossierCode)}`, nonAdminToken);
+  assert.equal(resNonAdmin.status, 200);
+  const nonAdminBody = (await resNonAdmin.json()) as {
+    type: string;
+    documentsCount: number;
+    documents: Array<{ id: number; fileName: string; integrativeCode: string | null }>;
+  };
+  assert.equal(nonAdminBody.type, 'DOSS');
+  assert.equal(nonAdminBody.documentsCount, 1, 'documentsCount deve refletir apenas os documentos visíveis');
+  assert.equal(nonAdminBody.documents.length, 1);
+  assert.equal(
+    nonAdminBody.documents.some(
+      (d) =>
+        d.id === deniedAdmDoc.id ||
+        d.fileName === deniedAdmDoc.fileName ||
+        d.integrativeCode === deniedAdmDoc.integrativeCode
+    ),
+    false,
+    'arquivo em subpasta negada da admissão não pode aparecer na resposta DOSS'
+  );
+  assert.equal(nonAdminBody.documents[0].id, allowedAdmDoc.id);
+  assert.equal(nonAdminBody.documents[0].integrativeCode, allowedAdmDoc.integrativeCode);
+
+  // Controle positivo: admin continua vendo ambos os arquivos no dossiê DOSS
+  const resAdmin = await apiFetch(`/api/vault/i/${encodeURIComponent(dossierCode)}`, adminToken);
+  assert.equal(resAdmin.status, 200);
+  const adminBody = (await resAdmin.json()) as {
+    type: string;
+    documentsCount: number;
+    documents: Array<{ id: number }>;
+  };
+  assert.equal(adminBody.type, 'DOSS');
+  assert.equal(adminBody.documentsCount, 2);
+  assert.equal(adminBody.documents.length, 2);
 });
