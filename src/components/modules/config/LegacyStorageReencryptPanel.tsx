@@ -19,7 +19,11 @@ interface Report {
 
 interface JobState {
   running: boolean;
+  status: 'idle' | 'running' | 'stopped' | 'finished' | 'error';
   stopRequested: boolean;
+  waitingResume: boolean;
+  resumeCount: number;
+  lastResumedAt: string | null;
   startedAt: string | null;
   finishedAt: string | null;
   startedBy: string | null;
@@ -185,7 +189,17 @@ export default function LegacyStorageReencryptPanel() {
         <div className="rounded-lg border border-slate-200 bg-slate-50 p-2.5 space-y-1.5 dark:border-slate-700 dark:bg-slate-950/60">
           <div className="flex justify-between text-[11px] font-semibold text-slate-700 dark:text-slate-200">
             <span>
-              {job.running ? (job.stopRequested ? 'Interrompendo…' : 'Reenviando…') : 'Última execução concluída'}
+              {job.running
+                ? job.stopRequested
+                  ? 'Interrompendo…'
+                  : job.waitingResume
+                    ? 'Aguardando retomada automática…'
+                    : 'Reenviando…'
+                : job.status === 'stopped'
+                  ? 'Última execução interrompida'
+                  : job.status === 'error'
+                    ? 'Última execução parou por erro'
+                    : 'Última execução concluída'}
             </span>
             <span className="tabular-nums">
               {job.processed.toLocaleString('pt-BR')} / {job.total.toLocaleString('pt-BR')}
@@ -200,6 +214,12 @@ export default function LegacyStorageReencryptPanel() {
             {job.oldObjectsKept ? `${job.oldObjectsKept.toLocaleString('pt-BR')} mantido(s) · ` : ''}
             <span className={job.failed ? 'text-red-700 dark:text-red-300' : ''}>{job.failed} falha(s)</span>
           </div>
+          {job.resumeCount > 0 && (
+            <p className="text-[10px] text-slate-500 dark:text-slate-400">
+              Retomado automaticamente {job.resumeCount}× após reinício do servidor
+              {job.lastResumedAt ? ` (último: ${new Date(job.lastResumedAt).toLocaleString('pt-BR')})` : ''}.
+            </p>
+          )}
           {job.lastError && job.recentErrors.length === 0 && (
             <p className="text-[10px] text-red-700 dark:text-red-300">Erro: {job.lastError}</p>
           )}
@@ -280,8 +300,8 @@ export default function LegacyStorageReencryptPanel() {
 
       <p className="text-[10px] text-slate-500 dark:text-slate-400">
         O objeto antigo no R2 só é apagado depois que o arquivo criptografado é relido e o SHA-256 confere. Arquivos do
-        disco local nunca são apagados. Pode ser interrompido e retomado: só os documentos ainda pendentes são
-        processados.
+        disco local nunca são apagados. O progresso fica salvo no banco: se o servidor reiniciar, o reenvio continua
+        sozinho de onde parou. Pode ser interrompido e iniciado de novo: só os documentos ainda pendentes são processados.
       </p>
 
       {error && (

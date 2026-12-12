@@ -70,6 +70,7 @@ import { registerReportsRoutes } from './src/routes/reportsRoutes.ts';
 import { registerCompanyLegalRoutes } from './src/routes/companyLegalRoutes.ts';
 import { registerDataHubRoutes } from './src/routes/dataHubRoutes.ts';
 import { registerMigrationRoutes } from './src/routes/migrationRoutes.ts';
+import { startReencryptResumeWatcher } from './src/services/r2LegacyReencryptJob.ts';
 import { registerUnitFilesRoutes } from './src/routes/unitFilesRoutes.ts';
 import { registerBackupRoutes } from './src/routes/backupRoutes.ts';
 import { registerInternalMessagingRoutes } from './src/routes/internalMessagingRoutes.ts';
@@ -590,6 +591,8 @@ async function startServer() {
     });
   })().finally(() => {
     startupInitCompleted = true;
+    // Retoma sozinho o reenvio criptografado que ficou sem instância (ex.: Autoscale desligou a anterior).
+    startReencryptResumeWatcher();
   });
 
   const app = express();

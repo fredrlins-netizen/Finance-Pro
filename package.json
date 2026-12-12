@@ -12,7 +12,8 @@
     "lint": "tsc --noEmit",
     "test:folder-permissions": "node --import tsx --test --test-force-exit src/services/__tests__/folderPermissions.test.ts",
     "test:bucket-stream": "node --import tsx --test --test-force-exit src/services/__tests__/bucketObjectStream.test.ts",
-    "test:chunk-stream": "node --import tsx --test --test-force-exit src/services/__tests__/chunkEncryptedStream.test.ts"
+    "test:chunk-stream": "node --import tsx --test --test-force-exit src/services/__tests__/chunkEncryptedStream.test.ts",
+    "test:reencrypt-lease": "node --import tsx --test --test-force-exit --test-concurrency=1 src/services/__tests__/reencryptJobLease.test.ts"
   },
   "dependencies": {
     "@google/genai": "^3.3.0",

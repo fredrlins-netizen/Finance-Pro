@@ -46,13 +46,12 @@ import {
   validateUploadFile,
 } from '../services/bucketStorage.ts';
 import { streamChunkEncryptedObject } from '../services/bucketObjectStream.ts';
+import { buildLegacyStorageReport, type LegacyScheme } from '../services/r2LegacyReencrypt.ts';
 import {
-  buildLegacyStorageReport,
   getReencryptJobState,
   requestReencryptJobStop,
   startReencryptJob,
-  type LegacyScheme,
-} from '../services/r2LegacyReencrypt.ts';
+} from '../services/r2LegacyReencryptJob.ts';
 import {
   assignIntegrativeCodesBatch,
   extractClientNameFromFolder,
@@ -2124,8 +2123,12 @@ export function registerMigrationRoutes(
     }
   });
 
-  app.get('/api/migration/legacy-storage/reencrypt', requireAuth, requireAdmin, (_req: AuthRequest, res) => {
-    return res.json(getReencryptJobState());
+  app.get('/api/migration/legacy-storage/reencrypt', requireAuth, requireAdmin, async (_req: AuthRequest, res) => {
+    try {
+      return res.json(await getReencryptJobState());
+    } catch (error) {
+      return res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao ler o estado do reenvio.') });
+    }
   });
 
   // Reenvia com criptografia por bloco (r2-enc-v1) e apaga o objeto antigo só após conferir o SHA-256.
@@ -2154,8 +2157,13 @@ export function registerMigrationRoutes(
     }
   });
 
-  app.post('/api/migration/legacy-storage/reencrypt/stop', requireAuth, requireAdmin, (_req: AuthRequest, res) => {
-    return res.json({ stopping: requestReencryptJobStop(), state: getReencryptJobState() });
+  app.post('/api/migration/legacy-storage/reencrypt/stop', requireAuth, requireAdmin, async (_req: AuthRequest, res) => {
+    try {
+      const stopping = await requestReencryptJobStop();
+      return res.json({ stopping, state: await getReencryptJobState() });
+    } catch (error) {
+      return res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao interromper o reenvio.') });
+    }
   });
 
   // Full purge of ALL bucket folders/objects (Cloudflare R2 + local bucket + document index + migration history)

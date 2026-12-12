@@ -1,0 +1,614 @@
+import crypto from 'node:crypto';
+import os from 'node:os';
+import { and, asc, eq, gt, like, or, sql } from 'drizzle-orm';
+import { db } from '../db/index.ts';
+import { auditLogs, documentObjects } from '../db/schema.ts';
+import { getActiveR2ConfigForMigration, type CloudflareR2Config } from './bucketStorage.ts';
+import { deriveR2MigrationFileKey } from './r2MigrationSecurity.ts';
+import { reencryptLegacyDocument, type LegacyScheme, type ReencryptOutcome } from './r2LegacyReencrypt.ts';
+
+/**
+ * Execução em segundo plano do reenvio criptografado, com estado persistido no banco
+ * (system_settings, chave `r2_legacy_reencrypt_job`).
+ *
+ *  - Progresso, parâmetros e posição (cursor por id) ficam salvos no banco a cada poucos segundos.
+ *  - Só uma instância processa por vez: quem processa mantém uma "concessão" (ownerId + heartbeatAt).
+ *    Outra instância só assume quando o heartbeat fica velho (instância desligada/travada).
+ *  - Ao subir o servidor (e periodicamente), um vigia retoma sozinho um reenvio que estava
+ *    em andamento e ficou sem dono — por exemplo, quando o Autoscale desliga a instância.
+ *  - Toda alteração do estado passa por SELECT ... FOR UPDATE na mesma linha, então iniciar,
+ *    interromper e assumir são atômicos entre instâncias.
+ */
+
+export type ReencryptJobStatus = 'idle' | 'running' | 'stopped' | 'finished' | 'error';
+
+interface PersistedJob {
+  status: ReencryptJobStatus;
+  stopRequested: boolean;
+  startedAt: string | null;
+  finishedAt: string | null;
+  startedBy: string | null;
+  actorId: number | null;
+  unitId: number | null;
+  schemes: LegacyScheme[];
+  limit: number | null;
+  concurrency: number;
+  /** Todos os documentos com id <= cursor já foram tratados (migrados, falharam ou pulados). */
+  cursor: number;
+  total: number;
+  processed: number;
+  migrated: number;
+  failed: number;
+  oldObjectsDeleted: number;
+  oldObjectsKept: number;
+  bytes: number;
+  recentErrors: Array<{ documentId: number; error: string; at: string }>;
+  lastError: string | null;
+  ownerId: string | null;
+  /** Epoch em ms segundo o relógio do banco. */
+  heartbeatAt: number | null;
+  resumeCount: number;
+  lastResumedAt: string | null;
+  /** Quedas seguidas por erro inesperado sem avanço; ao atingir o limite o reenvio para com status "error". */
+  crashCount: number;
+}
+
+export interface ReencryptJobState {
+  running: boolean;
+  status: ReencryptJobStatus;
+  stopRequested: boolean;
+  /** Em andamento, mas sem instância processando agora (aguardando retomada automática). */
+  waitingResume: boolean;
+  startedAt: string | null;
+  finishedAt: string | null;
+  startedBy: string | null;
+  unitId: number | null;
+  schemes: LegacyScheme[];
+  limit: number | null;
+  total: number;
+  processed: number;
+  migrated: number;
+  failed: number;
+  oldObjectsDeleted: number;
+  oldObjectsKept: number;
+  bytes: number;
+  recentErrors: Array<{ documentId: number; error: string; at: string }>;
+  lastError: string | null;
+  resumeCount: number;
+  lastResumedAt: string | null;
+  heartbeatAt: string | null;
+}
+
+const DEFAULT_STATE_KEY = 'r2_legacy_reencrypt_job';
+let stateKey = DEFAULT_STATE_KEY;
+/** Heartbeat mais velho que isso = instância dona considerada morta. */
+const LEASE_MS = 90_000;
+const HEARTBEAT_MS = 10_000;
+const WATCH_INTERVAL_MS = 30_000;
+const MAX_CRASHES = 5;
+const MAX_RECENT_ERRORS = 50;
+
+const INSTANCE_ID = `${os.hostname()}:${process.pid}:${crypto.randomUUID().slice(0, 8)}`;
+
+function emptyJob(): PersistedJob {
+  return {
+    status: 'idle',
+    stopRequested: false,
+    startedAt: null,
+    finishedAt: null,
+    startedBy: null,
+    actorId: null,
+    unitId: null,
+    schemes: [],
+    limit: null,
+    concurrency: 4,
+    cursor: 0,
+    total: 0,
+    processed: 0,
+    migrated: 0,
+    failed: 0,
+    oldObjectsDeleted: 0,
+    oldObjectsKept: 0,
+    bytes: 0,
+    recentErrors: [],
+    lastError: null,
+    ownerId: null,
+    heartbeatAt: null,
+    resumeCount: 0,
+    lastResumedAt: null,
+    crashCount: 0,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Persistência
+// ---------------------------------------------------------------------------
+
+/**
+ * Lê o estado com a linha travada (FOR UPDATE), aplica `fn` e grava o resultado, tudo numa transação.
+ * `fn` recebe o horário do banco (ms) para que a concessão não dependa do relógio de cada instância.
+ * Retornar `null` mantém o estado como está. O gatilho de auditoria automática é desligado aqui
+ * (app.audit_skip) para o heartbeat não encher o log de auditoria.
+ */
+async function mutateJob<T>(
+  fn: (current: PersistedJob, nowMs: number) => { next: PersistedJob | null; result: T }
+): Promise<T> {
+  return db.transaction(async (tx) => {
+    await tx.execute(sql`SELECT set_config('app.audit_skip', '1', true)`);
+    await tx.execute(sql`
+      INSERT INTO system_settings (key, value, updated_at)
+      VALUES (${stateKey}, ${JSON.stringify(emptyJob())}::jsonb, now())
+      ON CONFLICT (key) DO NOTHING`);
+    const r = await tx.execute(sql`
+      SELECT value, (extract(epoch from clock_timestamp()) * 1000)::bigint AS now_ms
+        FROM system_settings WHERE key = ${stateKey} FOR UPDATE`);
+    const row = r.rows[0] as { value: Partial<PersistedJob>; now_ms: string | number };
+    const current = { ...emptyJob(), ...(row?.value || {}) } as PersistedJob;
+    const nowMs = Number(row?.now_ms) || Date.now();
+    const { next, result } = fn(current, nowMs);
+    if (next) {
+      await tx.execute(sql`
+        UPDATE system_settings SET value = ${JSON.stringify(next)}::jsonb, updated_at = now()
+         WHERE key = ${stateKey}`);
+    }
+    return result;
+  });
+}
+
+async function readJob(): Promise<{ job: PersistedJob; nowMs: number }> {
+  const r = await db.execute(sql`
+    SELECT (SELECT value FROM system_settings WHERE key = ${stateKey}) AS value,
+           (extract(epoch from clock_timestamp()) * 1000)::bigint AS now_ms`);
+  const row = r.rows[0] as { value: Partial<PersistedJob> | null; now_ms: string | number };
+  return { job: { ...emptyJob(), ...(row?.value || {}) } as PersistedJob, nowMs: Number(row?.now_ms) || Date.now() };
+}
+
+function leaseIsLive(job: PersistedJob, nowMs: number): boolean {
+  return Boolean(job.ownerId && job.heartbeatAt && nowMs - Number(job.heartbeatAt) < LEASE_MS);
+}
+
+/** Tenta assumir o reenvio em andamento. Só consegue se não houver outra instância viva com ele. */
+export async function claimReencryptLease(instanceId: string = INSTANCE_ID): Promise<PersistedJob | null> {
+  return mutateJob((cur, nowMs) => {
+    if (cur.status !== 'running') return { next: null, result: null };
+    if (cur.ownerId !== instanceId && leaseIsLive(cur, nowMs)) return { next: null, result: null };
+    const resumed = cur.ownerId !== instanceId;
+    const next: PersistedJob = {
+      ...cur,
+      ownerId: instanceId,
+      heartbeatAt: nowMs,
+      resumeCount: cur.resumeCount + (resumed && cur.processed > 0 ? 1 : 0),
+      lastResumedAt: resumed && cur.processed > 0 ? new Date(nowMs).toISOString() : cur.lastResumedAt,
+    };
+    return { next, result: next };
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Estado em memória da instância que está processando
+// ---------------------------------------------------------------------------
+
+interface LocalRun {
+  job: PersistedJob;
+  /** Parar por pedido do usuário (vem do banco) ou porque a concessão foi perdida. */
+  stop: boolean;
+  leaseLost: boolean;
+  dirty: boolean;
+}
+
+let local: LocalRun | null = null;
+/** Trava síncrona: impede duas execuções na mesma instância (duplo clique / vigia + botão). */
+let localBusy = false;
+let watcher: NodeJS.Timeout | null = null;
+
+function toPublicState(job: PersistedJob, nowMs: number): ReencryptJobState {
+  const running = job.status === 'running';
+  return {
+    running,
+    status: job.status,
+    stopRequested: job.stopRequested,
+    waitingResume: running && !leaseIsLive(job, nowMs),
+    startedAt: job.startedAt,
+    finishedAt: job.finishedAt,
+    startedBy: job.startedBy,
+    unitId: job.unitId,
+    schemes: [...job.schemes],
+    limit: job.limit,
+    total: job.total,
+    processed: job.processed,
+    migrated: job.migrated,
+    failed: job.failed,
+    oldObjectsDeleted: job.oldObjectsDeleted,
+    oldObjectsKept: job.oldObjectsKept,
+    bytes: job.bytes,
+    recentErrors: job.recentErrors.map((e) => ({ ...e })),
+    lastError: job.lastError,
+    resumeCount: job.resumeCount,
+    lastResumedAt: job.lastResumedAt,
+    heartbeatAt: job.heartbeatAt ? new Date(Number(job.heartbeatAt)).toISOString() : null,
+  };
+}
+
+/** Estado atual lido do banco (vale para qualquer instância); usa os contadores ao vivo se esta instância é a dona. */
+export async function getReencryptJobState(): Promise<ReencryptJobState> {
+  const { job, nowMs } = await readJob();
+  if (local && job.status === 'running' && job.ownerId === INSTANCE_ID) {
+    return toPublicState({ ...local.job, stopRequested: job.stopRequested || local.job.stopRequested, heartbeatAt: job.heartbeatAt }, nowMs);
+  }
+  return toPublicState(job, nowMs);
+}
+
+/**
+ * Pede para interromper. Se nenhuma instância estiver processando (concessão vencida),
+ * o reenvio já é marcado como interrompido; senão a dona para no próximo heartbeat.
+ */
+export async function requestReencryptJobStop(): Promise<boolean> {
+  const stopping = await mutateJob((cur, nowMs) => {
+    if (cur.status !== 'running') return { next: null, result: false };
+    const next: PersistedJob = { ...cur, stopRequested: true };
+    if (!leaseIsLive(cur, nowMs)) {
+      Object.assign(next, { status: 'stopped', ownerId: null, finishedAt: new Date(nowMs).toISOString() });
+    }
+    return { next, result: true };
+  });
+  if (stopping && local) local.stop = true;
+  return stopping;
+}
+
+function legacyFilter(schemes: LegacyScheme[], unitId: number | null) {
+  const schemeConds = schemes.map((s) => like(documentObjects.storageUri, `${s}://%`));
+  const schemeWhere = schemeConds.length === 1 ? schemeConds[0] : or(...schemeConds);
+  return unitId ? and(schemeWhere, eq(documentObjects.unitId, unitId)) : schemeWhere;
+}
+
+async function loadActiveConfigOrThrow(): Promise<CloudflareR2Config> {
+  // Valida formato da chave mestra (32 bytes Base64) antes de começar, para não falhar documento a documento.
+  deriveR2MigrationFileKey('0'.repeat(64));
+  const cfg = await getActiveR2ConfigForMigration();
+  if (!cfg) throw new Error('Cloudflare R2 não está ativo; o reenvio criptografado não pode começar.');
+  return cfg;
+}
+
+export async function startReencryptJob(options: {
+  unitId?: number | null;
+  schemes?: LegacyScheme[];
+  limit?: number | null;
+  concurrency?: number;
+  actor: { id: number; name: string };
+}): Promise<ReencryptJobState> {
+  if (localBusy) throw new Error('Já existe um reenvio em andamento.');
+  localBusy = true;
+  let handedOff = false;
+  try {
+    const cfg = await loadActiveConfigOrThrow();
+    const schemes: LegacyScheme[] = options.schemes?.length ? options.schemes : ['r2-s3'];
+    const unitId = options.unitId || null;
+    const limit = options.limit && options.limit > 0 ? Math.floor(options.limit) : null;
+    const concurrency = Math.min(8, Math.max(1, Math.floor(options.concurrency || 4)));
+
+    const [countRow] = await db
+      .select({ n: sql<number>`count(*)::int` })
+      .from(documentObjects)
+      .where(legacyFilter(schemes, unitId));
+    const count = Number(countRow?.n || 0);
+
+    // Grava o novo reenvio já com esta instância como dona; recusa se outro estiver em andamento
+    // (mesmo que aguardando retomada — nesse caso o usuário deve interrompê-lo antes).
+    const job = await mutateJob((cur, nowMs) => {
+      if (cur.status === 'running') {
+        throw new Error(
+          leaseIsLive(cur, nowMs)
+            ? 'Já existe um reenvio em andamento.'
+            : 'Já existe um reenvio aguardando retomada automática. Interrompa-o antes de iniciar outro.'
+        );
+      }
+      const next: PersistedJob = {
+        ...emptyJob(),
+        status: 'running',
+        startedAt: new Date(nowMs).toISOString(),
+        startedBy: options.actor.name,
+        actorId: options.actor.id,
+        unitId,
+        schemes,
+        limit,
+        concurrency,
+        total: limit ? Math.min(limit, count) : count,
+        ownerId: INSTANCE_ID,
+        heartbeatAt: nowMs,
+      };
+      return { next, result: next };
+    });
+
+    launchRun(cfg, job);
+    handedOff = true;
+    return getReencryptJobState();
+  } finally {
+    if (!handedOff) localBusy = false;
+  }
+}
+
+/** Retoma, nesta instância, um reenvio em andamento sem dono vivo. Retorna true se assumiu. */
+export async function resumeReencryptJobIfOrphaned(): Promise<boolean> {
+  if (localBusy) return false;
+  localBusy = true;
+  let handedOff = false;
+  try {
+    const { job: peek, nowMs } = await readJob();
+    if (peek.status !== 'running' || leaseIsLive(peek, nowMs)) return false;
+    const job = await claimReencryptLease();
+    if (!job) return false;
+    let cfg: CloudflareR2Config;
+    try {
+      cfg = await loadActiveConfigOrThrow();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      await mutateJob((cur, now) => {
+        if (cur.ownerId !== INSTANCE_ID) return { next: null, result: null };
+        return {
+          next: { ...cur, status: 'stopped', ownerId: null, finishedAt: new Date(now).toISOString(), lastError: `Retomada automática cancelada: ${msg}` },
+          result: null,
+        };
+      });
+      console.warn('[r2-reencrypt] retomada automática cancelada:', msg);
+      return false;
+    }
+    console.log(`[r2-reencrypt] retomando reenvio (${job.processed}/${job.total}) a partir do documento #${job.cursor}`);
+    launchRun(cfg, job);
+    handedOff = true;
+    return true;
+  } finally {
+    if (!handedOff) localBusy = false;
+  }
+}
+
+/** Liga o vigia que retoma o reenvio sozinho ao subir o servidor e se a instância dona cair. */
+export function startReencryptResumeWatcher(): void {
+  if (watcher) return;
+  const tick = () => {
+    void resumeReencryptJobIfOrphaned().catch((err) => {
+      console.warn('[r2-reencrypt] falha ao verificar retomada:', err instanceof Error ? err.message : err);
+    });
+  };
+  setTimeout(tick, 5_000).unref();
+  watcher = setInterval(tick, WATCH_INTERVAL_MS);
+  watcher.unref();
+}
+
+// ---------------------------------------------------------------------------
+// Execução
+// ---------------------------------------------------------------------------
+
+function launchRun(cfg: CloudflareR2Config, job: PersistedJob) {
+  const run: LocalRun = { job: { ...job, recentErrors: [...job.recentErrors] }, stop: false, leaseLost: false, dirty: false };
+  local = run;
+  const heartbeat = setInterval(() => void flush(run), HEARTBEAT_MS);
+  heartbeat.unref();
+
+  void runJob(cfg, run)
+    .then(() => finish(run, null))
+    .catch((err) => finish(run, err))
+    .catch((err) => {
+      console.error('[r2-reencrypt] falha ao gravar o fim do reenvio:', err instanceof Error ? err.message : err);
+    })
+    .finally(() => {
+      clearInterval(heartbeat);
+      if (local === run) local = null;
+      localBusy = false;
+    });
+}
+
+/** Grava o progresso e renova a concessão; lê pedido de interrupção feito por qualquer instância. */
+let flushing: Promise<void> | null = null;
+async function flush(run: LocalRun): Promise<void> {
+  if (run.leaseLost) return;
+  if (flushing) return flushing;
+  flushing = (async () => {
+    try {
+      const snapshot = { ...run.job, recentErrors: [...run.job.recentErrors] };
+      const outcome = await mutateJob((cur, nowMs) => {
+        if (cur.status !== 'running' || cur.ownerId !== INSTANCE_ID) return { next: null, result: 'lost' as const };
+        const next: PersistedJob = {
+          ...snapshot,
+          status: 'running',
+          stopRequested: cur.stopRequested || snapshot.stopRequested,
+          ownerId: INSTANCE_ID,
+          heartbeatAt: nowMs,
+          resumeCount: cur.resumeCount,
+          lastResumedAt: cur.lastResumedAt,
+        };
+        return { next, result: next.stopRequested ? ('stop' as const) : ('ok' as const) };
+      });
+      if (outcome === 'lost') {
+        run.leaseLost = true;
+        run.stop = true;
+        console.warn('[r2-reencrypt] concessão perdida para outra instância; parando aqui.');
+      } else if (outcome === 'stop') {
+        run.stop = true;
+        run.job.stopRequested = true;
+      }
+    } catch (err) {
+      // Banco indisponível momentaneamente: tenta de novo no próximo heartbeat.
+      console.warn('[r2-reencrypt] falha ao gravar progresso:', err instanceof Error ? err.message : err);
+    } finally {
+      flushing = null;
+    }
+  })();
+  return flushing;
+}
+
+async function finish(run: LocalRun, err: unknown) {
+  if (flushing) await flushing;
+  if (run.leaseLost) return;
+  const errMsg = err ? (err instanceof Error ? err.message : String(err)) : null;
+  const snapshot = { ...run.job, recentErrors: [...run.job.recentErrors] };
+  const final = await mutateJob((cur, nowMs) => {
+    if (cur.status !== 'running' || cur.ownerId !== INSTANCE_ID) return { next: null, result: null };
+    const stopRequested = cur.stopRequested || snapshot.stopRequested;
+    if (errMsg && !stopRequested) {
+      // Erro inesperado (ex.: banco caiu): solta a concessão para o vigia tentar de novo,
+      // até MAX_CRASHES quedas seguidas.
+      const crashCount = snapshot.crashCount + 1;
+      const giveUp = crashCount >= MAX_CRASHES;
+      const next: PersistedJob = {
+        ...snapshot,
+        stopRequested,
+        lastError: errMsg,
+        crashCount,
+        ownerId: null,
+        heartbeatAt: null,
+        resumeCount: cur.resumeCount,
+        lastResumedAt: cur.lastResumedAt,
+        status: giveUp ? 'error' : 'running',
+        finishedAt: giveUp ? new Date(nowMs).toISOString() : null,
+      };
+      return { next, result: giveUp ? next : null };
+    }
+    const next: PersistedJob = {
+      ...snapshot,
+      stopRequested,
+      lastError: errMsg || snapshot.lastError,
+      status: stopRequested ? 'stopped' : 'finished',
+      finishedAt: new Date(nowMs).toISOString(),
+      ownerId: null,
+      heartbeatAt: null,
+      resumeCount: cur.resumeCount,
+      lastResumedAt: cur.lastResumedAt,
+    };
+    return { next, result: next };
+  });
+  if (!final) return;
+
+  await db.insert(auditLogs).values({
+    userId: final.actorId,
+    userName: final.startedBy || 'Sistema',
+    action: 'R2_LEGACY_REENCRYPT',
+    entityType: 'document_object',
+    entityId: final.unitId ? `unit:${final.unitId}` : 'all',
+    details: {
+      schemes: final.schemes,
+      limit: final.limit,
+      processed: final.processed,
+      migrated: final.migrated,
+      failed: final.failed,
+      oldObjectsDeleted: final.oldObjectsDeleted,
+      oldObjectsKept: final.oldObjectsKept,
+      bytes: final.bytes,
+      stopped: final.status === 'stopped',
+      status: final.status,
+      resumeCount: final.resumeCount,
+      lastError: final.status === 'error' ? final.lastError : undefined,
+    },
+    unitId: final.unitId,
+  });
+}
+
+function pushError(job: PersistedJob, documentId: number, error: string) {
+  job.recentErrors.unshift({ documentId, error, at: new Date().toISOString() });
+  if (job.recentErrors.length > MAX_RECENT_ERRORS) job.recentErrors.length = MAX_RECENT_ERRORS;
+}
+
+async function runJob(cfg: CloudflareR2Config, run: LocalRun) {
+  const job = run.job;
+  const pageSize = 200;
+  while (!run.stop && (!job.limit || job.processed < job.limit)) {
+    const remaining = job.limit ? job.limit - job.processed : pageSize;
+    const page = await db
+      .select({
+        id: documentObjects.id,
+        sha256Hash: documentObjects.sha256Hash,
+        storageUri: documentObjects.storageUri,
+        sizeBytes: documentObjects.sizeBytes,
+      })
+      .from(documentObjects)
+      .where(and(legacyFilter(job.schemes, job.unitId), gt(documentObjects.id, job.cursor)))
+      .orderBy(asc(documentObjects.id))
+      .limit(Math.min(pageSize, remaining));
+    if (!page.length) break;
+
+    // O cursor salvo só avança até o último documento cujo anterior também terminou, para que a
+    // retomada nunca pule um documento que estava em andamento quando a instância caiu.
+    const done = new Array<boolean>(page.length).fill(false);
+    let prefix = 0;
+    const markDone = (idx: number) => {
+      done[idx] = true;
+      while (prefix < page.length && done[prefix]) {
+        job.cursor = page[prefix].id;
+        prefix++;
+      }
+    };
+
+    // Um único worker por objeto antigo: registros que compartilham o mesmo storage_uri
+    // são migrados juntos (UPDATE por storage_uri), então os demais só são contados.
+    const seenUris = new Set<string>();
+    const unique: number[] = [];
+    page.forEach((d, idx) => {
+      if (seenUris.has(d.storageUri)) {
+        job.processed++;
+        markDone(idx);
+        return;
+      }
+      seenUris.add(d.storageUri);
+      unique.push(idx);
+    });
+    let next = 0;
+    const worker = async () => {
+      while (!run.stop && next < unique.length) {
+        const idx = unique[next++];
+        const doc = page[idx];
+        let outcome: ReencryptOutcome;
+        try {
+          // Outro registro com o mesmo objeto pode já ter sido migrado nesta página.
+          const [fresh] = await db
+            .select({ storageUri: documentObjects.storageUri })
+            .from(documentObjects)
+            .where(eq(documentObjects.id, doc.id))
+            .limit(1);
+          if (!fresh || fresh.storageUri !== doc.storageUri) {
+            job.processed++;
+            markDone(idx);
+            continue;
+          }
+          outcome = await reencryptLegacyDocument(cfg, { ...doc, sizeBytes: Number(doc.sizeBytes) });
+        } catch (err) {
+          outcome = { status: 'failed', error: err instanceof Error ? err.message : String(err) };
+        }
+        job.processed++;
+        if (outcome.status === 'migrated') {
+          job.migrated += outcome.docsUpdated;
+          job.bytes += Number(doc.sizeBytes) || 0;
+          job.crashCount = 0;
+          if (outcome.oldObjectDeleted) job.oldObjectsDeleted++;
+          if (outcome.oldObjectKept) {
+            job.oldObjectsKept++;
+            pushError(job, doc.id, `Migrado; ${outcome.oldObjectKept}`);
+          }
+        } else {
+          job.failed++;
+          job.lastError = outcome.error;
+          pushError(job, doc.id, outcome.error);
+        }
+        markDone(idx);
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(job.concurrency, unique.length) }, worker));
+    if (run.stop) break;
+    // Página inteira tratada: grava já (sem esperar o heartbeat).
+    await flush(run);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Apenas para testes
+// ---------------------------------------------------------------------------
+export const __testing = {
+  instanceId: INSTANCE_ID,
+  LEASE_MS,
+  setStateKey(key: string) {
+    stateKey = key;
+  },
+  resetStateKey() {
+    stateKey = DEFAULT_STATE_KEY;
+  },
+  readJob,
+  mutateJob,
+};

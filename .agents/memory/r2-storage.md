@@ -18,3 +18,6 @@ description: Why files must go to Cloudflare R2 and how local-stored documents a
 - Attachment downloads (r2://, bucket://, r2-enc-v1://) stream with Range. Full responses verify GCM tag + SHA-256 before the last piece; partial ranges of single-GCM objects (r2://, bucket://) are decrypted as AES-CTR (counter starts at 2) and are NOT authenticated.
 **Why:** GCM over a whole file can only be authenticated by reading all of it; re-reading the full object for every PDF range request was not acceptable.
 **How to apply:** don't "fix" range reads by reading the whole object; to authenticate ranges, convert objects to r2-enc-v1:// (per-block GCM). Regression tests: `bun run test:bucket-stream` (bucket://) and `bun run test:chunk-stream` (r2-enc-v1:// against a mock R2 server; no real R2 needed).
+- The legacy re-encrypt job state lives in the DB (system_settings row) with a heartbeat lease; any instance resumes it automatically once the owner's heartbeat goes stale (~90 s). Frequent state writes must set `app.audit_skip='1'` in the same transaction, because every table has an auto-audit trigger.
+**Why:** production is Autoscale (instances can die mid-run) and heartbeat writes would otherwise flood audit_logs.
+**How to apply:** regression tests: `npm run test:reencrypt-lease` (uses the dev DB with a temporary key).
