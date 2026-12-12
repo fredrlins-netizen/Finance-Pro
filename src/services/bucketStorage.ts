@@ -8,6 +8,7 @@ import {
   r2MigrationCipherSize,
   R2_MIGRATION_PART_BYTES,
 } from './r2MigrationSecurity.ts';
+import { withBucketConcurrencySlot } from './bucketConcurrency.ts';
 
 /** Esquema de URI para objetos enviados pela migração com criptografia por bloco (AES-256-GCM). */
 export const R2_CHUNK_ENCRYPTED_SCHEME = 'r2-enc-v1://';
@@ -1297,37 +1298,39 @@ export async function putBucketObjectFromFile(
   filePath: string,
   _opts: { folderPath: string; mimeType: string; originalName: string }
 ): Promise<BucketPutResult> {
-  const { sha256Hash, sizeBytes } = await hashFileSha256(filePath);
+  return withBucketConcurrencySlot('upload', async () => {
+    const { sha256Hash, sizeBytes } = await hashFileSha256(filePath);
 
-  const r2Cfg = await resolveActiveR2Bucket();
-  if (r2Cfg && hasR2MigrationMasterKey()) {
-    try {
-      const { objectKey, deduplicated } = await uploadFileChunkEncryptedToR2(r2Cfg, filePath, sha256Hash, sizeBytes);
-      return {
-        sha256Hash,
-        storageUri: `${R2_CHUNK_ENCRYPTED_SCHEME}${r2Cfg.bucketName}/${objectKey}`,
-        backend: 'cloudflare_r2',
-        deduplicated,
-        sizeBytes,
-      };
-    } catch (err) {
-      r2BucketChecked = {
-        checkedAt: Date.now(),
-        available: false,
-        bucketName: r2Cfg.bucketName,
-        lastError: err instanceof Error ? err.message : 'Erro ao gravar objeto cifrado por bloco no Cloudflare R2.',
-      };
+    const r2Cfg = await resolveActiveR2Bucket();
+    if (r2Cfg && hasR2MigrationMasterKey()) {
+      try {
+        const { objectKey, deduplicated } = await uploadFileChunkEncryptedToR2(r2Cfg, filePath, sha256Hash, sizeBytes);
+        return {
+          sha256Hash,
+          storageUri: `${R2_CHUNK_ENCRYPTED_SCHEME}${r2Cfg.bucketName}/${objectKey}`,
+          backend: 'cloudflare_r2',
+          deduplicated,
+          sizeBytes,
+        };
+      } catch (err) {
+        r2BucketChecked = {
+          checkedAt: Date.now(),
+          available: false,
+          bucketName: r2Cfg.bucketName,
+          lastError: err instanceof Error ? err.message : 'Erro ao gravar objeto cifrado por bloco no Cloudflare R2.',
+        };
+      }
     }
-  }
 
-  const alreadyExists = await writeLocalEncryptedFileFromStream(filePath, sha256Hash);
-  return {
-    sha256Hash,
-    storageUri: `bucket://bucketdainvicta/objects/${sha256Hash.slice(0, 2)}/${sha256Hash}`,
-    backend: 'local_encrypted_bucket',
-    deduplicated: alreadyExists,
-    sizeBytes,
-  };
+    const alreadyExists = await writeLocalEncryptedFileFromStream(filePath, sha256Hash);
+    return {
+      sha256Hash,
+      storageUri: `bucket://bucketdainvicta/objects/${sha256Hash.slice(0, 2)}/${sha256Hash}`,
+      backend: 'local_encrypted_bucket',
+      deduplicated: alreadyExists,
+      sizeBytes,
+    };
+  });
 }
 
 export async function getBucketObjectBuffer(
@@ -1422,6 +1425,22 @@ export async function deletePhysicalBucketObjectIfUnreferenced(
   }
 }
 
+let bucketRuntimeStatsCache: {
+  expiresAt: number;
+  value: {
+    bucketName: string;
+    backend: 'cloudflare_r2' | 'local_encrypted_bucket';
+    encryption: 'AES-256-GCM';
+    deduplication: 'SHA-256 CAS';
+    physicalObjectsCount: number;
+    physicalBytesUsed: number;
+    r2Configured: boolean;
+    r2Endpoint: string | null;
+    r2CacheDomain: string | null;
+    lastError: string | null;
+  };
+} | null = null;
+
 export async function getBucketRuntimeStats(): Promise<{
   bucketName: string;
   backend: 'cloudflare_r2' | 'local_encrypted_bucket';
@@ -1434,6 +1453,10 @@ export async function getBucketRuntimeStats(): Promise<{
   r2CacheDomain: string | null;
   lastError: string | null;
 }> {
+  const now = Date.now();
+  if (bucketRuntimeStatsCache && now < bucketRuntimeStatsCache.expiresAt) {
+    return bucketRuntimeStatsCache.value;
+  }
   const r2Cfg = getCloudflareR2Config();
   const activeR2 = r2Cfg ? await resolveActiveR2Bucket() : null;
 
@@ -1467,11 +1490,11 @@ export async function getBucketRuntimeStats(): Promise<{
     ? 'cloudflare_r2'
     : 'local_encrypted_bucket';
 
-  return {
+  const result = {
     bucketName: activeR2 ? activeR2.bucketName : r2Cfg?.bucketName || 'bucketdainvicta',
     backend,
-    encryption: 'AES-256-GCM',
-    deduplication: 'SHA-256 CAS',
+    encryption: 'AES-256-GCM' as const,
+    deduplication: 'SHA-256 CAS' as const,
     physicalObjectsCount,
     physicalBytesUsed,
     r2Configured: Boolean(r2Cfg),
@@ -1479,6 +1502,8 @@ export async function getBucketRuntimeStats(): Promise<{
     r2CacheDomain: r2Cfg?.publicCacheDomain || null,
     lastError: activeR2 ? null : r2BucketChecked?.lastError || null,
   };
+  bucketRuntimeStatsCache = { expiresAt: Date.now() + 10_000, value: result };
+  return result;
 }
 
 function unescapeXmlText(val: string): string {

@@ -7,6 +7,7 @@ import {
   readChunkEncryptedRange,
   type BucketObjectReader,
 } from './bucketStorage.ts';
+import { BucketOverloadError, withBucketConcurrencySlot } from './bucketConcurrency.ts';
 
 export type ByteRange = { start: number; end: number };
 
@@ -81,6 +82,21 @@ async function reportIntegrityFailure(
  * backpressure. Em respostas completas confere o SHA-256 antes de enviar o último pedaço.
  */
 async function sendRangedStream(req: Request, res: Response, opts: SendRangedOptions): Promise<void> {
+  try {
+    await withBucketConcurrencySlot('stream', () => sendRangedStreamInner(req, res, opts));
+  } catch (err) {
+    if (err instanceof BucketOverloadError) {
+      if (!res.headersSent) {
+        res.setHeader('Retry-After', String(err.retryAfterSec));
+        res.status(503).json({ error: err.message });
+      }
+      return;
+    }
+    throw err;
+  }
+}
+
+async function sendRangedStreamInner(req: Request, res: Response, opts: SendRangedOptions): Promise<void> {
   const size = opts.size;
   const etag = `"${opts.sha256Hash}"`;
 

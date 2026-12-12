@@ -1,4 +1,5 @@
 import type { Request, Response, NextFunction } from 'express';
+import { verifyCorporateToken } from './auth.ts';
 
 const ALLOWED_HTTP_METHODS = new Set(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS']);
 
@@ -213,10 +214,29 @@ export function securityFirewallMiddleware(req: Request, res: Response, next: Ne
         return res.status(429).json({ error: 'Limite temporário da migração. O agente deve aguardar e retomar.' });
       }
     } else if (pathname !== '/api/health') {
-      const check = consumeRateLimit(`waf:api:${ip}`, 600, 60 * 1000, now);
-      if (!check.allowed) {
-        res.setHeader('Retry-After', String(check.retryAfterSec));
-        return res.status(429).json({ error: 'Muitas requisições em sequência. Tente novamente em instantes.' });
+      // Sessões corporativas com assinatura HMAC válida são contabilizadas por usuário (600 req/min/usuário)
+      // com teto corporativo amplo por IP (6.000 req/min) para evitar falsos 429 em escritórios sob NAT.
+      // Requisições anônimas ou com token inválido continuam estritamente limitadas a 600 req/min por IP.
+      const authHeader = typeof req.headers.authorization === 'string' ? req.headers.authorization : '';
+      const corpToken = authHeader.startsWith('Bearer corp.') ? authHeader.slice(7).trim() : '';
+      const verifiedCorp = corpToken ? verifyCorporateToken(corpToken) : null;
+      if (verifiedCorp) {
+        const userCheck = consumeRateLimit(`waf:api:user:${verifiedCorp.userId}`, 600, 60 * 1000, now);
+        if (!userCheck.allowed) {
+          res.setHeader('Retry-After', String(userCheck.retryAfterSec));
+          return res.status(429).json({ error: 'Muitas requisições em sequência. Tente novamente em instantes.' });
+        }
+        const natCheck = consumeRateLimit(`waf:api:nat:${ip}`, 6000, 60 * 1000, now);
+        if (!natCheck.allowed) {
+          res.setHeader('Retry-After', String(natCheck.retryAfterSec));
+          return res.status(429).json({ error: 'Limite temporário de requisições da rede excedido. Aguarde instantes.' });
+        }
+      } else {
+        const check = consumeRateLimit(`waf:api:${ip}`, 600, 60 * 1000, now);
+        if (!check.allowed) {
+          res.setHeader('Retry-After', String(check.retryAfterSec));
+          return res.status(429).json({ error: 'Muitas requisições em sequência. Tente novamente em instantes.' });
+        }
       }
     }
   }

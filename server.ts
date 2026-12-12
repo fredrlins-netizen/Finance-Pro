@@ -124,6 +124,8 @@ import {
   signCorporateToken,
   verifyPassword,
   verifySocketSessionToken,
+  invalidateUserGroupCache,
+  invalidateWorkSchedulesCache,
 } from './src/middleware/auth.ts';
 import {
   parseFiniteNumber,
@@ -225,6 +227,7 @@ import {
 import { R2_MIGRATION_KEY_VERSION } from './src/services/r2MigrationSecurity.ts';
 import { streamChunkEncryptedObject } from './src/services/bucketObjectStream.ts';
 import { ensureCapacityTelemetryStarted, getCapacityTelemetrySnapshot } from './src/services/capacityTelemetry.ts';
+import { BucketOverloadError } from './src/services/bucketConcurrency.ts';
 import { handleMulterLimitError, withUploadLimit } from './src/middleware/uploadError.ts';
 import { and, asc, count, desc, eq, inArray, isNull, or, sql } from 'drizzle-orm';
 
@@ -4692,6 +4695,10 @@ async function startServer() {
       const bucketStats = await getBucketRuntimeStats();
       res.json({ document: doc, deduplicated: stored.deduplicated, bucketStats });
     } catch (error) {
+      if (error instanceof BucketOverloadError) {
+        res.setHeader('Retry-After', String(error.retryAfterSec));
+        return res.status(503).json({ error: error.message });
+      }
       console.error('Upload document error:', error);
       res.status(500).json({ error: 'Erro ao armazenar documento no bucket.' });
     } finally {
@@ -12600,6 +12607,7 @@ async function startServer() {
         .insert(workSchedules)
         .values({ targetType, targetId, targetLabel, startTime, endTime, allowedDays })
         .returning();
+      invalidateWorkSchedulesCache();
       res.json({ schedule });
     } catch (error) {
       console.error('Create schedule error:', error);
@@ -12663,6 +12671,7 @@ async function startServer() {
         .where(eq(userGroups.id, id))
         .returning();
       if (!updated) return res.status(404).json({ error: 'Grupo não encontrado.' });
+      invalidateUserGroupCache(id);
       res.json({ group: updated });
     } catch (error) {
       console.error('Update group permissions error:', error);

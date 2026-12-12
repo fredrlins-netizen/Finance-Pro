@@ -20,6 +20,45 @@ const SESSION_TOKEN_MAX_TTL_MS = 1000 * 60 * 60 * 12;
 const sessionLastActivity = new Map<string, number>();
 const revokedSessionTokens = new Map<string, number>();
 
+const AUTH_METADATA_CACHE_TTL_MS = 10_000;
+let workSchedulesCache: { expiresAt: number; rows: Array<typeof workSchedules.$inferSelect> } | null = null;
+const userGroupCache = new Map<number, { expiresAt: number; row: typeof userGroups.$inferSelect | null }>();
+
+export function invalidateWorkSchedulesCache(): void {
+  workSchedulesCache = null;
+}
+
+export function invalidateUserGroupCache(groupId?: number): void {
+  if (typeof groupId === 'number') {
+    userGroupCache.delete(groupId);
+  } else {
+    userGroupCache.clear();
+  }
+}
+
+async function getActiveWorkSchedulesCached(): Promise<Array<typeof workSchedules.$inferSelect>> {
+  const now = Date.now();
+  if (workSchedulesCache && now < workSchedulesCache.expiresAt) {
+    return workSchedulesCache.rows;
+  }
+  const rows = await db.select().from(workSchedules).where(eq(workSchedules.active, true));
+  workSchedulesCache = { expiresAt: now + AUTH_METADATA_CACHE_TTL_MS, rows };
+  return rows;
+}
+
+async function getUserGroupCached(groupId: number): Promise<typeof userGroups.$inferSelect | null> {
+  const now = Date.now();
+  const cached = userGroupCache.get(groupId);
+  if (cached && now < cached.expiresAt) {
+    return cached.row;
+  }
+  const rows = await db.select().from(userGroups).where(eq(userGroups.id, groupId)).limit(1);
+  const row = rows[0] || null;
+  if (userGroupCache.size > 500) userGroupCache.clear();
+  userGroupCache.set(groupId, { expiresAt: now + AUTH_METADATA_CACHE_TTL_MS, row });
+  return row;
+}
+
 function getTokenDigest(token: string): string {
   return crypto.createHash('sha256').update(token).digest('hex');
 }
@@ -275,7 +314,7 @@ export async function checkUserScheduleWindow(
   }
 
   await ensureSecuritySchemaAndAutoAudit();
-  const schedules = await db.select().from(workSchedules).where(eq(workSchedules.active, true));
+  const schedules = await getActiveWorkSchedulesCached();
   const effectiveUnitId = unitId || user.defaultUnitId;
 
   const applicable = schedules.filter((s) => {
@@ -475,9 +514,9 @@ export const requireAuth = async (req: AuthRequest, res: Response, next: NextFun
     let modulePermissions: Record<string, boolean> = {};
     let groupDocumentPermissions: import('../db/schema.ts').DocumentPermissionGroupMatrix | null = null;
     if (dbUser.groupId) {
-      const grp = await db.select().from(userGroups).where(eq(userGroups.id, dbUser.groupId)).limit(1);
-      modulePermissions = normalizeModulePermissions(grp[0]?.modulePermissions);
-      groupDocumentPermissions = grp[0]?.documentPermissions || null;
+      const grp = await getUserGroupCached(dbUser.groupId);
+      modulePermissions = normalizeModulePermissions(grp?.modulePermissions);
+      groupDocumentPermissions = grp?.documentPermissions || null;
     }
 
     req.authUser = {

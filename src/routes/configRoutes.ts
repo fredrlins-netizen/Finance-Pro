@@ -37,7 +37,17 @@ import {
   workSchedules,
 } from '../db/schema.ts';
 import { ensureCommonCadastrosSeed, ensureInitialSeed } from '../db/seed.ts';
-import { type AuthRequest, getAllowedUnitIds, hashPassword, isUnitPermitted, requireAdmin, requireAuth, requireModule } from '../middleware/auth.ts';
+import {
+  type AuthRequest,
+  getAllowedUnitIds,
+  hashPassword,
+  invalidateUserGroupCache,
+  invalidateWorkSchedulesCache,
+  isUnitPermitted,
+  requireAdmin,
+  requireAuth,
+  requireModule,
+} from '../middleware/auth.ts';
 import { markManualAuditLogged } from '../utils/auditContext.ts';
 import { computeRecordDiff } from '../utils/auditDiff.ts';
 import { parsePositiveIntArray, parsePositiveIntId, sanitizeErrorMessage } from '../utils/validation.ts';
@@ -1904,6 +1914,7 @@ export function registerConfigRoutes(
         uazapiInstanceIds: body.uazapiInstanceIds,
       });
 
+      invalidateUserGroupCache(savedGroup.id);
       res.json({ ok: true, group: savedGroup });
     } catch (error) {
       res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao salvar grupo de acesso.') });
@@ -1925,6 +1936,7 @@ export function registerConfigRoutes(
         active: false,
         linkedUsers: (await db.select({ v: count() }).from(users).where(eq(users.groupId, id)))[0]?.v || 0,
       });
+      invalidateUserGroupCache(id);
       res.json({ ok: true, group: archived });
     } catch (error) {
       res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao arquivar grupo.') });
@@ -2694,6 +2706,7 @@ export function registerConfigRoutes(
         .where(eq(workSchedules.id, id))
         .returning();
       if (!updated) return res.status(404).json({ error: 'Regra de horário não encontrada.' });
+      invalidateWorkSchedulesCache();
       res.json({ ok: true, schedule: updated });
     } catch (error) {
       res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao atualizar regra de horário.') });
@@ -2710,6 +2723,7 @@ export function registerConfigRoutes(
         .where(eq(workSchedules.id, id))
         .returning();
       if (!archived) return res.status(404).json({ error: 'Regra de horário não encontrada.' });
+      invalidateWorkSchedulesCache();
       res.json({ ok: true, schedule: archived });
     } catch (error) {
       res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao arquivar horário.') });

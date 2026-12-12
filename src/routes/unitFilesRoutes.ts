@@ -34,6 +34,7 @@ import {
   evaluateDocumentAccess,
   evaluateScopePermissions,
   folderMatchesPrefix,
+  invalidateFolderRulesCache,
   loadFolderRulesForUser,
   normalizeFolderPath,
 } from '../services/documentAccessService.ts';
@@ -990,6 +991,7 @@ export function registerUnitFilesRoutes(app: Express, deps: UnitFilesDeps) {
         unitId,
       });
 
+      invalidateFolderRulesCache(unitId);
       res.json({ ok: true, rule: saved });
     } catch (error) {
       res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao salvar regra de pasta.') });
@@ -1016,6 +1018,7 @@ export function registerUnitFilesRoutes(app: Express, deps: UnitFilesDeps) {
         unitId: deleted.unitId,
       });
 
+      invalidateFolderRulesCache(deleted.unitId);
       res.json({ ok: true });
     } catch (error) {
       res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao excluir regra de pasta.') });

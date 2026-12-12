@@ -159,18 +159,26 @@ function attachAuditPoolHooks(pool: Pool) {
 export const createPool = () => {
   if (!global._postgresPool) {
     const connectionString = process.env.DATABASE_URL?.trim();
-    const instance = new Pool(connectionString
-      ? { connectionString }
-      : {
-      host: process.env.SQL_HOST,
-      user: process.env.SQL_USER,
-      password: process.env.SQL_PASSWORD,
-      database: process.env.SQL_DB_NAME,
-      max: 10,
-      idleTimeoutMillis: 10000,
-      connectionTimeoutMillis: 12000,
+    const poolMax = Math.min(50, Math.max(10, Number(process.env.DB_POOL_MAX) || 25));
+    const statementTimeoutMs = Math.max(5_000, Number(process.env.DB_STATEMENT_TIMEOUT_MS) || 30_000);
+    const sharedPoolOpts = {
+      max: poolMax,
+      idleTimeoutMillis: 15_000,
+      connectionTimeoutMillis: 12_000,
       keepAlive: true,
-    });
+      statement_timeout: statementTimeoutMs,
+    };
+    const instance = new Pool(
+      connectionString
+        ? { connectionString, ...sharedPoolOpts }
+        : {
+            host: process.env.SQL_HOST,
+            user: process.env.SQL_USER,
+            password: process.env.SQL_PASSWORD,
+            database: process.env.SQL_DB_NAME,
+            ...sharedPoolOpts,
+          }
+    );
 
     instance.on('error', (err) => {
       console.error('Unexpected error on idle SQL pool client:', err);
