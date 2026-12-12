@@ -6,9 +6,13 @@ import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
+import express from 'express';
+import { and, eq, inArray } from 'drizzle-orm';
 import { Pool } from 'pg';
 
 // Isola o bucket local numa pasta temporária sem R2 e com chave efêmera
@@ -18,7 +22,10 @@ process.chdir(tmpDir);
 for (const k of ['R2_ACCOUNT_ID', 'R2_ENDPOINT', 'CLOUDFLARE_ACCOUNT_ID']) delete process.env[k];
 process.env.ENCRYPTION_KEY = crypto.randomBytes(32).toString('hex');
 
-const { pool } = await import('../../db/index.ts');
+const { db, pool } = await import('../../db/index.ts');
+const { auditLogs, backupExecutions, users } = await import('../../db/schema.ts');
+const { signCorporateToken } = await import('../../middleware/auth.ts');
+const { registerBackupRoutes } = await import('../../routes/backupRoutes.ts');
 const { openDecodedBackupStream, parseBackupJsonStream } = await import('../backupJsonStream.ts');
 const { putBucketObject } = await import('../bucketStorage.ts');
 const {
@@ -879,5 +886,182 @@ test('restoreFullDatabaseBackupFromStream executa ROLLBACK limpo quando ocorre e
 
     const execRes = await tempPool.query('SELECT id, file_name FROM backup_executions ORDER BY id ASC');
     assert.deepEqual(execRes.rows, [{ id: 40, file_name: 'snapshot_anterior.fpbackup.json.gz' }]);
+  });
+});
+
+async function withBackupExportServer<T>(
+  fn: (ctx: { baseUrl: string; adminToken: string; adminUserId: number }) => Promise<T>
+): Promise<T> {
+  const app = express();
+  app.use(express.json());
+  registerBackupRoutes(app, () => {});
+
+  const server = await new Promise<http.Server>((resolve) => {
+    const srv = app.listen(0, '127.0.0.1', () => resolve(srv));
+  });
+  const addr = server.address() as AddressInfo;
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  const suffix = `${process.pid}_${crypto.randomBytes(4).toString('hex')}`;
+  const [admin] = await db
+    .insert(users)
+    .values({
+      uid: `backup-export-test-${suffix}`,
+      name: `Admin Export Test ${suffix}`,
+      email: `backup-export-test-${suffix}@local.test`,
+      passwordHash: 'not-used-jwt-test',
+      role: 'admin',
+      active: true,
+    })
+    .returning();
+
+  const adminToken = signCorporateToken({
+    userId: admin.id,
+    uid: admin.uid,
+    email: admin.email,
+    role: admin.role,
+    sessionVersion: admin.sessionVersion,
+  });
+
+  try {
+    return await fn({ baseUrl, adminToken, adminUserId: admin.id });
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    const createdExecs = await db
+      .select({ id: backupExecutions.id })
+      .from(backupExecutions)
+      .where(eq(backupExecutions.executedByUserId, admin.id));
+    const execIds = createdExecs.map((e) => e.id);
+    if (execIds.length > 0) {
+      await db.delete(backupExecutions).where(inArray(backupExecutions.id, execIds));
+    }
+    await db
+      .delete(auditLogs)
+      .where(and(eq(auditLogs.userId, admin.id), eq(auditLogs.entityType, 'backup_execution')));
+    await db.delete(users).where(eq(users.id, admin.id));
+  }
+}
+
+test('POST /api/admin/backup/export envia backup em streaming (gzip e json) com Content-Length, X-Backup-Sha256 válidos e sem vazar temporários', async () => {
+  await withBackupExportServer(async ({ baseUrl, adminToken }) => {
+    for (const compressGzip of [true, false]) {
+      const beforeTmp = fs.readdirSync(os.tmpdir()).filter((f) => f.startsWith('fp-backup-export-'));
+
+      const res = await fetch(`${baseUrl}/api/admin/backup/export`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${adminToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          includeUsersAndGroups: true,
+          includeAuditLogs: false,
+          compressGzip,
+          saveToLocalVault: true,
+        }),
+      });
+
+      assert.equal(res.status, 200, `status esperado 200 (compressGzip=${compressGzip})`);
+      const receivedBuf = Buffer.from(await res.arrayBuffer());
+
+      const contentLengthHeader = res.headers.get('content-length');
+      const sha256Header = res.headers.get('x-backup-sha256');
+      const executionIdHeader = res.headers.get('x-backup-execution-id');
+      const fileNameHeader = res.headers.get('x-backup-file-name');
+      const tablesHeader = res.headers.get('x-backup-tables');
+      const rowsHeader = res.headers.get('x-backup-rows');
+      const contentTypeHeader = res.headers.get('content-type') || '';
+      const dispositionHeader = res.headers.get('content-disposition') || '';
+
+      assert.equal(Number(contentLengthHeader), receivedBuf.length, 'Content-Length deve bater com bytes recebidos');
+      assert.ok(sha256Header && sha256Header.length === 64, 'X-Backup-Sha256 deve ser SHA-256 hex de 64 caracteres');
+      assert.equal(
+        crypto.createHash('sha256').update(receivedBuf).digest('hex'),
+        sha256Header,
+        'SHA-256 do corpo recebido deve coincidir com X-Backup-Sha256'
+      );
+      assert.ok(Number(executionIdHeader) > 0, 'X-Backup-Execution-Id deve ser válido');
+      assert.ok(fileNameHeader && dispositionHeader.includes(fileNameHeader), 'Content-Disposition deve conter o nome do arquivo');
+      if (compressGzip) {
+        assert.ok(contentTypeHeader.includes('gzip'));
+        assert.ok(fileNameHeader.endsWith('.gz'));
+      } else {
+        assert.ok(contentTypeHeader.includes('json'));
+        assert.ok(fileNameHeader.endsWith('.json'));
+      }
+
+      const inspection = await inspectBackupStream(createBufferBackupSource(receivedBuf));
+      assert.equal(inspection.valid, true);
+      assert.equal(inspection.checksumValid, true);
+      assert.equal(inspection.totalTables, Number(tablesHeader));
+      assert.equal(inspection.totalRows, Number(rowsHeader));
+
+      const afterTmp = fs.readdirSync(os.tmpdir()).filter((f) => f.startsWith('fp-backup-export-'));
+      assert.deepEqual(afterTmp, beforeTmp, `nenhum fp-backup-export-* deve permanecer após download (gzip=${compressGzip})`);
+    }
+  });
+});
+
+test('POST /api/admin/backup/export remove o arquivo temporário mesmo quando o cliente interrompe a conexão no meio do download', async () => {
+  await withBackupExportServer(async ({ baseUrl, adminToken }) => {
+    const beforeTmp = fs.readdirSync(os.tmpdir()).filter((f) => f.startsWith('fp-backup-export-'));
+    const url = new URL(`${baseUrl}/api/admin/backup/export`);
+    const payload = JSON.stringify({
+      includeUsersAndGroups: true,
+      includeAuditLogs: false,
+      compressGzip: false,
+      saveToLocalVault: false,
+    });
+
+    await new Promise<void>((resolve, reject) => {
+      let aborted = false;
+      const req = http.request(
+        {
+          hostname: url.hostname,
+          port: url.port,
+          path: url.pathname,
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${adminToken}`,
+            'Content-Type': 'application/json',
+            'Content-Length': Buffer.byteLength(payload),
+          },
+        },
+        (res) => {
+          assert.equal(res.statusCode, 200);
+          res.once('data', () => {
+            aborted = true;
+            req.destroy();
+            res.destroy();
+            resolve();
+          });
+          res.once('end', () => {
+            if (!aborted) resolve();
+          });
+        }
+      );
+
+      req.on('error', (err) => {
+        if (aborted) return resolve();
+        reject(err);
+      });
+
+      req.write(payload);
+      req.end();
+    });
+
+    // Aguarda brevemente o bloco finally no servidor concluir o unlink do temporário
+    const deadline = Date.now() + 5000;
+    let afterTmp = fs.readdirSync(os.tmpdir()).filter((f) => f.startsWith('fp-backup-export-'));
+    while (afterTmp.length !== beforeTmp.length && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 50));
+      afterTmp = fs.readdirSync(os.tmpdir()).filter((f) => f.startsWith('fp-backup-export-'));
+    }
+
+    assert.deepEqual(
+      afterTmp,
+      beforeTmp,
+      'nenhum arquivo fp-backup-export-* deve permanecer em os.tmpdir() após interrupção antecipada da conexão'
+    );
   });
 });
