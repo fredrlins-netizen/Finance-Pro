@@ -33,7 +33,7 @@ function removeRepeatedWords(text: string): string {
 }
 
 function shortenName(name: string, isFile: boolean): string {
-  const original = String(name ?? '');
+  const original = String(name ?? '').normalize('NFC');
   const chars = Array.from(original);
   if (chars.length <= MAX_FOLDER_NAME_CHARS) return original;
 

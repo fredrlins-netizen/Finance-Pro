@@ -15,7 +15,7 @@ process.env.R2_MIGRATION_MASTER_KEY_V1 = crypto.randomBytes(32).toString('base64
 
 const { evaluateDocumentAccess } = await import('../documentAccessService.ts');
 const { folderNodeId, folderNodeChain, folderNodeIdsForPath } = await import('../r2MigrationSecurity.ts');
-const { limitFolderSegments, versionedFileName } = await import('../../utils/folderNameLimit.ts');
+const { limitFolderName, limitFileName, limitFolderSegments, versionedFileName } = await import('../../utils/folderNameLimit.ts');
 const { migratedFolderPath, permissionFolderOf } = await import('../../utils/folderPermissionPath.ts');
 
 type Tri = 'inherit' | 'allow' | 'deny';
@@ -259,12 +259,44 @@ test('subpasta de admissão com nome longo (> 250) e NFD bate com a regra e com 
   assert.ok(ancestors.includes(admRule.folderNodeId));
   assert.equal(ancestors.at(-1), docNfc.folderNodeId);
 
-  // Mesmo quando o arquivo veio em NFD (macOS) com nome longo reduzido, a regra em NFC continua bloqueando.
+  // Mesmo quando o arquivo veio em NFD (macOS) com nome longo reduzido, a regra em NFC continua bloqueando e o folder_node_id coincide.
   const docNfd = migratedAdmissionDoc(55, `${LONG.normalize('NFD')}/Sub/contrato.pdf`, 2);
   const rNfd = access(docNfd, [admRule]);
   assert.equal(rNfd.direct.view, false);
   assert.equal(rNfd.direct.download, false);
   assert.equal(rNfd.browser.view, false);
+  assert.equal(docNfd.folderNodeId, docNfc.folderNodeId);
+  const ancestorsNfd = folderNodeIdsForPath(UNIT, permissionFolderOf(docNfd));
+  assert.ok(ancestorsNfd.includes(admRule.folderNodeId));
+  assert.equal(ancestorsNfd.at(-1), docNfd.folderNodeId);
+});
+
+test('pastas longas (> 250) em NFD (macOS) e NFC geram o mesmo nome reduzido e o mesmo folder_node_id', () => {
+  const longNfc = LONG.normalize('NFC');
+  const longNfd = LONG.normalize('NFD');
+  assert.notEqual(longNfc, longNfd, 'LONG precisa conter caracteres acentuados que diferem entre NFC e NFD');
+
+  assert.equal(limitFolderName(longNfd), limitFolderName(longNfc));
+  assert.equal(limitFileName(`${longNfd}.pdf`), limitFileName(`${longNfc}.pdf`));
+
+  // Caso de borda: <= 250 caracteres em NFC, mas > 250 code points em NFD.
+  const borderNfc = 'Ação '.repeat(49).trim(); // 244 caracteres NFC, > 250 code points em NFD
+  const borderNfd = borderNfc.normalize('NFD');
+  assert.ok(Array.from(borderNfc).length <= 250);
+  assert.ok(Array.from(borderNfd).length > 250);
+  assert.equal(limitFolderName(borderNfd), limitFolderName(borderNfc));
+
+  const ruleNfc = rule(`ADMINISTRAÇÃO/${longNfc}`.normalize('NFC'), { view: 'deny' });
+  const docNfc = migratedDoc(`ADMINISTRAÇÃO/${longNfc}/arquivo.pdf`.normalize('NFC'));
+  const docNfd = migratedDoc(`ADMINISTRAÇÃO/${longNfd}/arquivo.pdf`.normalize('NFD'));
+  assert.equal(docNfd.unitFolderPath, docNfc.unitFolderPath);
+  assert.equal(docNfd.folderNodeId, docNfc.folderNodeId);
+  assert.equal(docNfd.folderNodeId, ruleNfc.folderNodeId);
+
+  const deepNfd = migratedDoc(`ADMINISTRAÇÃO/${longNfd}/Subpasta/arquivo.pdf`.normalize('NFD'));
+  const ancestorsNfd = folderNodeIdsForPath(UNIT, permissionFolderOf(deepNfd));
+  assert.ok(ancestorsNfd.includes(ruleNfc.folderNodeId));
+  assert.equal(ancestorsNfd.at(-1), deepNfd.folderNodeId);
 });
 
 test('documento interligado respeita regras de pasta nos contextos direct e unit_browser', () => {

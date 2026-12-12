@@ -17,35 +17,32 @@ function cleanPath(raw: string | null | undefined): string {
     .trim();
 }
 
-function canonicalSegments(raw: string | null | undefined, form: 'NFC' | 'NFD'): string[] {
+function canonicalSegments(raw: string | null | undefined): string[] {
   return cleanPath(raw)
     .split('/')
     .map((s) => s.trim())
     .filter(Boolean)
-    // Aplica o mesmo limite de 250 caracteres da migração; nomes curtos ficam iguais.
-    .map((s) => limitFolderName(s.normalize(form)).normalize('NFC').toLocaleLowerCase('pt-BR'));
+    // Aplica o mesmo limite de 250 caracteres da migração (já normalizado em NFC); nomes curtos ficam iguais.
+    .map((s) => limitFolderName(s).toLocaleLowerCase('pt-BR'));
 }
+
+const keyCache = new Map<string, string>();
+const KEY_CACHE_MAX = 20_000;
 
 /** Chave canônica de uma pasta: segmentos reduzidos como na migração, em NFC e minúsculas. */
 export function canonicalFolderKey(raw: string | null | undefined): string {
-  return canonicalSegments(raw, 'NFC').join('/');
-}
-
-/**
- * Chaves possíveis para o prefixo de uma regra. A redução de nomes longos depende da forma
- * Unicode recebida (NFC ou NFD), então as duas variantes são consideradas.
- */
-const keyCache = new Map<string, string[]>();
-const KEY_CACHE_MAX = 20_000;
-
-export function canonicalRulePrefixKeys(raw: string | null | undefined): string[] {
   const input = String(raw || '');
   const cached = keyCache.get(input);
-  if (cached) return cached;
-  const keys = [...new Set([canonicalSegments(input, 'NFC').join('/'), canonicalSegments(input, 'NFD').join('/')])];
+  if (cached !== undefined) return cached;
+  const key = canonicalSegments(input).join('/');
   if (keyCache.size >= KEY_CACHE_MAX) keyCache.clear();
-  keyCache.set(input, keys);
-  return keys;
+  keyCache.set(input, key);
+  return key;
+}
+
+/** Chaves canônicas do prefixo de uma regra (NFC e NFD convergem para a mesma chave). */
+export function canonicalRulePrefixKeys(raw: string | null | undefined): string[] {
+  return [canonicalFolderKey(raw)];
 }
 
 /** Caminho da regra como a migração o gravaria (nomes reduzidos, NFC), base do folder_node_id. */
@@ -54,17 +51,17 @@ export function migratedFolderPath(raw: string | null | undefined): string {
     .split('/')
     .map((s) => s.trim())
     .filter(Boolean)
-    .map((s) => limitFolderName(s.normalize('NFC')))
+    .map((s) => limitFolderName(s))
     .join('/');
 }
 
 /** Verdadeiro quando a pasta do documento é a pasta da regra ou uma subpasta dela. */
 export function folderKeyMatchesPrefix(docFolderRaw: string | null | undefined, rulePrefixRaw: string | null | undefined): boolean {
-  const ruleKeys = canonicalRulePrefixKeys(rulePrefixRaw);
-  if (ruleKeys.includes('')) return true; // regra aplicada à unidade inteira
-  const docKeys = canonicalRulePrefixKeys(docFolderRaw);
-  if (docKeys.includes('')) return false;
-  return ruleKeys.some((prefix) => docKeys.some((doc) => doc === prefix || doc.startsWith(`${prefix}/`)));
+  const ruleKey = canonicalFolderKey(rulePrefixRaw);
+  if (!ruleKey) return true; // regra aplicada à unidade inteira
+  const docKey = canonicalFolderKey(docFolderRaw);
+  if (!docKey) return false;
+  return docKey === ruleKey || docKey.startsWith(`${ruleKey}/`);
 }
 
 /** Profundidade (número de pastas) do prefixo — usada para que a regra mais específica vença. */
