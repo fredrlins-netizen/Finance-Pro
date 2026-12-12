@@ -116,12 +116,16 @@ const C = legacy('gravacao.mp3', crypto.randomBytes(9_000));
 const BK_LOCAL = Buffer.from(JSON.stringify({ format: 'financepro-full-db-backup', tag: TAG, kind: 'local' }), 'utf8');
 const BK_R2_SOLO = legacy('backup_solo.fpbackup.json', Buffer.from(JSON.stringify({ format: 'financepro-full-db-backup', tag: TAG, kind: 'r2-solo' }), 'utf8'));
 const BK_R2_SHARED = legacy('backup_shared.fpbackup.json', Buffer.from(JSON.stringify({ format: 'financepro-full-db-backup', tag: TAG, kind: 'r2-shared' }), 'utf8'));
+const TASK_NOTE_R2 = legacy('comprovante_nota_tarefa.pdf', crypto.randomBytes(12_000));
+const TASK_DIV_R2 = legacy('divergente_tarefa.pdf', crypto.randomBytes(8_000));
+const TASK_NOTE_LOCAL = crypto.randomBytes(6_000);
 
 let unitId = 0;
 const ids: Record<string, number> = {};
 let localBackupFilePath: string | null = null;
 let localBackupSha = '';
 let localBackupUri = '';
+let localTaskNoteFilePath: string | null = null;
 
 before(async () => {
   __testing.setStateKey(KEY);
@@ -215,6 +219,24 @@ after(async () => {
     for (const id of bkIds) {
       await tx.execute(sql`DELETE FROM backup_executions WHERE id = ${id}`);
     }
+    if (ids.task) {
+      await tx.execute(sql`DELETE FROM coordinator_task_attachments WHERE task_id = ${ids.task}`);
+      await tx.execute(sql`DELETE FROM coordinator_tasks WHERE id = ${ids.task}`);
+    }
+    if (ids.client) {
+      await tx.execute(sql`DELETE FROM collection_notes WHERE client_id = ${ids.client}`);
+    }
+    if (ids.docTaskNoteR2 || ids.docTaskDivR2 || ids.docTaskNoteLocal) {
+      for (const id of [ids.docTaskNoteR2, ids.docTaskDivR2, ids.docTaskNoteLocal].filter(Boolean)) {
+        await tx.execute(sql`DELETE FROM document_objects WHERE id = ${id}`);
+      }
+    }
+    if (ids.client) {
+      await tx.execute(sql`DELETE FROM clients WHERE id = ${ids.client}`);
+    }
+    if (ids.user) {
+      await tx.execute(sql`DELETE FROM users WHERE id = ${ids.user}`);
+    }
     await tx.execute(sql`DELETE FROM company_legal_process_attachments WHERE process_id = ${ids.process ?? 0}`);
     await tx.execute(sql`DELETE FROM company_legal_processes WHERE id = ${ids.process ?? 0}`);
     await tx.execute(sql`DELETE FROM whatsapp_messages WHERE thread_id = ${ids.thread ?? 0}`);
@@ -227,6 +249,9 @@ after(async () => {
   });
   if (localBackupFilePath) {
     await fs.promises.unlink(localBackupFilePath).catch(() => {});
+  }
+  if (localTaskNoteFilePath) {
+    await fs.promises.unlink(localTaskNoteFilePath).catch(() => {});
   }
   __testing.resetStateKey();
   await pool.end().catch(() => {});
@@ -382,4 +407,180 @@ test('backups do banco (bucket:// e r2-s3://) ficam no fim de LEGACY_SOURCES, s�
   const resSharedBad = await reencryptLegacyObject(cfg, sharedBadObj);
   assert.equal(resSharedBad.status, 'failed');
   assert.match(resSharedBad.error, /SHA-256/);
+});
+
+test('repointReferences atualiza coordinator_task_attachments.external_url e collection_notes.attachments_json[].storageUri', async () => {
+  await db.execute(sql`
+    ALTER TABLE coordinator_task_attachments
+      ADD COLUMN IF NOT EXISTS sha256_hash text NOT NULL DEFAULT ''`);
+
+  const cfg = await getActiveR2ConfigForMigration();
+  assert.ok(cfg, 'R2 simulado deveria estar ativo');
+
+  // Prepara um arquivo local (bucket://) sem R2 ativo para validar também o reponteamento de bucket://.
+  let localSha = '';
+  let localUri = '';
+  const savedEndpoint = process.env.R2_ENDPOINT;
+  delete process.env.R2_ENDPOINT;
+  try {
+    const storedLocal = await putBucketObject(TASK_NOTE_LOCAL, {
+      folderPath: `bucketdainvicta/U${unitId}/COORDENACAO/TAREFAS`,
+      mimeType: 'application/pdf',
+      originalName: `${TAG}_local_att.pdf`,
+    });
+    assert.ok(storedLocal.storageUri.startsWith('bucket://'), storedLocal.storageUri);
+    localSha = storedLocal.sha256Hash;
+    localUri = storedLocal.storageUri;
+    localTaskNoteFilePath = path.resolve(
+      process.cwd(),
+      'vault_storage',
+      'bucketdainvicta',
+      'objects',
+      localSha.slice(0, 2),
+      `${localSha}.enc`
+    );
+  } finally {
+    process.env.R2_ENDPOINT = savedEndpoint;
+  }
+
+  const otherNoteUri = `r2-s3://${BUCKET}/legado/${TAG}/outro_nao_migrado.pdf`;
+  await quiet(async (tx) => {
+    ids.user = Number(((await tx.execute(sql`
+      INSERT INTO users (uid, email, name) VALUES (${TAG}, ${`${TAG}@teste.local`}, 'Teste Reenvio') RETURNING id`)).rows[0] as { id: number }).id);
+    ids.client = Number(((await tx.execute(sql`
+      INSERT INTO clients (full_name, cpf_cnpj, unit_id) VALUES (${`Cliente ${TAG}`}, ${`999${String(process.pid).padStart(8, '0').slice(-8)}`}, ${unitId}) RETURNING id`)).rows[0] as { id: number }).id);
+    ids.task = Number(((await tx.execute(sql`
+      INSERT INTO coordinator_tasks (owner_user_id, unit_id, client_id, title)
+      VALUES (${ids.user}, ${unitId}, ${ids.client}, ${`Tarefa ${TAG}`}) RETURNING id`)).rows[0] as { id: number }).id);
+
+    // 1. Objeto r2-s3:// compartilhado por document_objects, dois anexos de tarefa (um sem hash, um com hash) e uma nota com 3 anexos.
+    ids.docTaskNoteR2 = Number(((await tx.execute(sql`
+      INSERT INTO document_objects (client_id, folder_path, file_name, doc_category, mime_type, size_bytes, sha256_hash, storage_uri, unit_id)
+      VALUES (${ids.client}, ${`bucketdainvicta/U${unitId}/C${ids.client}`}, 'comprovante.pdf', 'comprovante', 'application/pdf', ${TASK_NOTE_R2.plain.length}, ${TASK_NOTE_R2.sha256}, ${TASK_NOTE_R2.uri}, ${unitId})
+      RETURNING id`)).rows[0] as { id: number }).id);
+    ids.taskAttNoSha = Number(((await tx.execute(sql`
+      INSERT INTO coordinator_task_attachments (task_id, document_object_id, source, file_name, mime_type, size_bytes, sha256_hash, external_url)
+      VALUES (${ids.task}, ${ids.docTaskNoteR2}, 'local_bucket', 'comprovante.pdf', 'application/pdf', ${TASK_NOTE_R2.plain.length}, '', ${TASK_NOTE_R2.uri})
+      RETURNING id`)).rows[0] as { id: number }).id);
+    ids.taskAttWithSha = Number(((await tx.execute(sql`
+      INSERT INTO coordinator_task_attachments (task_id, document_object_id, source, file_name, mime_type, size_bytes, sha256_hash, external_url)
+      VALUES (${ids.task}, NULL, 'local_bucket', 'copia.pdf', 'application/pdf', ${TASK_NOTE_R2.plain.length}, ${TASK_NOTE_R2.sha256.toUpperCase()}, ${TASK_NOTE_R2.uri})
+      RETURNING id`)).rows[0] as { id: number }).id);
+    const noteAttachments = [
+      { id: 'att-1', name: 'comprovante.pdf', mimeType: 'application/pdf', sizeBytes: TASK_NOTE_R2.plain.length, documentId: ids.docTaskNoteR2, storageUri: TASK_NOTE_R2.uri },
+      { id: 'att-2', name: 'outro.pdf', mimeType: 'application/pdf', sizeBytes: 123, storageUri: otherNoteUri },
+      { id: 'att-3', name: 'inline.txt', mimeType: 'text/plain', dataUrl: 'data:text/plain;base64,b2s=' },
+    ];
+    ids.noteR2 = Number(((await tx.execute(sql`
+      INSERT INTO collection_notes (client_id, unit_id, note, attachments_json)
+      VALUES (${ids.client}, ${unitId}, 'Nota com comprovante r2-s3', ${JSON.stringify(noteAttachments)}::jsonb)
+      RETURNING id`)).rows[0] as { id: number }).id);
+
+    // 2. Objeto r2-s3:// compartilhado com anexo de tarefa cujo sha256_hash diverge.
+    ids.docTaskDivR2 = Number(((await tx.execute(sql`
+      INSERT INTO document_objects (client_id, folder_path, file_name, doc_category, mime_type, size_bytes, sha256_hash, storage_uri, unit_id)
+      VALUES (${ids.client}, ${`bucketdainvicta/U${unitId}/C${ids.client}`}, 'divergente.pdf', 'comprovante', 'application/pdf', ${TASK_DIV_R2.plain.length}, ${TASK_DIV_R2.sha256}, ${TASK_DIV_R2.uri}, ${unitId})
+      RETURNING id`)).rows[0] as { id: number }).id);
+    ids.taskAttDiv = Number(((await tx.execute(sql`
+      INSERT INTO coordinator_task_attachments (task_id, document_object_id, source, file_name, mime_type, size_bytes, sha256_hash, external_url)
+      VALUES (${ids.task}, NULL, 'local_bucket', 'divergente.pdf', 'application/pdf', ${TASK_DIV_R2.plain.length}, ${'d'.repeat(64)}, ${TASK_DIV_R2.uri})
+      RETURNING id`)).rows[0] as { id: number }).id);
+
+    // 3. Objeto local (bucket://) compartilhado por document_objects, anexo de tarefa e nota de cobrança.
+    ids.docTaskNoteLocal = Number(((await tx.execute(sql`
+      INSERT INTO document_objects (client_id, folder_path, file_name, doc_category, mime_type, size_bytes, sha256_hash, storage_uri, unit_id)
+      VALUES (${ids.client}, ${`bucketdainvicta/U${unitId}/C${ids.client}`}, 'local.pdf', 'comprovante', 'application/pdf', ${TASK_NOTE_LOCAL.length}, ${localSha}, ${localUri}, ${unitId})
+      RETURNING id`)).rows[0] as { id: number }).id);
+    ids.taskAttLocal = Number(((await tx.execute(sql`
+      INSERT INTO coordinator_task_attachments (task_id, document_object_id, source, file_name, mime_type, size_bytes, sha256_hash, external_url)
+      VALUES (${ids.task}, ${ids.docTaskNoteLocal}, 'local_bucket', 'local.pdf', 'application/pdf', ${TASK_NOTE_LOCAL.length}, '', ${localUri})
+      RETURNING id`)).rows[0] as { id: number }).id);
+    ids.noteLocal = Number(((await tx.execute(sql`
+      INSERT INTO collection_notes (client_id, unit_id, note, attachments_json)
+      VALUES (${ids.client}, ${unitId}, 'Nota com comprovante bucket', ${JSON.stringify([{ id: 'att-local', name: 'local.pdf', mimeType: 'application/pdf', documentId: ids.docTaskNoteLocal, storageUri: localUri }])}::jsonb)
+      RETURNING id`)).rows[0] as { id: number }).id);
+  });
+
+  // Executa 1: r2-s3:// compartilhado — atualiza documento, ambos anexos de tarefa e o item certo na nota; apaga objeto antigo no R2.
+  const resR2 = await reencryptLegacyObject(cfg, {
+    sha256Hash: TASK_NOTE_R2.sha256,
+    storageUri: TASK_NOTE_R2.uri,
+    sizeBytes: TASK_NOTE_R2.plain.length,
+  });
+  assert.equal(resR2.status, 'migrated');
+  assert.equal(resR2.recordsUpdated, 4);
+  assert.equal(resR2.oldObjectDeleted, true, 'objeto antigo r2-s3:// deve ser apagado quando todas as referências foram repontadas');
+  assert.equal(objects.has(TASK_NOTE_R2.path), false);
+
+  const rowR2 = await one(sql`
+    SELECT (SELECT storage_uri FROM document_objects WHERE id = ${ids.docTaskNoteR2}) AS doc_uri,
+           (SELECT external_url FROM coordinator_task_attachments WHERE id = ${ids.taskAttNoSha}) AS att1_uri,
+           (SELECT sha256_hash FROM coordinator_task_attachments WHERE id = ${ids.taskAttNoSha}) AS att1_sha,
+           (SELECT external_url FROM coordinator_task_attachments WHERE id = ${ids.taskAttWithSha}) AS att2_uri,
+           (SELECT sha256_hash FROM coordinator_task_attachments WHERE id = ${ids.taskAttWithSha}) AS att2_sha,
+           (SELECT attachments_json FROM collection_notes WHERE id = ${ids.noteR2}) AS note_atts`);
+  const newR2Uri = String(rowR2.doc_uri);
+  assert.ok(newR2Uri.startsWith('r2-enc-v1://'), newR2Uri);
+  assert.equal(rowR2.att1_uri, newR2Uri);
+  assert.equal(rowR2.att1_sha, TASK_NOTE_R2.sha256);
+  assert.equal(rowR2.att2_uri, newR2Uri);
+  assert.equal(rowR2.att2_sha, TASK_NOTE_R2.sha256);
+  const updatedNoteAtts = rowR2.note_atts as Array<Record<string, unknown>>;
+  assert.equal(updatedNoteAtts.length, 3);
+  assert.deepEqual(updatedNoteAtts[0], {
+    id: 'att-1',
+    name: 'comprovante.pdf',
+    mimeType: 'application/pdf',
+    sizeBytes: TASK_NOTE_R2.plain.length,
+    documentId: ids.docTaskNoteR2,
+    storageUri: newR2Uri,
+  });
+  assert.equal(updatedNoteAtts[1].storageUri, otherNoteUri, 'outros anexos da mesma nota devem ficar intactos');
+  assert.equal(updatedNoteAtts[2].dataUrl, 'data:text/plain;base64,b2s=');
+  assert.equal('storageUri' in updatedNoteAtts[2], false);
+  assert.deepEqual(await getBucketObjectBuffer(TASK_NOTE_R2.sha256, newR2Uri), TASK_NOTE_R2.plain);
+
+  // Executa 2: r2-s3:// com anexo de tarefa de hash divergente — migra só o documento e mantém o objeto antigo no R2.
+  const resDiv = await reencryptLegacyObject(cfg, {
+    sha256Hash: TASK_DIV_R2.sha256,
+    storageUri: TASK_DIV_R2.uri,
+    sizeBytes: TASK_DIV_R2.plain.length,
+  });
+  assert.equal(resDiv.status, 'migrated');
+  assert.equal(resDiv.recordsUpdated, 1);
+  assert.equal(resDiv.oldObjectDeleted, false);
+  assert.ok(resDiv.oldObjectKept);
+  assert.equal(objects.has(TASK_DIV_R2.path), true, 'anexo de tarefa com hash divergente deve impedir apagar o objeto antigo');
+
+  const rowDiv = await one(sql`
+    SELECT (SELECT storage_uri FROM document_objects WHERE id = ${ids.docTaskDivR2}) AS doc_uri,
+           (SELECT external_url FROM coordinator_task_attachments WHERE id = ${ids.taskAttDiv}) AS att_uri,
+           (SELECT sha256_hash FROM coordinator_task_attachments WHERE id = ${ids.taskAttDiv}) AS att_sha`);
+  assert.ok(String(rowDiv.doc_uri).startsWith('r2-enc-v1://'));
+  assert.equal(rowDiv.att_uri, TASK_DIV_R2.uri);
+  assert.equal(rowDiv.att_sha, 'd'.repeat(64));
+
+  // Executa 3: bucket:// compartilhado — reponta documento, anexo de tarefa e nota de cobrança sem apagar arquivo local.
+  const resLocal = await reencryptLegacyObject(cfg, {
+    sha256Hash: localSha,
+    storageUri: localUri,
+    sizeBytes: TASK_NOTE_LOCAL.length,
+  });
+  assert.equal(resLocal.status, 'migrated');
+  assert.equal(resLocal.recordsUpdated, 3);
+  assert.equal(resLocal.oldObjectDeleted, false);
+  assert.ok(localTaskNoteFilePath && fs.existsSync(localTaskNoteFilePath), 'arquivo local bucket:// nunca pode ser apagado');
+
+  const rowLocal = await one(sql`
+    SELECT (SELECT storage_uri FROM document_objects WHERE id = ${ids.docTaskNoteLocal}) AS doc_uri,
+           (SELECT external_url FROM coordinator_task_attachments WHERE id = ${ids.taskAttLocal}) AS att_uri,
+           (SELECT sha256_hash FROM coordinator_task_attachments WHERE id = ${ids.taskAttLocal}) AS att_sha,
+           (SELECT attachments_json FROM collection_notes WHERE id = ${ids.noteLocal}) AS note_atts`);
+  const newLocalUri = String(rowLocal.doc_uri);
+  assert.ok(newLocalUri.startsWith('r2-enc-v1://'), newLocalUri);
+  assert.equal(rowLocal.att_uri, newLocalUri);
+  assert.equal(rowLocal.att_sha, localSha);
+  const updatedLocalNoteAtts = rowLocal.note_atts as Array<Record<string, unknown>>;
+  assert.equal(updatedLocalNoteAtts[0].storageUri, newLocalUri);
+  assert.deepEqual(await getBucketObjectBuffer(localSha, newLocalUri), TASK_NOTE_LOCAL);
 });

@@ -244,6 +244,23 @@ export function sealChunkEncrypted(plain: Buffer, sha256Hash: string): Buffer {
   return sealed;
 }
 
+let coordinatorTaskAttachmentsHasSha256Cache: boolean | null = null;
+
+async function coordinatorTaskAttachmentsHasSha256(
+  executor: Pick<typeof db, 'execute'>
+): Promise<boolean> {
+  if (coordinatorTaskAttachmentsHasSha256Cache === true) return true;
+  const r = await executor.execute(sql`
+    SELECT 1 FROM information_schema.columns
+     WHERE table_schema = current_schema()
+       AND table_name = 'coordinator_task_attachments'
+       AND column_name = 'sha256_hash'
+     LIMIT 1`);
+  const exists = r.rows.length > 0;
+  if (exists) coordinatorTaskAttachmentsHasSha256Cache = true;
+  return exists;
+}
+
 /** Conta referências que ainda apontam para o objeto antigo em qualquer tabela com arquivo. */
 async function countRemainingReferences(oldUri: string): Promise<number> {
   const r = await db.execute(sql`
@@ -254,10 +271,11 @@ async function countRemainingReferences(oldUri: string): Promise<number> {
          + (SELECT COUNT(*) FROM whatsapp_messages WHERE media_storage_uri = ${oldUri})
          + (SELECT COUNT(*) FROM whatsapp_call_logs WHERE recording_storage_uri = ${oldUri})
          + (SELECT COUNT(*) FROM backup_executions WHERE local_vault_uri = ${oldUri})
-         -- Também guardam o endereço do arquivo (não são convertidos aqui, mas impedem apagar o antigo).
+         -- Atualizados junto em repointReferences; impedem apagar o antigo se algum registro não for convertido.
          + (SELECT COUNT(*) FROM coordinator_task_attachments WHERE external_url = ${oldUri})
          + (SELECT COUNT(*) FROM collection_notes
-             WHERE attachments_json @> ${JSON.stringify([{ storageUri: oldUri }])}::jsonb) AS n`);
+             WHERE jsonb_typeof(attachments_json) = 'array'
+               AND attachments_json @> ${JSON.stringify([{ storageUri: oldUri }])}::jsonb) AS n`);
   return Number((r.rows[0] as Record<string, unknown>)?.n || 0);
 }
 
@@ -294,6 +312,42 @@ async function repointReferences(oldUri: string, newUri: string, sha: string): P
         RETURNING id`);
       total += r.rows.length;
     }
+    const hasTaskAttSha = await coordinatorTaskAttachmentsHasSha256(tx);
+    const taskAtts = hasTaskAttSha
+      ? await tx.execute(sql`
+          UPDATE coordinator_task_attachments
+             SET external_url = ${newUri},
+                 sha256_hash = ${sha}
+           WHERE external_url = ${oldUri}
+             AND (sha256_hash IS NULL OR sha256_hash = '' OR lower(sha256_hash) = ${sha})
+          RETURNING id`)
+      : await tx.execute(sql`
+          UPDATE coordinator_task_attachments
+             SET external_url = ${newUri}
+           WHERE external_url = ${oldUri}
+          RETURNING id`);
+    total += taskAtts.rows.length;
+    const noteAtts = await tx.execute(sql`
+      UPDATE collection_notes
+         SET attachments_json = COALESCE(
+               (
+                 SELECT jsonb_agg(
+                   CASE
+                     WHEN elem->>'storageUri' = ${oldUri}
+                       THEN jsonb_set(elem, '{storageUri}', to_jsonb(${newUri}::text), false)
+                     ELSE elem
+                   END
+                   ORDER BY ord
+                 )
+                 FROM jsonb_array_elements(attachments_json) WITH ORDINALITY AS t(elem, ord)
+               ),
+               '[]'::jsonb
+             ),
+             updated_at = now()
+       WHERE jsonb_typeof(attachments_json) = 'array'
+         AND attachments_json @> ${JSON.stringify([{ storageUri: oldUri }])}::jsonb
+      RETURNING id`);
+    total += noteAtts.rows.length;
     return total;
   });
 }
