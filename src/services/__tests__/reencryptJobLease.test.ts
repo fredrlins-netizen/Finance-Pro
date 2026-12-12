@@ -623,9 +623,10 @@ test('releaseReencryptLeaseOnShutdown libera a concessão na hora e permite reto
     const released = await releaseReencryptLeaseOnShutdown(100);
     assert.equal(released, true);
 
-    // Libera a conexão retida da instância A (que já marcou leaseLost = true).
+    // Libera a conexão retida da instância A (que já marcou leaseLost = true) e aguarda o encerramento local.
     r2Interceptor = null;
     for (const res of heldResponses.splice(0)) res.destroy();
+    await __testing.waitForActiveRun();
 
     // Estado no banco: ainda running, sem dono, aguardando retomada e com lastProgressAt salvo.
     const afterShutdown = await getReencryptJobState();
@@ -1918,5 +1919,252 @@ test('retomada com schemes [r2-s3, bucket] preserva arquivos locais em vault_sto
     for (const f of localFilesToCleanup) {
       fs.rmSync(f, { force: true });
     }
+  }
+});
+
+test('endpoints GET/POST /reencrypt e POST /reencrypt/stop validam autorização (401/403), parâmetros (400), início (202), conflito (409) e interrupção (200)', async () => {
+  r2Log.length = 0;
+  const { unitId, docs } = await createTestUnitWithDocs('e2e-endpoint-lifecycle', [7_000, 8_500, 9_200]);
+  const [, d2, d3] = docs;
+
+  const suffix = `${process.pid}_${crypto.randomBytes(3).toString('hex')}`;
+  let nonAdminToken = '';
+  let adminToken = '';
+
+  await quiet(async (tx) => {
+    const [nonAdmin] = await tx
+      .insert(users)
+      .values({
+        uid: `uid_reenc_life_colab_${suffix}`,
+        email: `reenc_life_colab_${suffix}@teste.local`,
+        name: 'Colaborador Teste Lifecycle',
+        role: 'consultant',
+        groupId: null,
+        defaultUnitId: unitId,
+        allowedUnitIds: [unitId],
+        active: true,
+        suspended: false,
+        sessionVersion: 1,
+      })
+      .returning();
+    createdUserIds.push(nonAdmin.id);
+
+    const [admin] = await tx
+      .insert(users)
+      .values({
+        uid: `uid_reenc_life_admin_${suffix}`,
+        email: `reenc_life_admin_${suffix}@teste.local`,
+        name: 'Admin Teste Lifecycle',
+        role: 'admin',
+        groupId: null,
+        defaultUnitId: unitId,
+        allowedUnitIds: [unitId],
+        active: true,
+        suspended: false,
+        sessionVersion: 1,
+      })
+      .returning();
+    createdUserIds.push(admin.id);
+
+    nonAdminToken = signCorporateToken({
+      userId: nonAdmin.id,
+      uid: nonAdmin.uid,
+      email: nonAdmin.email,
+      role: nonAdmin.role,
+      sessionVersion: nonAdmin.sessionVersion,
+    });
+    adminToken = signCorporateToken({
+      userId: admin.id,
+      uid: admin.uid,
+      email: admin.email,
+      role: admin.role,
+      sessionVersion: admin.sessionVersion,
+    });
+  });
+
+  await setJob({ status: 'idle', ownerId: null, heartbeatAt: null, stopRequested: false, finishedAt: null });
+  __testing.setInstanceId('instancia-ENDPOINT-LIFECYCLE');
+
+  const app = express();
+  app.use(express.json());
+  registerMigrationRoutes(app, { broadcast: () => {} });
+  const apiServer = http.createServer(app);
+  await new Promise<void>((resolve) => apiServer.listen(0, '127.0.0.1', () => resolve()));
+  const baseUrl = `http://127.0.0.1:${(apiServer.address() as AddressInfo).port}`;
+
+  const adminHeaders = {
+    Authorization: `Bearer ${adminToken}`,
+    'x-unit-id': String(unitId),
+    'Content-Type': 'application/json',
+  };
+  const nonAdminHeaders = {
+    Authorization: `Bearer ${nonAdminToken}`,
+    'x-unit-id': String(unitId),
+    'Content-Type': 'application/json',
+  };
+
+  const heldResponses: http.ServerResponse[] = [];
+  let d2Held = false;
+
+  try {
+    // 1. Sem autenticação -> 401 nos 3 endpoints
+    assert.equal((await fetch(`${baseUrl}/api/migration/legacy-storage/reencrypt`)).status, 401);
+    assert.equal((await fetch(`${baseUrl}/api/migration/legacy-storage/reencrypt`, { method: 'POST' })).status, 401);
+    assert.equal((await fetch(`${baseUrl}/api/migration/legacy-storage/reencrypt/stop`, { method: 'POST' })).status, 401);
+
+    // 2. Autenticado não-administrador -> 403 nos 3 endpoints
+    assert.equal(
+      (await fetch(`${baseUrl}/api/migration/legacy-storage/reencrypt`, { headers: nonAdminHeaders })).status,
+      403
+    );
+    assert.equal(
+      (
+        await fetch(`${baseUrl}/api/migration/legacy-storage/reencrypt`, {
+          method: 'POST',
+          headers: nonAdminHeaders,
+          body: JSON.stringify({ unitId, schemes: ['r2-s3'] }),
+        })
+      ).status,
+      403
+    );
+    assert.equal(
+      (
+        await fetch(`${baseUrl}/api/migration/legacy-storage/reencrypt/stop`, {
+          method: 'POST',
+          headers: nonAdminHeaders,
+        })
+      ).status,
+      403
+    );
+
+    // 3. Validação de parâmetros em POST /reencrypt -> 400
+    for (const invalidPayload of [
+      { unitId: 'abc', schemes: ['r2-s3'] },
+      { unitId: -3, schemes: ['r2-s3'] },
+      { unitId, schemes: [] },
+      { unitId, schemes: ['r2-s3', 'ftp'] },
+      { unitId, schemes: ['r2-s3'], limit: 0 },
+      { unitId, schemes: ['r2-s3'], limit: 2.5 },
+      { unitId, schemes: ['r2-s3'], limit: 'invalido' },
+    ]) {
+      const badRes = await fetch(`${baseUrl}/api/migration/legacy-storage/reencrypt`, {
+        method: 'POST',
+        headers: adminHeaders,
+        body: JSON.stringify(invalidPayload),
+      });
+      assert.equal(badRes.status, 400, `payload inválido deveria retornar 400: ${JSON.stringify(invalidPayload)}`);
+    }
+
+    // 4. GET inicial retorna idle + cronTriggerConfigured booleano
+    const initialRes = await fetch(`${baseUrl}/api/migration/legacy-storage/reencrypt`, { headers: adminHeaders });
+    assert.equal(initialRes.status, 200);
+    const initialBody = (await initialRes.json()) as Record<string, unknown>;
+    assert.equal(initialBody.status, 'idle');
+    assert.equal(initialBody.running, false);
+    assert.equal(typeof initialBody.cronTriggerConfigured, 'boolean');
+
+    // Retém d2 no GET legado para manter o job rodando durante as verificações de acompanhamento, 409 e /stop
+    r2Interceptor = (req, res, reqPath) => {
+      if (req.method === 'GET' && reqPath === d2.legacyPath) {
+        d2Held = true;
+        heldResponses.push(res);
+        return true;
+      }
+      return false;
+    };
+
+    // 5. POST /reencrypt inicia com 202
+    const startRes = await fetch(`${baseUrl}/api/migration/legacy-storage/reencrypt`, {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({ unitId, schemes: ['r2-s3'], limit: 3, concurrency: 1 }),
+    });
+    assert.equal(startRes.status, 202);
+    const startBody = (await startRes.json()) as Record<string, unknown>;
+    assert.equal(startBody.running, true);
+    assert.equal(startBody.status, 'running');
+    assert.equal(startBody.total, 3);
+    assert.equal(startBody.startedBy, 'Admin Teste Lifecycle');
+
+    // Aguarda d1 concluir e d2 ficar retido
+    await waitFor(
+      async () => {
+        const s = await getReencryptJobState();
+        return d2Held && s.processed === 1 && s.migrated === 1;
+      },
+      10_000,
+      'd1 concluir e d2 ficar retido'
+    );
+
+    // 6. GET /reencrypt acompanha progresso ao vivo
+    const liveRes = await fetch(`${baseUrl}/api/migration/legacy-storage/reencrypt`, { headers: adminHeaders });
+    assert.equal(liveRes.status, 200);
+    const liveBody = (await liveRes.json()) as Record<string, unknown>;
+    assert.equal(liveBody.running, true);
+    assert.equal(liveBody.status, 'running');
+    assert.equal(liveBody.processed, 1);
+    assert.equal(liveBody.total, 3);
+
+    // 7. POST /reencrypt duplicado enquanto já existe execução ativa -> 409
+    const dupRes = await fetch(`${baseUrl}/api/migration/legacy-storage/reencrypt`, {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({ unitId, schemes: ['r2-s3'] }),
+    });
+    assert.equal(dupRes.status, 409);
+    const dupBody = (await dupRes.json()) as { error?: string };
+    assert.ok(String(dupBody.error || '').length > 0);
+
+    // 8. POST /reencrypt/stop solicita interrupção com 200
+    const stopRes = await fetch(`${baseUrl}/api/migration/legacy-storage/reencrypt/stop`, {
+      method: 'POST',
+      headers: adminHeaders,
+    });
+    assert.equal(stopRes.status, 200);
+    const stopBody = (await stopRes.json()) as { stopping: boolean; state: Record<string, unknown> };
+    assert.equal(stopBody.stopping, true);
+    assert.equal(stopBody.state.stopRequested, true);
+
+    // Libera d2 (o worker atual encerra e não avança para d3)
+    r2Interceptor = null;
+    for (const res of heldResponses.splice(0)) {
+      const buf = objects.get(d2.legacyPath);
+      if (buf) {
+        res.writeHead(200, { 'Content-Length': String(buf.length) });
+        res.end(buf);
+      } else {
+        res.destroy();
+      }
+    }
+    await __testing.waitForActiveRun();
+
+    // 9. GET /reencrypt confirma status stopped e d3 não migrado
+    const finalRes = await fetch(`${baseUrl}/api/migration/legacy-storage/reencrypt`, { headers: adminHeaders });
+    assert.equal(finalRes.status, 200);
+    const finalBody = (await finalRes.json()) as Record<string, unknown>;
+    assert.equal(finalBody.status, 'stopped');
+    assert.equal(finalBody.running, false);
+    assert.equal(finalBody.stopRequested, true);
+    assert.ok(finalBody.finishedAt);
+
+    const d3Row = (
+      await db.execute(sql`SELECT storage_uri FROM document_objects WHERE id = ${d3.id}`)
+    ).rows[0] as { storage_uri: string };
+    assert.equal(d3Row.storage_uri, d3.legacyUri, 'd3 não deve ser migrado após interrupção via POST /stop');
+
+    // 10. POST /reencrypt/stop novamente quando já parado retorna stopping=false
+    const stopAgainRes = await fetch(`${baseUrl}/api/migration/legacy-storage/reencrypt/stop`, {
+      method: 'POST',
+      headers: adminHeaders,
+    });
+    assert.equal(stopAgainRes.status, 200);
+    const stopAgainBody = (await stopAgainRes.json()) as { stopping: boolean; state: Record<string, unknown> };
+    assert.equal(stopAgainBody.stopping, false);
+    assert.equal(stopAgainBody.state.status, 'stopped');
+  } finally {
+    r2Interceptor = null;
+    for (const res of heldResponses.splice(0)) res.destroy();
+    await new Promise<void>((resolve) => apiServer.close(() => resolve()));
+    __testing.resetInstanceId();
   }
 });
