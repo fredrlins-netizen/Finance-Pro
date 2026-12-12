@@ -64,6 +64,10 @@ interface PersistedJob {
   lastProgressAt: string | null;
   resumeCount: number;
   lastResumedAt: string | null;
+  /** Horário ISO da última chamada autenticada em POST /api/migration/legacy-storage/reencrypt/cron. */
+  lastCronCallAt: string | null;
+  /** Indica se a última chamada agendada assumiu/retomou uma execução órfã. */
+  lastCronResumed: boolean | null;
   /** Quedas seguidas por erro inesperado sem avanço; ao atingir o limite o reenvio para com status "error". */
   crashCount: number;
 }
@@ -102,6 +106,8 @@ export interface ReencryptJobState {
   lastResumedAt: string | null;
   heartbeatAt: string | null;
   lastProgressAt: string | null;
+  lastCronCallAt: string | null;
+  lastCronResumed: boolean | null;
 }
 
 export const REENCRYPT_CRON_SECRET_ENV = 'R2_REENCRYPT_CRON_SECRET';
@@ -123,6 +129,8 @@ export interface ReencryptCronSummary {
   lastProgressAt: string | null;
   heartbeatAt: string | null;
   finishedAt: string | null;
+  lastCronCallAt: string | null;
+  lastCronResumed: boolean | null;
 }
 
 export function getConfiguredReencryptCronSecret(): string {
@@ -151,6 +159,8 @@ export function toReencryptCronSummary(state: ReencryptJobState, resumed: boolea
     lastProgressAt: state.lastProgressAt,
     heartbeatAt: state.heartbeatAt,
     finishedAt: state.finishedAt,
+    lastCronCallAt: state.lastCronCallAt,
+    lastCronResumed: state.lastCronResumed,
   };
 }
 
@@ -194,6 +204,8 @@ function emptyJob(): PersistedJob {
     lastProgressAt: null,
     resumeCount: 0,
     lastResumedAt: null,
+    lastCronCallAt: null,
+    lastCronResumed: null,
     crashCount: 0,
   };
 }
@@ -310,6 +322,8 @@ function toPublicState(job: PersistedJob, nowMs: number): ReencryptJobState {
     lastResumedAt: job.lastResumedAt,
     heartbeatAt: job.heartbeatAt ? new Date(Number(job.heartbeatAt)).toISOString() : null,
     lastProgressAt: job.lastProgressAt,
+    lastCronCallAt: job.lastCronCallAt,
+    lastCronResumed: job.lastCronResumed,
   };
 }
 
@@ -317,7 +331,16 @@ function toPublicState(job: PersistedJob, nowMs: number): ReencryptJobState {
 export async function getReencryptJobState(): Promise<ReencryptJobState> {
   const { job, nowMs } = await readJob();
   if (local && job.status === 'running' && job.ownerId === instanceId) {
-    return toPublicState({ ...local.job, stopRequested: job.stopRequested || local.job.stopRequested, heartbeatAt: job.heartbeatAt }, nowMs);
+    return toPublicState(
+      {
+        ...local.job,
+        stopRequested: job.stopRequested || local.job.stopRequested,
+        heartbeatAt: job.heartbeatAt,
+        lastCronCallAt: job.lastCronCallAt,
+        lastCronResumed: job.lastCronResumed,
+      },
+      nowMs
+    );
   }
   return toPublicState(job, nowMs);
 }
@@ -390,6 +413,8 @@ export async function startReencryptJob(options: {
         total: limit ? Math.min(limit, count) : count,
         ownerId: instanceId,
         heartbeatAt: nowMs,
+        lastCronCallAt: cur.lastCronCallAt,
+        lastCronResumed: cur.lastCronResumed,
       };
       return { next, result: next };
     });
@@ -444,6 +469,14 @@ export async function resumeReencryptJobIfOrphaned(): Promise<boolean> {
  */
 export async function triggerScheduledReencryptResume(): Promise<ReencryptCronSummary> {
   const resumed = await resumeReencryptJobIfOrphaned();
+  await mutateJob((cur, nowMs) => ({
+    next: {
+      ...cur,
+      lastCronCallAt: new Date(nowMs).toISOString(),
+      lastCronResumed: resumed,
+    },
+    result: null,
+  }));
   const state = await getReencryptJobState();
   return toReencryptCronSummary(state, resumed);
 }
@@ -517,6 +550,8 @@ async function releaseLeaseInDb(run: LocalRun): Promise<'released' | 'stopped' |
         heartbeatAt: null,
         resumeCount: cur.resumeCount,
         lastResumedAt: cur.lastResumedAt,
+        lastCronCallAt: cur.lastCronCallAt,
+        lastCronResumed: cur.lastCronResumed,
       };
       return { next, result: next };
     }
@@ -528,6 +563,8 @@ async function releaseLeaseInDb(run: LocalRun): Promise<'released' | 'stopped' |
       heartbeatAt: null,
       resumeCount: cur.resumeCount,
       lastResumedAt: cur.lastResumedAt,
+      lastCronCallAt: cur.lastCronCallAt,
+      lastCronResumed: cur.lastCronResumed,
     };
     return { next, result: 'released' as const };
   });
@@ -636,6 +673,8 @@ async function flush(run: LocalRun): Promise<void> {
           heartbeatAt: nowMs,
           resumeCount: cur.resumeCount,
           lastResumedAt: cur.lastResumedAt,
+          lastCronCallAt: cur.lastCronCallAt,
+          lastCronResumed: cur.lastCronResumed,
         };
         return { next, result: next.stopRequested ? ('stop' as const) : ('ok' as const) };
       });
@@ -678,6 +717,8 @@ async function finish(run: LocalRun, err: unknown) {
           heartbeatAt: null,
           resumeCount: cur.resumeCount,
           lastResumedAt: cur.lastResumedAt,
+          lastCronCallAt: cur.lastCronCallAt,
+          lastCronResumed: cur.lastCronResumed,
         };
         return { next, result: next };
       }
@@ -689,6 +730,8 @@ async function finish(run: LocalRun, err: unknown) {
         heartbeatAt: null,
         resumeCount: cur.resumeCount,
         lastResumedAt: cur.lastResumedAt,
+        lastCronCallAt: cur.lastCronCallAt,
+        lastCronResumed: cur.lastCronResumed,
       };
       return { next, result: 'released' as const };
     });
@@ -720,6 +763,8 @@ async function finish(run: LocalRun, err: unknown) {
         heartbeatAt: null,
         resumeCount: cur.resumeCount,
         lastResumedAt: cur.lastResumedAt,
+        lastCronCallAt: cur.lastCronCallAt,
+        lastCronResumed: cur.lastCronResumed,
         status: giveUp ? 'error' : 'running',
         finishedAt: giveUp ? new Date(nowMs).toISOString() : null,
       };
@@ -738,6 +783,8 @@ async function finish(run: LocalRun, err: unknown) {
       heartbeatAt: null,
       resumeCount: cur.resumeCount,
       lastResumedAt: cur.lastResumedAt,
+      lastCronCallAt: cur.lastCronCallAt,
+      lastCronResumed: cur.lastCronResumed,
     };
     return { next, result: next };
   });

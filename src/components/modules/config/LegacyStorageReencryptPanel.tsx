@@ -37,6 +37,8 @@ interface JobState {
   lastResumedAt: string | null;
   heartbeatAt: string | null;
   lastProgressAt: string | null;
+  lastCronCallAt?: string | null;
+  lastCronResumed?: boolean | null;
   startedAt: string | null;
   finishedAt: string | null;
   startedBy: string | null;
@@ -419,24 +421,46 @@ export default function LegacyStorageReencryptPanel() {
       )}
 
       <details className="rounded-lg border border-slate-200 bg-slate-50/70 px-3 py-2 text-[11px] text-slate-700 dark:border-slate-700 dark:bg-slate-950/40 dark:text-slate-300">
-        <summary className="flex cursor-pointer list-none items-center justify-between gap-2 font-semibold text-slate-800 dark:text-slate-100">
+        <summary className="flex flex-wrap cursor-pointer list-none items-center justify-between gap-2 font-semibold text-slate-800 dark:text-slate-100">
           <span className="inline-flex items-center gap-1.5">
             <Clock className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400" />
             Acionamento agendado (avançar sem ninguém logado)
           </span>
-          {job?.cronTriggerConfigured !== undefined && (
-            <span
-              className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
-                job.cronTriggerConfigured
-                  ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/70 dark:text-emerald-300'
-                  : 'bg-amber-100 text-amber-800 dark:bg-amber-950/70 dark:text-amber-300'
-              }`}
-            >
-              {job.cronTriggerConfigured ? 'Segredo configurado' : 'Segredo pendente'}
-            </span>
-          )}
+          <span className="inline-flex flex-wrap items-center gap-1.5">
+            {job?.lastCronCallAt && (
+              <span className="text-[10px] font-normal text-slate-600 dark:text-slate-300">
+                Última chamada: {formatDateTimeWithRelative(job.lastCronCallAt)}
+                {job.lastCronResumed === true ? ' (retomou)' : job.lastCronResumed === false ? ' (verificou)' : ''}
+              </span>
+            )}
+            {job?.cronTriggerConfigured !== undefined && (
+              <span
+                className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                  job.cronTriggerConfigured
+                    ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/70 dark:text-emerald-300'
+                    : 'bg-amber-100 text-amber-800 dark:bg-amber-950/70 dark:text-amber-300'
+                }`}
+              >
+                {job.cronTriggerConfigured ? 'Segredo configurado' : 'Segredo pendente'}
+              </span>
+            )}
+          </span>
         </summary>
         <div className="mt-2 space-y-2 text-[10px] leading-relaxed text-slate-600 dark:text-slate-300">
+          {job?.lastCronCallAt ? (
+            <p className="rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-[10px] text-slate-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200">
+              <span className="font-semibold">Última chamada agendada:</span>{' '}
+              {formatDateTimeWithRelative(job.lastCronCallAt)} ·{' '}
+              {job.lastCronResumed
+                ? 'retomou o reenvio pausado'
+                : 'verificou o status (nenhuma retomada necessária)'}
+              .
+            </p>
+          ) : job?.cronTriggerConfigured ? (
+            <p className="rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-[10px] text-slate-500 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-400">
+              Nenhuma chamada agendada recebida até o momento.
+            </p>
+          ) : null}
           <p>
             Para concluir grandes volumes em Autoscale sem depender de alguém manter o painel aberto, configure um
             agendamento recorrente (ex.: Replit Scheduled Deployment ou cron HTTP a cada 2 a 5 minutos):

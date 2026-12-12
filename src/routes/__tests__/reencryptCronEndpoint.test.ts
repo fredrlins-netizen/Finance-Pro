@@ -77,7 +77,9 @@ process.env.R2_MIGRATION_MASTER_KEY_V1 = crypto.randomBytes(32).toString('base64
 const { sql } = await import('drizzle-orm');
 const { db, pool } = await import('../../db/index.ts');
 const { registerMigrationRoutes } = await import('../migrationRoutes.ts');
-const { __testing, REENCRYPT_CRON_SECRET_ENV } = await import('../../services/r2LegacyReencryptJob.ts');
+const { __testing, getReencryptJobState, releaseReencryptLeaseOnShutdown, REENCRYPT_CRON_SECRET_ENV } = await import(
+  '../../services/r2LegacyReencryptJob.ts'
+);
 
 const KEY = `r2_legacy_reencrypt_job__cron_test_${process.pid}`;
 const TAG = `tst-cron-${process.pid}`;
@@ -206,6 +208,9 @@ test('rejeita com 401 quando o token está ausente, inválido ou enviado apenas 
     { method: 'POST' }
   );
   assert.equal(queryOnly.status, 401);
+
+  const stateAfterRejected = await getReencryptJobState();
+  assert.equal(stateAfterRejected.lastCronCallAt, null, 'chamadas rejeitadas com 401 não podem gravar lastCronCallAt');
 });
 
 test('informa running=true e waitingResume=false sem interferir quando outra instância mantém o heartbeat', async () => {
@@ -235,6 +240,13 @@ test('informa running=true e waitingResume=false sem interferir quando outra ins
   assert.equal(body.done, false);
   assert.equal(body.processed, 12);
   assert.equal(body.total, 50);
+  assert.equal(typeof body.lastCronCallAt, 'string');
+  assert.equal(Number.isNaN(Date.parse(String(body.lastCronCallAt))), false);
+  assert.equal(body.lastCronResumed, false);
+
+  const persisted = await getReencryptJobState();
+  assert.equal(persisted.lastCronCallAt, body.lastCronCallAt);
+  assert.equal(persisted.lastCronResumed, false);
 });
 
 test('retoma um reenvio órfão via Bearer e depois informa done=true via x-cron-secret ao concluir', async () => {
@@ -284,6 +296,9 @@ test('retoma um reenvio órfão via Bearer e depois informa done=true via x-cron
   assert.equal(triggerBody.running, true);
   assert.equal(triggerBody.waitingResume, false);
   assert.equal(triggerBody.total, 3);
+  assert.equal(typeof triggerBody.lastCronCallAt, 'string');
+  assert.equal(triggerBody.lastCronResumed, true);
+  const firstCronCallAt = String(triggerBody.lastCronCallAt);
 
   await __testing.waitForActiveRun();
 
@@ -303,4 +318,82 @@ test('retoma um reenvio órfão via Bearer e depois informa done=true via x-cron
   assert.equal(afterBody.total, 3);
   assert.equal(afterBody.migrated, 3);
   assert.equal(afterBody.failed, 0);
+  assert.equal(typeof afterBody.lastCronCallAt, 'string');
+  assert.equal(afterBody.lastCronResumed, false);
+  assert.ok(
+    Date.parse(String(afterBody.lastCronCallAt)) >= Date.parse(firstCronCallAt),
+    'segunda chamada agendada deve atualizar lastCronCallAt'
+  );
+
+  const finalState = await getReencryptJobState();
+  assert.equal(finalState.lastCronCallAt, afterBody.lastCronCallAt);
+  assert.equal(finalState.lastCronResumed, false);
+});
+
+test('releaseReencryptLeaseOnShutdown preserva lastCronCallAt e lastCronResumed gravados pela chamada agendada', async () => {
+  process.env[REENCRYPT_CRON_SECRET_ENV] = TEST_SECRET;
+  const { unitId } = await createTestUnitWithDocs('shutdown-preserves-cron', [8_000, 9_000]);
+
+  // Começa com lastCronCallAt=null e status=running órfão (sem dono)
+  await setJob({
+    status: 'running',
+    stopRequested: false,
+    startedAt: new Date().toISOString(),
+    finishedAt: null,
+    startedBy: 'Admin Teste',
+    actorId: 0,
+    unitId,
+    schemes: ['r2-s3'],
+    limit: null,
+    concurrency: 1,
+    sourceIndex: 0,
+    cursor: 0,
+    total: 2,
+    processed: 0,
+    migrated: 0,
+    failed: 0,
+    oldObjectsDeleted: 0,
+    oldObjectsKept: 0,
+    bytes: 0,
+    recentErrors: [],
+    lastError: null,
+    ownerId: null,
+    heartbeatAt: null,
+    lastProgressAt: null,
+    resumeCount: 0,
+    lastResumedAt: null,
+    lastCronCallAt: null,
+    lastCronResumed: null,
+    crashCount: 0,
+  });
+
+  __testing.setInstanceId('instancia-cron-shutdown');
+
+  // Dispara retomada via cron: grava lastCronCallAt e lastCronResumed=true no banco após lançar o worker em memória
+  const triggerRes = await fetch(`${baseUrl}/api/migration/legacy-storage/reencrypt/cron`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${TEST_SECRET}` },
+  });
+  assert.equal(triggerRes.status, 200);
+  const triggerBody = (await triggerRes.json()) as Record<string, unknown>;
+  assert.equal(triggerBody.resumed, true);
+  assert.equal(typeof triggerBody.lastCronCallAt, 'string');
+  assert.equal(triggerBody.lastCronResumed, true);
+  const recordedCronCallAt = String(triggerBody.lastCronCallAt);
+
+  // Simula SIGTERM imediato (graceMs curto): libera a concessão (releaseLeaseInDb / finish shuttingDown)
+  await releaseReencryptLeaseOnShutdown(25);
+  await __testing.waitForActiveRun();
+
+  const stateAfterShutdown = await getReencryptJobState();
+  assert.equal(
+    stateAfterShutdown.lastCronCallAt,
+    recordedCronCallAt,
+    'releaseReencryptLeaseOnShutdown não pode apagar nem retroceder lastCronCallAt'
+  );
+  assert.equal(
+    stateAfterShutdown.lastCronResumed,
+    true,
+    'releaseReencryptLeaseOnShutdown deve preservar lastCronResumed'
+  );
 });
