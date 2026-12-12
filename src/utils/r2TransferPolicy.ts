@@ -2,11 +2,7 @@ export const R2_PART_BYTES = 8 * 1024 * 1024;
 export const R2_MAX_PARTS = 10_000;
 export const R2_MAX_TRANSFER_FILE_BYTES = R2_PART_BYTES * R2_MAX_PARTS;
 
-export function migrationObjectKey(hash: string): string {
-  if (!/^[a-f0-9]{64}$/i.test(hash)) throw new Error('SHA-256 inválido.');
-  const clean = hash.toLowerCase();
-  return `bucketdainvicta/objects/${clean.slice(0, 2)}/${clean}.bin`;
-}
+export { migrationObjectKey } from '../services/r2MigrationSecurity.ts';
 
 export function validateTransferSize(size: number): void {
   if (!Number.isSafeInteger(size) || size < 0 || size > R2_MAX_TRANSFER_FILE_BYTES) {

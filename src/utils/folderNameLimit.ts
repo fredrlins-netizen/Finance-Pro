@@ -1,9 +1,9 @@
-/** Nomes de pasta acima deste limite (260) são encurtados antes da cópia para o R2. */
-export const MAX_FOLDER_NAME_CHARS = 260;
-export const SHORTENED_FOLDER_NAME_CHARS = 258;
+/** Cada segmento de pasta/arquivo enviado ao R2 fica limitado a 250 caracteres. */
+export const MAX_FOLDER_NAME_CHARS = 250;
+export const SHORTENED_FOLDER_NAME_CHARS = 250;
 
 /**
- * Encurta um nome de pasta com mais de 260 caracteres para 258,
+ * Encurta um nome de pasta com mais de 250 caracteres para 250,
  * cortando da direita para a esquerda (preserva o início, onde ficam códigos de unidade/contrato).
  */
 export function limitFolderName(name: string): string {

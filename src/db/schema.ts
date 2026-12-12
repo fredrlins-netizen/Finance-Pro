@@ -371,6 +371,9 @@ export const documentObjects = pgTable('document_objects', {
   integrativeCode: text('integrative_code'),
   relativeSubpath: text('relative_subpath').notNull().default(''),
   legacySourcePath: text('legacy_source_path').notNull().default(''),
+  folderNodeId: text('folder_node_id'),
+  sourceMtimeMs: bigint('source_mtime_ms', { mode: 'number' }),
+  encryptionKeyVersion: integer('encryption_key_version').notNull().default(0),
   versionNumber: integer('version_number').notNull().default(1),
   previousSha256: text('previous_sha256').notNull().default(''),
   lastSyncedAt: timestamp('last_synced_at'),
@@ -381,11 +384,22 @@ export const documentObjects = pgTable('document_objects', {
   createdAt: timestamp('created_at').defaultNow().notNull(),
 });
 
+export const documentFolderNodes = pgTable('document_folder_nodes', {
+  id: text('id').primaryKey(),
+  unitId: integer('unit_id').references(() => units.id, { onDelete: 'cascade' }).notNull(),
+  parentFolderId: text('parent_folder_id'),
+  folderName: text('folder_name').notNull(),
+  normalizedName: text('normalized_name').notNull(),
+  folderPath: text('folder_path').notNull(),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+});
+
 export const folderPermissionRules = pgTable('folder_permission_rules', {
   id: serial('id').primaryKey(),
   unitId: integer('unit_id').references(() => units.id, { onDelete: 'cascade' }).notNull(),
   scope: text('scope').notNull().default('all'), // 'unit' | 'client' | 'all'
   folderPrefix: text('folder_prefix').notNull().default(''), // e.g. 'ADMINISTRAÇÃO' or '' for whole unit
+  folderNodeId: text('folder_node_id'),
   targetType: text('target_type').notNull(), // 'group' | 'user'
   targetId: integer('target_id').notNull(),
   canView: text('can_view').notNull().default('inherit'), // 'inherit' | 'allow' | 'deny'
@@ -1749,6 +1763,9 @@ export const vaultMigrationItems = pgTable('vault_migration_items', {
   relativeSubpath: text('relative_subpath').notNull(),
   fileName: text('file_name').notNull(),
   legacySourcePath: text('legacy_source_path').notNull().default(''),
+  folderNodeId: text('folder_node_id'),
+  sourceMtimeMs: bigint('source_mtime_ms', { mode: 'number' }),
+  encryptionKeyVersion: integer('encryption_key_version').notNull().default(0),
   mimeType: text('mime_type').notNull().default('application/octet-stream'),
   sizeBytes: bigint('size_bytes', { mode: 'number' }).notNull().default(0),
   sha256Hash: text('sha256_hash').notNull().default(''),
@@ -1759,6 +1776,21 @@ export const vaultMigrationItems = pgTable('vault_migration_items', {
   integrativeCode: text('integrative_code').notNull().default(''),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+});
+
+export const vaultMigrationItemLogs = pgTable('vault_migration_item_logs', {
+  id: serial('id').primaryKey(),
+  batchId: integer('batch_id').references(() => vaultMigrationBatches.id, { onDelete: 'cascade' }).notNull(),
+  migrationItemId: integer('migration_item_id').references(() => vaultMigrationItems.id, { onDelete: 'set null' }),
+  unitId: integer('unit_id').references(() => units.id, { onDelete: 'set null' }),
+  sourcePath: text('source_path').notNull().default(''),
+  unitName: text('unit_name').notNull().default(''),
+  folderPath: text('folder_path').notNull().default(''),
+  fileName: text('file_name').notNull().default(''),
+  status: text('status').notNull(),
+  attempt: integer('attempt').notNull().default(1),
+  reason: text('reason').notNull().default(''),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 });
 
 // =============================================================================

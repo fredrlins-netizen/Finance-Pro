@@ -221,6 +221,20 @@ async function waitForRetry(ms: number, signal: AbortSignal) {
   });
 }
 
+async function encryptR2Part(
+  plain: ArrayBuffer,
+  encodedFileKey: string,
+  partNumber: number
+): Promise<Uint8Array> {
+  const keyBytes = Uint8Array.from(atob(encodedFileKey), (ch) => ch.charCodeAt(0));
+  const aesKey = await crypto.subtle.importKey('raw', keyBytes, { name: 'AES-GCM' }, false, ['encrypt']);
+  const hmacKey = await crypto.subtle.importKey('raw', keyBytes, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const label = new TextEncoder().encode(`r2-migration-part-v1:${partNumber}`);
+  const digest = new Uint8Array(await crypto.subtle.sign('HMAC', hmacKey, label));
+  const iv = digest.slice(0, 12);
+  return new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv, tagLength: 128 }, aesKey, plain));
+}
+
 export async function transferBrowserR2File(params: {
   file: File; hash: string; batchId: number; itemId: number; signal: AbortSignal;
 }) {
@@ -234,10 +248,12 @@ export async function transferBrowserR2File(params: {
     });
     const session = await api<{
       complete: boolean; uploadId?: string; objectKey: string; storageUri: string;
+      encryptionKey?: string; encryptionKeyVersion?: number;
       parts: Array<{ partNumber: number; etag: string; size: number }>;
     }>(`/items/${itemId}/upload-session`, { uploadId: saved?.itemId === itemId ? saved.uploadId : undefined });
     await checkpoint(db, key, { itemId, uploadId: session.uploadId });
     if (!session.complete) {
+      if (!session.encryptionKey) throw new Error('Chave temporária de criptografia não recebida do servidor.');
       const total = Math.max(1, Math.ceil(file.size / PART_BYTES));
       const remote = new Map((session.parts || []).map((p) => [p.partNumber, p]));
       const parts: Array<{ partNumber: number; etag: string }> = [];
@@ -246,9 +262,11 @@ export async function transferBrowserR2File(params: {
       let nextPart = 1;
       const sendPart = async (p: number) => {
         signal.throwIfAborted();
-        const bytes = file.slice((p - 1) * PART_BYTES, p * PART_BYTES);
+        const plain = file.slice((p - 1) * PART_BYTES, p * PART_BYTES);
+        const expectedCipherSize = plain.size + 16;
         const previous = remote.get(p);
-        if (previous?.size === bytes.size && previous.etag) { parts.push({ partNumber: p, etag: previous.etag }); return; }
+        if (previous?.size === expectedCipherSize && previous.etag) { parts.push({ partNumber: p, etag: previous.etag }); return; }
+        const bytes = await encryptR2Part(await plain.arrayBuffer(), session.encryptionKey, p);
         let etag = '';
         if (!useProxy) {
           try {
