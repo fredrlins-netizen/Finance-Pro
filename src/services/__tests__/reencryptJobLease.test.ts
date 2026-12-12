@@ -17,7 +17,9 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import http from 'node:http';
+import path from 'node:path';
 import type { AddressInfo } from 'node:net';
 import express from 'express';
 
@@ -112,7 +114,7 @@ const { db, pool } = await import('../../db/index.ts');
 const { users } = await import('../../db/schema.ts');
 const { signCorporateToken } = await import('../../middleware/auth.ts');
 const { registerMigrationRoutes } = await import('../../routes/migrationRoutes.ts');
-const { getBucketObjectBuffer } = await import('../bucketStorage.ts');
+const { getBucketObjectBuffer, putBucketObject } = await import('../bucketStorage.ts');
 const { migrationObjectKey } = await import('../r2MigrationSecurity.ts');
 const { LEGACY_SOURCES } = await import('../r2LegacyReencrypt.ts');
 const {
@@ -1654,5 +1656,219 @@ test('POST /api/migration/legacy-storage/reencrypt/resume exige perfil administr
   } finally {
     await new Promise<void>((resolve) => apiServer.close(() => resolve()));
     __testing.resetInstanceId();
+  }
+});
+
+test('retomada com schemes [r2-s3, bucket] preserva arquivos locais em vault_storage, conta só r2-s3 em oldObjectsDeleted e migra tudo para r2-enc-v1://', async () => {
+  r2Log.length = 0;
+  const code = `${TAG}-e2e-mixed-resume`;
+  let unitId = 0;
+  const localFilesToCleanup: string[] = [];
+
+  interface MixedDoc {
+    id: number;
+    name: string;
+    scheme: 'r2-s3' | 'bucket';
+    plain: Buffer;
+    sha256: string;
+    legacyUri: string;
+    legacyPath: string | null;
+    localFilePath: string | null;
+    encryptedPath: string;
+  }
+
+  const docs: MixedDoc[] = [];
+
+  const createLocalBucketObject = async (name: string, plain: Buffer) => {
+    const savedEndpoint = process.env.R2_ENDPOINT;
+    delete process.env.R2_ENDPOINT;
+    try {
+      const stored = await putBucketObject(plain, {
+        folderPath: `bucketdainvicta/U0/TESTE/${code}`,
+        mimeType: 'application/pdf',
+        originalName: name,
+      });
+      assert.ok(stored.storageUri.startsWith('bucket://'), `Esperado bucket://, veio ${stored.storageUri}`);
+      const localFilePath = path.resolve(
+        process.cwd(),
+        'vault_storage',
+        'bucketdainvicta',
+        'objects',
+        stored.sha256Hash.slice(0, 2),
+        `${stored.sha256Hash}.enc`
+      );
+      assert.equal(fs.existsSync(localFilePath), true, `Arquivo local deveria existir em ${localFilePath}`);
+      localFilesToCleanup.push(localFilePath);
+      return { sha256: stored.sha256Hash, legacyUri: stored.storageUri, localFilePath };
+    } finally {
+      process.env.R2_ENDPOINT = savedEndpoint;
+    }
+  };
+
+  const heldResponses: http.ServerResponse[] = [];
+  try {
+    // Pré-cria os 2 arquivos locais (bucket://) antes da transação no banco.
+    const plain1 = crypto.randomBytes(10_500);
+    const plain2 = crypto.randomBytes(12_300);
+    const plain3 = crypto.randomBytes(14_100);
+    const plain4 = crypto.randomBytes(9_800);
+    const expectedTotalBytes = plain1.length + plain2.length + plain3.length + plain4.length;
+
+    const local2 = await createLocalBucketObject('mix-2-local.pdf', plain2);
+    const local4 = await createLocalBucketObject('mix-4-local.pdf', plain4);
+
+    await quiet(async (tx) => {
+      const u = await tx.execute(sql`
+        INSERT INTO units (code, name, city, state)
+        VALUES (${code}, ${code}, 'Teste', 'SP')
+        RETURNING id`);
+      unitId = Number((u.rows[0] as { id: number }).id);
+      createdUnitIds.push(unitId);
+
+      const insertRow = async (
+        name: string,
+        scheme: 'r2-s3' | 'bucket',
+        plain: Buffer,
+        hash: string,
+        legacyUri: string,
+        legacyPath: string | null,
+        localFilePath: string | null
+      ) => {
+        const ins = await tx.execute(sql`
+          INSERT INTO document_objects
+            (scope, folder_path, file_name, doc_category, mime_type, size_bytes, sha256_hash, storage_uri, unit_id)
+          VALUES
+            ('unit', '/teste', ${name}, 'arquivo_unidade', 'application/pdf', ${plain.length}, ${hash}, ${legacyUri}, ${unitId})
+          RETURNING id`);
+        const id = Number((ins.rows[0] as { id: number }).id);
+        docs.push({
+          id,
+          name,
+          scheme,
+          plain,
+          sha256: hash,
+          legacyUri,
+          legacyPath,
+          localFilePath,
+          encryptedPath: `/${BUCKET}/${migrationObjectKey(hash)}`,
+        });
+      };
+
+      const hash1 = sha(plain1);
+      const legacyPath1 = `/${BUCKET}/legado/${code}/mix-1-r2.pdf`;
+      objects.set(legacyPath1, plain1);
+      await insertRow('mix-1-r2.pdf', 'r2-s3', plain1, hash1, `r2-s3://${BUCKET}/legado/${code}/mix-1-r2.pdf`, legacyPath1, null);
+
+      await insertRow('mix-2-local.pdf', 'bucket', plain2, local2.sha256, local2.legacyUri, null, local2.localFilePath);
+
+      const hash3 = sha(plain3);
+      const legacyPath3 = `/${BUCKET}/legado/${code}/mix-3-r2.pdf`;
+      objects.set(legacyPath3, plain3);
+      await insertRow('mix-3-r2.pdf', 'r2-s3', plain3, hash3, `r2-s3://${BUCKET}/legado/${code}/mix-3-r2.pdf`, legacyPath3, null);
+
+      await insertRow('mix-4-local.pdf', 'bucket', plain4, local4.sha256, local4.legacyUri, null, local4.localFilePath);
+    });
+
+    const [d1, d2, d3, d4] = docs;
+
+    await setJob({ status: 'idle', ownerId: null, heartbeatAt: null, stopRequested: false });
+    __testing.setInstanceId('instancia-MIX-A');
+
+    // Concorrência 1: d1 (r2-s3) e d2 (bucket) concluem; d3 (r2-s3) fica retido no GET legado simulando queda antes de d3/d4.
+    let d3HeldAtLegacyGet = false;
+    r2Interceptor = (req, res, reqPath) => {
+      if (req.method === 'GET' && reqPath === d3.legacyPath) {
+        d3HeldAtLegacyGet = true;
+        heldResponses.push(res);
+        return true;
+      }
+      return false;
+    };
+
+    const started = await startReencryptJob({
+      unitId,
+      schemes: ['r2-s3', 'bucket'],
+      concurrency: 1,
+      actor: { id: 0, name: 'Teste Misto' },
+    });
+    assert.equal(started.total, 4);
+
+    await waitFor(
+      async () => {
+        const s = await getReencryptJobState();
+        return d3HeldAtLegacyGet && s.processed === 2 && s.migrated === 2 && s.oldObjectsDeleted === 1;
+      },
+      10_000,
+      'd1 (r2-s3) e d2 (bucket) concluírem e worker estacionar em d3'
+    );
+
+    await __testing.flushActiveRun();
+
+    // Verifica preservação do arquivo local d2 antes mesmo da retomada
+    assert.equal(fs.existsSync(d2.localFilePath!), true, 'd2 (bucket://) deve continuar no disco local');
+    assert.equal(objects.has(d1.legacyPath!), false, 'd1 (r2-s3://) já deve ter sido removido do R2');
+
+    // Simula queda abrupta da instância A
+    const dying = __testing.killActiveRun();
+    r2Interceptor = null;
+    for (const res of heldResponses.splice(0)) res.destroy();
+    await dying;
+
+    // Envelhece heartbeat e retoma pela instância B
+    const { nowMs } = await __testing.readJob();
+    await setJob({ heartbeatAt: nowMs - __testing.LEASE_MS - 1000 });
+    __testing.setInstanceId('instancia-MIX-B');
+
+    assert.equal(await resumeReencryptJobIfOrphaned(), true);
+    await __testing.waitForActiveRun();
+
+    const finalState = await getReencryptJobState();
+    assert.equal(finalState.status, 'finished', JSON.stringify(finalState));
+    assert.equal(finalState.running, false);
+    assert.equal(finalState.resumeCount, 1);
+    assert.equal(finalState.total, 4);
+    assert.equal(finalState.processed, 4);
+    assert.equal(finalState.migrated, 4);
+    assert.equal(finalState.failed, 0);
+    assert.equal(
+      finalState.oldObjectsDeleted,
+      2,
+      'oldObjectsDeleted deve contabilizar apenas os 2 objetos r2-s3:// removidos (nunca bucket://)'
+    );
+    assert.equal(finalState.oldObjectsKept, 0);
+    assert.equal(finalState.bytes, expectedTotalBytes);
+
+    // Todos os 4 registros terminam em r2-enc-v1://, íntegros byte a byte
+    const rows = (
+      await db.execute(sql`
+        SELECT id, storage_uri, encryption_key_version
+          FROM document_objects
+         WHERE unit_id = ${unitId}
+         ORDER BY id`)
+    ).rows as Array<{ id: number; storage_uri: string; encryption_key_version: number }>;
+    assert.equal(rows.length, 4);
+
+    for (let i = 0; i < docs.length; i++) {
+      const doc = docs[i];
+      const row = rows[i];
+      assert.equal(row.id, doc.id);
+      assert.ok(row.storage_uri.startsWith('r2-enc-v1://'), `${doc.name}: ${row.storage_uri}`);
+      assert.equal(row.encryption_key_version, 1);
+      const decrypted = await getBucketObjectBuffer(doc.sha256, row.storage_uri);
+      assert.ok(decrypted && decrypted.equals(doc.plain), `conteúdo descriptografado diverge para ${doc.name}`);
+    }
+
+    // Objetos r2-s3:// antigos removidos do R2; arquivos locais bucket:// intactos em vault_storage
+    assert.equal(objects.has(d1.legacyPath!), false);
+    assert.equal(objects.has(d3.legacyPath!), false);
+    assert.equal(fs.existsSync(d2.localFilePath!), true, 'd2 (bucket://) deve permanecer intacto em vault_storage');
+    assert.equal(fs.existsSync(d4.localFilePath!), true, 'd4 (bucket://) deve permanecer intacto em vault_storage');
+  } finally {
+    r2Interceptor = null;
+    for (const res of heldResponses.splice(0)) res.destroy();
+    __testing.resetInstanceId();
+    for (const f of localFilesToCleanup) {
+      fs.rmSync(f, { force: true });
+    }
   }
 });
