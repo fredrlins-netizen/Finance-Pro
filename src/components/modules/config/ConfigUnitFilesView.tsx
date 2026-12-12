@@ -90,6 +90,21 @@ const DEFAULT_EMPTY_PERMS: DocumentActionPermissionSet = {
   delete: false,
 };
 
+export function defaultPermissionScopeForNode(
+  node: Pick<FolderTreeNode, 'nodeKind' | 'path'> | null | undefined
+): 'unit' | 'client' | 'all' {
+  if (!node || node.nodeKind === 'unit') return 'all';
+  if (
+    node.nodeKind === 'branch_clients' ||
+    node.nodeKind === 'client' ||
+    node.nodeKind === 'admission' ||
+    node.path.includes('/CLIENTES')
+  ) {
+    return 'client';
+  }
+  return 'unit';
+}
+
 export const ConfigUnitFilesView: React.FC<ConfigUnitFilesViewProps> = ({
   currentUser,
   units: fallbackUnits,
@@ -584,10 +599,9 @@ export const ConfigUnitFilesView: React.FC<ConfigUnitFilesViewProps> = ({
                   const defaultUid =
                     selectedNode?.unitId ||
                     (selectedUnitId > 0 ? selectedUnitId : currentUser.defaultUnitId || fallbackUnits[0]?.id || 1);
-                  const isClientBranch = Boolean(selectedNode?.path.includes('/CLIENTES'));
                   setPermUnitId(defaultUid);
                   setRulePrefix(selectedNode?.rawFolderPrefix || '');
-                  if (isClientBranch) setRuleScope('client');
+                  setRuleScope(defaultPermissionScopeForNode(selectedNode));
                   setRuleEditId(null);
                   setPermModalOpen(true);
                   loadFolderRules(defaultUid);
@@ -1427,7 +1441,11 @@ export const ConfigUnitFilesView: React.FC<ConfigUnitFilesViewProps> = ({
                 {ruleEditId && (
                   <button
                     type="button"
-                    onClick={() => setRuleEditId(null)}
+                    onClick={() => {
+                      setRuleEditId(null);
+                      setRulePrefix(selectedNode?.rawFolderPrefix || '');
+                      setRuleScope(defaultPermissionScopeForNode(selectedNode));
+                    }}
                     className="rounded-lg border border-slate-200 dark:border-slate-700 px-3 py-1.5 font-semibold text-slate-700 dark:text-slate-200"
                   >
                     Limpar Seleção
