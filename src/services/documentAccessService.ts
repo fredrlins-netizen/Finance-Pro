@@ -8,6 +8,7 @@ import {
   type PermissionTriState,
 } from '../db/schema.ts';
 import type { AuthRequest } from '../middleware/auth.ts';
+import { folderKeyMatchesPrefix, folderPrefixDepth } from '../utils/folderPermissionPath.ts';
 
 export type DocActionKey = 'view' | 'print' | 'download' | 'edit' | 'delete';
 export type FolderRuleRow = typeof folderPermissionRules.$inferSelect;
@@ -52,12 +53,13 @@ export function normalizeFolderPath(raw: string | null | undefined): string {
     .trim();
 }
 
+/**
+ * Compara pasta do documento com o prefixo da regra usando a mesma forma canônica do
+ * folder_node_id da migração R2 (nomes > 250 reduzidos, NFC, minúsculas). Assim uma regra
+ * salva com o nome original continua valendo para os arquivos migrados com nome reduzido.
+ */
 export function folderMatchesPrefix(docFolderRaw: string, rulePrefixRaw: string): boolean {
-  const prefix = normalizeFolderPath(rulePrefixRaw).toLowerCase();
-  if (!prefix) return true; // regra aplicada à unidade inteira
-  const docFolder = normalizeFolderPath(docFolderRaw).toLowerCase();
-  if (!docFolder) return false;
-  return docFolder === prefix || docFolder.startsWith(`${prefix}/`);
+  return folderKeyMatchesPrefix(docFolderRaw, rulePrefixRaw);
 }
 
 function applyTriState(current: boolean, tri: string | PermissionTriState | undefined): boolean {
@@ -166,9 +168,9 @@ export function evaluateScopePermissions(params: {
       return folderMatchesPrefix(folderPath, r.folderPrefix);
     })
     .sort((a, b) => {
-      const lenA = normalizeFolderPath(a.folderPrefix).length;
-      const lenB = normalizeFolderPath(b.folderPrefix).length;
-      if (lenA !== lenB) return lenA - lenB; // menor prefixo primeiro, mais específico sobrescreve
+      const depthA = folderPrefixDepth(a.folderPrefix);
+      const depthB = folderPrefixDepth(b.folderPrefix);
+      if (depthA !== depthB) return depthA - depthB; // pasta-pai primeiro, subpasta mais específica sobrescreve
       const rankA = a.targetType === 'group' ? 0 : 1;
       const rankB = b.targetType === 'group' ? 0 : 1;
       return rankA - rankB; // regra do usuário sobrescreve regra do grupo no mesmo nível

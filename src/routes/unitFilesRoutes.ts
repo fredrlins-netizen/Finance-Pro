@@ -1,4 +1,5 @@
 import { folderNodeId } from '../services/r2MigrationSecurity.ts';
+import { migratedFolderPath } from '../utils/folderPermissionPath.ts';
 import type { Express, RequestHandler } from 'express';
 import { and, desc, eq, isNull } from 'drizzle-orm';
 import { db } from '../db/index.ts';
@@ -198,7 +199,30 @@ function resolveDocTreePlacement(params: {
   };
 }
 
+/**
+ * Recalcula o folder_node_id das regras de pasta já salvas (inclusive as criadas antes da migração R2
+ * ou antes da redução de nomes > 250), para que batam com o folder_node_id dos arquivos migrados.
+ */
+export async function reconcileFolderRuleNodeIds(): Promise<number> {
+  if (!process.env.R2_MIGRATION_MASTER_KEY_V1) return 0;
+  const rules = await db
+    .select({ id: folderPermissionRules.id, unitId: folderPermissionRules.unitId, folderPrefix: folderPermissionRules.folderPrefix, folderNodeId: folderPermissionRules.folderNodeId })
+    .from(folderPermissionRules);
+  let fixed = 0;
+  for (const rule of rules) {
+    const prefix = normalizeFolderPath(rule.folderPrefix);
+    const expected = prefix ? folderNodeId(rule.unitId, migratedFolderPath(prefix)) : null;
+    if (rule.folderNodeId === expected) continue;
+    await db.update(folderPermissionRules).set({ folderNodeId: expected }).where(eq(folderPermissionRules.id, rule.id));
+    fixed++;
+  }
+  return fixed;
+}
+
 export function registerUnitFilesRoutes(app: Express, deps: UnitFilesDeps) {
+  reconcileFolderRuleNodeIds()
+    .then((n) => { if (n) console.log(`[folder-permissions] ${n} regra(s) com vínculo de pasta atualizado.`); })
+    .catch((err) => console.error('[folder-permissions] Falha ao atualizar vínculo das regras de pasta:', err instanceof Error ? err.message : err));
   // ---------------------------------------------------------------------------
   // 1. ÁRVORE DE PASTAS POR UNIDADE (Unidades -> Clientes & Pastas da Unidade)
   // ---------------------------------------------------------------------------
@@ -842,8 +866,9 @@ export function registerUnitFilesRoutes(app: Express, deps: UnitFilesDeps) {
         unitId,
         scope,
         folderPrefix,
-        // Vínculo opaco (HMAC) com a pasta registrada pela migração R2; regra continua avaliada pelo prefixo.
-        folderNodeId: folderPrefix && process.env.R2_MIGRATION_MASTER_KEY_V1 ? folderNodeId(unitId, folderPrefix) : null,
+        // Vínculo opaco (HMAC) com a pasta registrada pela migração R2, calculado sobre o caminho como a
+        // migração o grava (nomes > 250 reduzidos). A regra continua avaliada pelo prefixo canônico.
+        folderNodeId: folderPrefix && process.env.R2_MIGRATION_MASTER_KEY_V1 ? folderNodeId(unitId, migratedFolderPath(folderPrefix)) : null,
         targetType,
         targetId,
         canView: normalizeTriState(body.canView),

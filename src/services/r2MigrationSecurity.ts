@@ -76,3 +76,17 @@ export function folderNodeIdsForPath(unitId: number, folderPath: string): string
   for (let i = 1; i <= segments.length; i++) ids.push(folderNodeId(unitId, segments.slice(0, i).join('/')));
   return ids;
 }
+
+/** Cadeia de pastas (raiz → pasta final) com IDs HMAC opacos, como gravada em document_folder_nodes. */
+export function folderNodeChain(unitId: number, folderPath: string): Array<{ id: string; parentId: string | null; name: string; path: string }> {
+  const segments = String(folderPath || '').replace(/\\/g, '/').split('/').map((s) => s.trim()).filter(Boolean);
+  const chain: Array<{ id: string; parentId: string | null; name: string; path: string }> = [];
+  let parentId: string | null = null;
+  for (let i = 0; i < segments.length; i++) {
+    const path = segments.slice(0, i + 1).join('/');
+    const id = folderNodeId(unitId, path);
+    chain.push({ id, parentId, name: segments[i], path });
+    parentId = id;
+  }
+  return chain;
+}

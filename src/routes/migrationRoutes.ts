@@ -19,9 +19,10 @@ import {
 import { type AuthRequest, requireAdmin, requireAuth } from '../middleware/auth.ts';
 import { parsePositiveIntId, sanitizeErrorMessage } from '../utils/validation.ts';
 import { limitFileName, limitFolderName, limitFolderSegments, versionedFileName } from '../utils/folderNameLimit.ts';
+import { permissionFolderOf } from '../utils/folderPermissionPath.ts';
 import {
   deriveR2MigrationFileKey,
-  folderNodeId,
+  folderNodeChain,
   R2_MIGRATION_KEY_VERSION,
   r2MigrationCipherSize,
 } from '../services/r2MigrationSecurity.ts';
@@ -370,33 +371,17 @@ export function registerMigrationRoutes(
     }
   });
 
-  /** Pasta de permissão do documento: caminho na unidade ou subpasta dentro da admissão. */
-  function permissionFolderOf(doc: { unitFolderPath?: string | null; relativeSubpath?: string | null; admissionId?: number | null }) {
-    const unitFolder = normalizeFolderPath(doc.unitFolderPath || '');
-    if (unitFolder) return unitFolder;
-    const rel = normalizeFolderPath(doc.relativeSubpath || '');
-    const dir = rel.includes('/') ? rel.slice(0, rel.lastIndexOf('/')) : '';
-    return doc.admissionId ? normalizeFolderPath(`ADM-${doc.admissionId}/${dir}`) : dir;
-  }
-
   /** Registra a cadeia de pastas (com IDs HMAC opacos) e devolve o ID da pasta final. */
   async function ensureFolderNodes(unitId: number, folderPath: string): Promise<string | null> {
-    const segments = normalizeFolderPath(folderPath).split('/').filter(Boolean);
-    if (!segments.length || !unitId) return null;
-    let parent: string | null = null;
-    const rows: Array<typeof documentFolderNodes.$inferInsert> = [];
-    for (let i = 0; i < segments.length; i++) {
-      const path = segments.slice(0, i + 1).join('/');
-      const id = folderNodeId(unitId, path);
-      rows.push({
-        id, unitId, parentFolderId: parent, folderName: segments[i],
-        normalizedName: segments[i].normalize('NFD').replace(/\p{M}/gu, '').toLocaleLowerCase('pt-BR'),
-        folderPath: path,
-      });
-      parent = id;
-    }
+    const chain = unitId ? folderNodeChain(unitId, normalizeFolderPath(folderPath)) : [];
+    if (!chain.length) return null;
+    const rows: Array<typeof documentFolderNodes.$inferInsert> = chain.map((n) => ({
+      id: n.id, unitId, parentFolderId: n.parentId, folderName: n.name,
+      normalizedName: n.name.normalize('NFD').replace(/\p{M}/gu, '').toLocaleLowerCase('pt-BR'),
+      folderPath: n.path,
+    }));
     await db.insert(documentFolderNodes).values(rows).onConflictDoNothing();
-    return parent;
+    return chain[chain.length - 1].id;
   }
 
   async function writeMigrationLog(entry: {
