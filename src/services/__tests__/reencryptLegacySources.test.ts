@@ -16,6 +16,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import type { AddressInfo } from 'node:net';
+import express from 'express';
 
 // ---------------------------------------------------------------------------
 // R2 simulado em memória: HEAD/GET (com Range)/PUT/DELETE.
@@ -88,6 +89,8 @@ const {
   reencryptLegacyObject,
 } = await import('../r2LegacyReencrypt.ts');
 const { __testing, startReencryptJob, getReencryptJobState } = await import('../r2LegacyReencryptJob.ts');
+const { signCorporateToken } = await import('../../middleware/auth.ts');
+const { registerCollectionTasksRoutes } = await import('../../routes/collectionTasksRoutes.ts');
 
 const sha = (b: Buffer) => crypto.createHash('sha256').update(b).digest('hex');
 const KEY = `r2_legacy_reencrypt_job__sources_${process.pid}`;
@@ -767,4 +770,119 @@ test('sem coluna sha256_hash disponível, anexo de tarefa sem cliente não é so
   assert.ok(String(migrated.uri).startsWith('r2-enc-v1://'), String(migrated.uri));
   assert.equal(migrated.sha, guarded.sha256);
   assert.deepEqual(await getBucketObjectBuffer(String(migrated.sha), String(migrated.uri)), guarded.plain);
+});
+
+test('endpoint GET /api/collection/coordinator/tasks/:id/attachments/:attId/file abre anexos r2-s3:// e bucket:// após reenvio para r2-enc-v1:// (inclusive sem document_object_id e com sha256_hash vazio antes)', async () => {
+  const cfg = await getActiveR2ConfigForMigration();
+  assert.ok(cfg, 'R2 simulado deveria estar ativo');
+
+  // Garante que o usuário de teste tem acesso autenticado ao módulo de cobrança/tarefas e à unidade.
+  await quiet(async (tx) => {
+    await tx.execute(sql`
+      UPDATE users
+         SET role = 'admin',
+             active = true,
+             suspended = false,
+             session_version = 1,
+             default_unit_id = ${unitId},
+             allowed_unit_ids = ${JSON.stringify([unitId])}::jsonb
+       WHERE id = ${ids.user}`);
+  });
+
+  const token = signCorporateToken({
+    userId: ids.user,
+    uid: TAG,
+    email: `${TAG}@teste.local`,
+    role: 'admin',
+    sessionVersion: 1,
+  });
+
+  // Prepara um anexo r2-s3:// sem document_object_id e com sha256_hash vazio antes do reenvio
+  // (mime não-inline para conferir também Content-Disposition: attachment).
+  const r2NoShaBin = legacy('relatorio_sem_hash.bin', crypto.randomBytes(9_200));
+  let attR2NoShaId = 0;
+  await quiet(async (tx) => {
+    attR2NoShaId = Number(((await tx.execute(sql`
+      INSERT INTO coordinator_task_attachments (task_id, document_object_id, source, file_name, mime_type, size_bytes, sha256_hash, external_url)
+      VALUES (${ids.clientlessTask}, NULL, 'local_bucket', 'relatorio_sem_hash.bin', 'application/octet-stream', ${r2NoShaBin.plain.length}, '', ${r2NoShaBin.uri})
+      RETURNING id`)).rows[0] as { id: number }).id);
+  });
+
+  // Reenvia para r2-enc-v1:// — repointReferences preenche sha256_hash e atualiza external_url.
+  const reencRes = await reencryptLegacyObject(cfg, {
+    sha256Hash: r2NoShaBin.sha256,
+    storageUri: r2NoShaBin.uri,
+    sizeBytes: r2NoShaBin.plain.length,
+  });
+  assert.equal(reencRes.status, 'migrated');
+  assert.equal(reencRes.recordsUpdated, 1);
+  assert.equal(reencRes.oldObjectDeleted, true);
+
+  const migratedBin = await one(sql`
+    SELECT external_url AS uri, sha256_hash AS sha, document_object_id AS doc_id
+      FROM coordinator_task_attachments WHERE id = ${attR2NoShaId}`);
+  assert.ok(String(migratedBin.uri).startsWith('r2-enc-v1://'), String(migratedBin.uri));
+  assert.equal(migratedBin.sha, r2NoShaBin.sha256);
+  assert.equal(migratedBin.doc_id, null);
+
+  // Sobe o app Express com as rotas de tarefas da coordenação.
+  const app = express();
+  app.use(express.json());
+  registerCollectionTasksRoutes(app, { broadcast: () => {} });
+  const appServer = await new Promise<http.Server>((resolve) => {
+    const s = app.listen(0, '127.0.0.1', () => resolve(s));
+  });
+  const baseUrl = `http://127.0.0.1:${(appServer.address() as AddressInfo).port}`;
+  const authHeaders = {
+    Authorization: `Bearer ${token}`,
+    'x-unit-id': String(unitId),
+  };
+
+  try {
+    // 1. Anexo migrado de r2-s3:// com document_object_id (inline PDF).
+    const r1 = await fetch(
+      `${baseUrl}/api/collection/coordinator/tasks/${ids.task}/attachments/${ids.taskAttNoSha}/file`,
+      { headers: authHeaders }
+    );
+    assert.equal(r1.status, 200);
+    assert.equal(r1.headers.get('content-type'), 'application/pdf');
+    assert.equal(r1.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(r1.headers.get('cache-control'), 'private, max-age=3600');
+    assert.equal(r1.headers.get('content-disposition'), 'inline; filename="comprovante.pdf"');
+    assert.deepEqual(Buffer.from(await r1.arrayBuffer()), TASK_NOTE_R2.plain);
+
+    // 2. Anexo migrado de bucket:// SEM document_object_id e com sha256_hash vazio antes do reenvio (inline PDF).
+    const r2 = await fetch(
+      `${baseUrl}/api/collection/coordinator/tasks/${ids.clientlessTask}/attachments/${ids.clientlessAttLocal}/file`,
+      { headers: authHeaders }
+    );
+    assert.equal(r2.status, 200);
+    assert.equal(r2.headers.get('content-type'), 'application/pdf');
+    assert.equal(r2.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(r2.headers.get('content-disposition'), 'inline; filename="sem_cliente_local.pdf"');
+    assert.deepEqual(Buffer.from(await r2.arrayBuffer()), CLIENTLESS_TASK_LOCAL);
+
+    // 3. Anexo migrado de r2-s3:// SEM document_object_id e com sha256_hash vazio antes do reenvio (attachment binário).
+    const r3 = await fetch(
+      `${baseUrl}/api/collection/coordinator/tasks/${ids.clientlessTask}/attachments/${attR2NoShaId}/file`,
+      { headers: authHeaders }
+    );
+    assert.equal(r3.status, 200);
+    assert.equal(r3.headers.get('content-type'), 'application/octet-stream');
+    assert.equal(r3.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(r3.headers.get('cache-control'), 'private, max-age=3600');
+    assert.equal(r3.headers.get('content-disposition'), 'attachment; filename="relatorio_sem_hash.bin"');
+    assert.deepEqual(Buffer.from(await r3.arrayBuffer()), r2NoShaBin.plain);
+
+    // 4. Download parcial (Range) no anexo r2-enc-v1:// sem document_object_id.
+    const r4 = await fetch(
+      `${baseUrl}/api/collection/coordinator/tasks/${ids.clientlessTask}/attachments/${attR2NoShaId}/file`,
+      { headers: { ...authHeaders, Range: 'bytes=100-355' } }
+    );
+    assert.equal(r4.status, 206);
+    assert.equal(r4.headers.get('content-range'), `bytes 100-355/${r2NoShaBin.plain.length}`);
+    assert.deepEqual(Buffer.from(await r4.arrayBuffer()), r2NoShaBin.plain.subarray(100, 356));
+  } finally {
+    await new Promise<void>((resolve) => appServer.close(() => resolve()));
+  }
 });
