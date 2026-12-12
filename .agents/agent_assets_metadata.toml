@@ -1,0 +1,16 @@
+uploads = []
+generated = []
+
+[[outputs]]
+id = "V0OEc8sQ1Xlh7FWHe57Mt"
+uri = "file://docs/relacionamento-clientes-admissoes-anexos-r2.md"
+type = "text"
+title = "Mapa de relacionamentos: Clientes, Admissões e anexos R2"
+description = "Arquivo Markdown com diagrama Mermaid e a estrutura dos vínculos entre clientes, admissões, anexos e objetos privados no R2."
+logical_id = "c7a97789-dc6a-44f9-b2f8-8fe17f7aac0d"
+content_hash = "sha256:932634ff366dcabf30d11482f6d66da1849f2a829afe0263e2b808c97fc852b4"
+size = 4645
+mtime_ms = 1797081249544
+storage_uri = "gcs://replit-rams-assets-worf/rams/assets/repl:eb4ef047-0c97-4f7e-95c1-246d936881c0/c7a97789-dc6a-44f9-b2f8-8fe17f7aac0d/2b519f21-7c2c-4a5e-87fa-945ddafc456e"
+storage_version_token = "1797081249938104"
+content_type = "text/markdown"
