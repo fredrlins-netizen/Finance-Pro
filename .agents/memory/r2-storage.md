@@ -17,4 +17,4 @@ description: Why files must go to Cloudflare R2 and how local-stored documents a
 **Why:** rules are typed with the original long/accented names; migrated docs store shortened names. Regression tests: `bun run test:folder-permissions`.
 - Attachment downloads (r2://, bucket://, r2-enc-v1://) stream with Range. Full responses verify GCM tag + SHA-256 before the last piece; partial ranges of single-GCM objects (r2://, bucket://) are decrypted as AES-CTR (counter starts at 2) and are NOT authenticated.
 **Why:** GCM over a whole file can only be authenticated by reading all of it; re-reading the full object for every PDF range request was not acceptable.
-**How to apply:** don't "fix" range reads by reading the whole object; to authenticate ranges, convert objects to r2-enc-v1:// (per-block GCM). Regression tests: `bun run test:bucket-stream`.
+**How to apply:** don't "fix" range reads by reading the whole object; to authenticate ranges, convert objects to r2-enc-v1:// (per-block GCM). Regression tests: `bun run test:bucket-stream` (bucket://) and `bun run test:chunk-stream` (r2-enc-v1:// against a mock R2 server; no real R2 needed).
