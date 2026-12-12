@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
+import { pipeline } from 'node:stream/promises';
 import type { Express } from 'express';
 import { asc, desc, eq } from 'drizzle-orm';
 import multer from 'multer';
@@ -15,6 +16,7 @@ import {
 } from '../services/backupScheduler.ts';
 import {
   type BackupByteSource,
+  type CreatedBackupArtifact,
   createBucketBackupSource,
   createFileBackupSource,
   createFullDatabaseBackup,
@@ -58,8 +60,9 @@ export function registerBackupRoutes(
     }
   });
 
-  // 2. Export Full Database Backup (returns binary .fpbackup.json.gz or .fpbackup.json + creates execution log)
+  // 2. Export Full Database Backup (streams .fpbackup.json.gz or .fpbackup.json from temp file + creates execution log)
   app.post('/api/admin/backup/export', requireAuth, requireAdmin, async (req: AuthRequest, res) => {
+    let artifact: CreatedBackupArtifact | null = null;
     try {
       const body = (req.body || {}) as {
         includeUsersAndGroups?: boolean;
@@ -75,12 +78,13 @@ export function registerBackupRoutes(
       const compressGzip = body.compressGzip !== false;
       const cloudProvider = String(body.cloudProvider || 'google_drive');
 
-      const artifact = await createFullDatabaseBackup({
+      artifact = await createFullDatabaseBackup({
         createdBy: req.authUser!.name,
         includeUsersAndGroups,
         includeAuditLogs,
         compressGzip,
         saveToLocalVault: body.saveToLocalVault !== false,
+        keepTempFile: true,
       });
 
       const [execution] = await db
@@ -128,6 +132,7 @@ export function registerBackupRoutes(
       });
 
       res.setHeader('Content-Type', artifact.mimeType);
+      res.setHeader('Content-Length', String(artifact.sizeBytes));
       res.setHeader('Content-Disposition', `attachment; filename="${artifact.fileName}"`);
       res.setHeader('X-Backup-Execution-Id', String(execution.id));
       res.setHeader('X-Backup-File-Name', artifact.fileName);
@@ -140,9 +145,18 @@ export function registerBackupRoutes(
         'Access-Control-Expose-Headers',
         'X-Backup-Execution-Id, X-Backup-File-Name, X-Backup-Sha256, X-Backup-Tables, X-Backup-Rows, X-Backup-Users, X-Backup-Groups'
       );
-      res.send(artifact.buffer);
+
+      await pipeline(fs.createReadStream(artifact.filePath!, { highWaterMark: 256 * 1024 }), res);
     } catch (error) {
-      res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao gerar backup completo da base.') });
+      if (!res.headersSent) {
+        res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao gerar backup completo da base.') });
+      } else {
+        res.destroy();
+      }
+    } finally {
+      if (artifact) {
+        await artifact.cleanup();
+      }
     }
   });
 

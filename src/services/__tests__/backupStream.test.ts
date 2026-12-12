@@ -23,6 +23,7 @@ const {
   createBucketBackupSource,
   createBufferBackupSource,
   createFileBackupSource,
+  createFullDatabaseBackup,
   inspectBackupBuffer,
   inspectBackupStream,
   restoreFullDatabaseBackupFromStream,
@@ -321,4 +322,89 @@ test('inspectBackupStream processa backup grande (~15 MB descompactado) em strea
   assert.equal(inspection.checksumValid, true);
   assert.equal(inspection.totalRows, rowCount);
   assert.equal(inspection.tableRowCounts.units, rowCount);
+});
+
+test('createFullDatabaseBackup gera backup em streaming com cursor em lotes pequenos (gzip e json) compatível com v1.0', async () => {
+  for (const compressGzip of [true, false]) {
+    const beforeTmp = fs.readdirSync(os.tmpdir()).filter((f) => f.startsWith('fp-backup-export-'));
+
+    const artifact = await createFullDatabaseBackup({
+      createdBy: 'Teste Streaming Export',
+      includeUsersAndGroups: true,
+      includeAuditLogs: false,
+      compressGzip,
+      saveToLocalVault: true,
+      keepTempFile: true,
+      batchSize: 2,
+      fileNamePrefix: 'test_stream_export',
+    });
+
+    try {
+      assert.ok(artifact.filePath, 'keepTempFile=true deve expor filePath');
+      assert.equal(fs.existsSync(artifact.filePath), true);
+      assert.equal(artifact.compressed, compressGzip);
+
+      const diskBytes = fs.readFileSync(artifact.filePath);
+      assert.equal(diskBytes.length, artifact.sizeBytes);
+      assert.equal(crypto.createHash('sha256').update(diskBytes).digest('hex'), artifact.sha256Hash);
+      assert.equal(artifact.localVaultSha256, artifact.sha256Hash);
+      assert.ok(artifact.localVaultUri.startsWith('bucket://'));
+
+      // Valida via streaming em disco E via buffer legado (compatibilidade v1.0)
+      const streamInspection = await inspectBackupStream(createFileBackupSource(artifact.filePath, artifact.sizeBytes));
+      const { payload, inspection: bufferInspection } = await inspectBackupBuffer(diskBytes);
+
+      assert.deepEqual(streamInspection, bufferInspection);
+      assert.equal(streamInspection.valid, true);
+      assert.equal(streamInspection.checksumValid, true);
+      assert.equal(streamInspection.format, 'financepro-full-db-backup');
+      assert.equal(streamInspection.version, '1.0');
+      assert.equal(streamInspection.totalTables, artifact.totalTables);
+      assert.equal(streamInspection.totalRows, artifact.totalRows);
+      assert.deepEqual(streamInspection.tableRowCounts, artifact.tableRowCounts);
+      assert.equal(payload.tableRowCounts.audit_logs ?? 0, 0);
+      assert.ok(Array.isArray(payload.sequences));
+
+      // Valida também o snapshot armazenado no bucket em streaming
+      const vaultSource = await createBucketBackupSource(artifact.localVaultSha256, artifact.localVaultUri);
+      assert.ok(vaultSource);
+      const vaultInspection = await inspectBackupStream(vaultSource);
+      assert.deepEqual(vaultInspection, streamInspection);
+    } finally {
+      await artifact.cleanup();
+      await artifact.cleanup(); // idempotente
+    }
+
+    const afterTmp = fs.readdirSync(os.tmpdir()).filter((f) => f.startsWith('fp-backup-export-'));
+    assert.deepEqual(afterTmp, beforeTmp, 'arquivo temporário deve ser removido após cleanup');
+  }
+});
+
+test('createFullDatabaseBackup com keepTempFile=false (padrão) salva no bucket e remove o temporário automaticamente', async () => {
+  const beforeTmp = fs.readdirSync(os.tmpdir()).filter((f) => f.startsWith('fp-backup-export-'));
+
+  const artifact = await createFullDatabaseBackup({
+    createdBy: 'Teste Auto Cleanup',
+    includeUsersAndGroups: false,
+    includeAuditLogs: false,
+    compressGzip: true,
+    saveToLocalVault: true,
+    batchSize: 5,
+  });
+
+  assert.equal(artifact.filePath, null);
+  assert.equal(artifact.usersCount, 0);
+  assert.equal(artifact.userGroupsCount, 0);
+  assert.ok(artifact.localVaultSha256.length === 64);
+
+  const afterTmp = fs.readdirSync(os.tmpdir()).filter((f) => f.startsWith('fp-backup-export-'));
+  assert.deepEqual(afterTmp, beforeTmp, 'não deve vazar arquivo temporário quando keepTempFile=false');
+
+  const vaultSource = await createBucketBackupSource(artifact.localVaultSha256, artifact.localVaultUri);
+  assert.ok(vaultSource);
+  const inspection = await inspectBackupStream(vaultSource);
+  assert.equal(inspection.valid, true);
+  assert.equal(inspection.checksumValid, true);
+  assert.equal(inspection.usersCount, 0);
+  assert.equal(inspection.userGroupsCount, 0);
 });

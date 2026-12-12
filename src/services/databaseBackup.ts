@@ -4,6 +4,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
+import { Transform, type Writable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import zlib from 'node:zlib';
 import { pool } from '../db/index.ts';
 import { openDecodedBackupStream, parseBackupJsonStream } from './backupJsonStream.ts';
@@ -11,7 +13,7 @@ import {
   isChunkEncryptedStorageUri,
   openBucketObjectReader,
   openChunkEncryptedObject,
-  putBucketObject,
+  putBucketObjectFromFile,
   readChunkEncryptedRange,
 } from './bucketStorage.ts';
 
@@ -162,7 +164,10 @@ export interface CreatedBackupArtifact {
   fileName: string;
   mimeType: string;
   compressed: boolean;
-  buffer: Buffer;
+  /** Caminho do arquivo temporário em disco quando `keepTempFile: true`; caso contrário `null`. */
+  filePath: string | null;
+  /** Remove o arquivo temporário (idempotente). */
+  cleanup: () => Promise<void>;
   sizeBytes: number;
   sha256Hash: string;
   totalTables: number;
@@ -174,6 +179,8 @@ export interface CreatedBackupArtifact {
   localVaultUri: string;
 }
 
+type SqlQueryRunner = { query: typeof pool.query };
+
 function quoteIdent(name: string): string {
   if (!/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(name)) {
     throw new Error(`Identificador SQL inválido: ${name}`);
@@ -181,8 +188,8 @@ function quoteIdent(name: string): string {
   return `"${name}"`;
 }
 
-async function getPublicBaseTables(): Promise<string[]> {
-  const res = await pool.query<{ table_name: string }>(
+async function getPublicBaseTables(runner: SqlQueryRunner = pool): Promise<string[]> {
+  const res = await runner.query<{ table_name: string }>(
     `SELECT table_name
      FROM information_schema.tables
      WHERE table_schema = 'public' AND table_type = 'BASE TABLE'
@@ -191,9 +198,12 @@ async function getPublicBaseTables(): Promise<string[]> {
   return res.rows.map((r) => r.table_name);
 }
 
-async function resolveTopologicalTableOrder(tableNames: string[]): Promise<string[]> {
+async function resolveTopologicalTableOrder(
+  tableNames: string[],
+  runner: SqlQueryRunner = pool
+): Promise<string[]> {
   const tableSet = new Set(tableNames);
-  const fkRes = await pool.query<{ child_table: string; parent_table: string }>(
+  const fkRes = await runner.query<{ child_table: string; parent_table: string }>(
     `SELECT DISTINCT
        c_child.relname AS child_table,
        c_parent.relname AS parent_table
@@ -267,8 +277,10 @@ async function resolveTopologicalTableOrder(tableNames: string[]): Promise<strin
   return ordered;
 }
 
-async function getColumnsMetadataByTable(): Promise<Record<string, Record<string, ColumnTypeMeta>>> {
-  const res = await pool.query<{
+async function getColumnsMetadataByTable(
+  runner: SqlQueryRunner = pool
+): Promise<Record<string, Record<string, ColumnTypeMeta>>> {
+  const res = await runner.query<{
     table_name: string;
     column_name: string;
     data_type: string;
@@ -373,6 +385,44 @@ function serializeRowForBackup(row: Record<string, unknown>): Record<string, unk
   return out;
 }
 
+async function writeTextToStream(
+  stream: Writable,
+  text: string,
+  getPipelineError: () => Error | null
+): Promise<void> {
+  const existingErr = getPipelineError();
+  if (existingErr) throw existingErr;
+  if (stream.write(text, 'utf8')) return;
+
+  await new Promise<void>((resolve, reject) => {
+    const onDrain = () => {
+      cleanup();
+      const err = getPipelineError();
+      if (err) reject(err);
+      else resolve();
+    };
+    const onError = (err: Error) => {
+      cleanup();
+      reject(err);
+    };
+    const onClose = () => {
+      cleanup();
+      const err = getPipelineError();
+      reject(err ?? new Error('Stream de gravação do backup foi encerrado inesperadamente.'));
+    };
+    const cleanup = () => {
+      stream.off('drain', onDrain);
+      stream.off('error', onError);
+      stream.off('close', onClose);
+    };
+    stream.once('drain', onDrain);
+    stream.once('error', onError);
+    stream.once('close', onClose);
+  });
+}
+
+const DEFAULT_BACKUP_CURSOR_BATCH_SIZE = 250;
+
 export async function createFullDatabaseBackup(options?: {
   createdBy?: string;
   includeUsersAndGroups?: boolean;
@@ -380,46 +430,111 @@ export async function createFullDatabaseBackup(options?: {
   compressGzip?: boolean;
   saveToLocalVault?: boolean;
   fileNamePrefix?: string;
+  /** Mantém o arquivo temporário em disco para streaming HTTP (o chamador deve invocar `artifact.cleanup()`). */
+  keepTempFile?: boolean;
+  /** Quantidade de linhas lidas por lote via cursor PostgreSQL (padrão: 250). */
+  batchSize?: number;
 }): Promise<CreatedBackupArtifact> {
   const createdBy = options?.createdBy || 'Sistema';
   const includeUsersAndGroups = options?.includeUsersAndGroups !== false;
   const includeAuditLogs = options?.includeAuditLogs !== false;
   const compressGzip = options?.compressGzip !== false;
   const saveToLocalVault = options?.saveToLocalVault !== false;
+  const keepTempFile = options?.keepTempFile === true;
+  const batchSize = Math.max(1, Math.min(5000, Math.floor(options?.batchSize ?? DEFAULT_BACKUP_CURSOR_BATCH_SIZE)));
 
-  const [allTables, columnTypes, dbRes, serialSequences] = await Promise.all([
-    getPublicBaseTables(),
-    getColumnsMetadataByTable(),
-    pool.query<{ db: string }>('SELECT current_database() AS db;'),
-    getAllPublicSerialSequences(pool),
-  ]);
-  const tableOrder = await resolveTopologicalTableOrder(allTables);
-  const databaseName = dbRes.rows[0]?.db || 'financepro';
+  const createdAt = new Date().toISOString();
+  const stamp = createdAt
+    .replace(/[:.]/g, '-')
+    .replace('T', '_')
+    .slice(0, 19);
+  const prefix = (options?.fileNamePrefix || 'financepro_full_backup').replace(/[^a-zA-Z0-9_-]/g, '_');
+  const ext = compressGzip ? 'fpbackup.json.gz' : 'fpbackup.json';
+  const fileName = `${prefix}_${stamp}.${ext}`;
+  const mimeType = compressGzip ? 'application/gzip' : 'application/json';
+  const tempFilePath = path.join(os.tmpdir(), `fp-backup-export-${crypto.randomUUID()}.${ext}`);
 
-  const seqByTable = new Map<string, Array<{ columnName: string; sequenceName: string }>>();
-  for (const seq of serialSequences) {
-    const arr = seqByTable.get(seq.tableName) || [];
-    arr.push({ columnName: seq.columnName, sequenceName: seq.sequenceName });
-    seqByTable.set(seq.tableName, arr);
-  }
+  let cleaned = false;
+  const cleanup = async () => {
+    if (cleaned) return;
+    cleaned = true;
+    await fs.promises.unlink(tempFilePath).catch(() => {});
+  };
 
-  const tables: Record<string, Array<Record<string, unknown>>> = {};
-  for (const t of tableOrder) {
-    tables[t] = [];
-  }
+  const fileHasher = crypto.createHash('sha256');
+  let sizeBytes = 0;
+
+  const countAndHash = new Transform({
+    transform(chunk: Buffer, _encoding, callback) {
+      fileHasher.update(chunk);
+      sizeBytes += chunk.length;
+      callback(null, chunk);
+    },
+  });
+
+  const fileOut = fs.createWriteStream(tempFilePath);
+  const writerStream: Writable = compressGzip ? zlib.createGzip({ level: 6 }) : countAndHash;
+
+  let pipelineError: Error | null = null;
+  const pipelineDone = (
+    compressGzip
+      ? pipeline(writerStream as zlib.Gzip, countAndHash, fileOut)
+      : pipeline(countAndHash, fileOut)
+  ).catch((err) => {
+    pipelineError = err instanceof Error ? err : new Error(String(err));
+  });
+
+  const getPipelineError = () => pipelineError;
+  const writeText = (text: string) => writeTextToStream(writerStream, text, getPipelineError);
+
   const tableRowCounts: Record<string, number> = {};
   const sequences: BackupSequenceMeta[] = [];
-
+  let tableOrder: string[] = [];
   let totalRows = 0;
   let usersCount = 0;
   let userGroupsCount = 0;
 
-  // Read tables in bounded concurrent chunks to keep Cloud SQL round-trips fast without exhausting pool
-  const CHUNK_SIZE = 5;
-  for (let i = 0; i < tableOrder.length; i += CHUNK_SIZE) {
-    const batchTables = tableOrder.slice(i, i + CHUNK_SIZE);
-    await Promise.all(
-      batchTables.map(async (tableName) => {
+  let writerEnded = false;
+
+  try {
+    const client = await pool.connect();
+    let inTx = false;
+    try {
+      await client.query('BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY');
+      inTx = true;
+
+      const allTables = await getPublicBaseTables(client);
+      const columnTypes = await getColumnsMetadataByTable(client);
+      const dbRes = await client.query<{ db: string }>('SELECT current_database() AS db;');
+      const serialSequences = await getAllPublicSerialSequences(client);
+      tableOrder = await resolveTopologicalTableOrder(allTables, client);
+      const databaseName = dbRes.rows[0]?.db || 'financepro';
+
+      const seqByTable = new Map<string, Array<{ columnName: string; sequenceName: string }>>();
+      for (const seq of serialSequences) {
+        const arr = seqByTable.get(seq.tableName) || [];
+        arr.push({ columnName: seq.columnName, sequenceName: seq.sequenceName });
+        seqByTable.set(seq.tableName, arr);
+      }
+
+      // Emite tableOrder antes de tables para que scanBackupStream valide o checksum em 1 passagem.
+      const headerPrefix =
+        `{"format":"financepro-full-db-backup","version":"1.0"` +
+        `,"createdAt":${JSON.stringify(createdAt)}` +
+        `,"createdBy":${JSON.stringify(createdBy)}` +
+        `,"databaseName":${JSON.stringify(databaseName)}` +
+        `,"includesUsersAndGroups":${JSON.stringify(includeUsersAndGroups)}` +
+        `,"includesAuditLogs":${JSON.stringify(includeAuditLogs)}` +
+        `,"tableOrder":${JSON.stringify(tableOrder)}` +
+        `,"columnTypes":${JSON.stringify(columnTypes)}` +
+        `,"tables":{`;
+      await writeText(headerPrefix);
+
+      const canonicalHasher = crypto.createHash('sha256');
+      canonicalHasher.update(`{"tableOrder":${JSON.stringify(tableOrder)},"tables":{`, 'utf8');
+
+      for (let tIdx = 0; tIdx < tableOrder.length; tIdx++) {
+        const tableName = tableOrder[tIdx];
         const skipRows =
           (!includeUsersAndGroups && (tableName === 'users' || tableName === 'user_groups')) ||
           (!includeAuditLogs && tableName === 'audit_logs');
@@ -427,11 +542,14 @@ export async function createFullDatabaseBackup(options?: {
         const cols = Object.keys(columnTypes[tableName] || {});
         const tableSeqs = seqByTable.get(tableName) || [];
 
+        const tableOpen = `${tIdx > 0 ? ',' : ''}${JSON.stringify(tableName)}:[`;
+        canonicalHasher.update(tableOpen, 'utf8');
+        await writeText(tableOpen);
+
         if (skipRows) {
-          tables[tableName] = [];
           tableRowCounts[tableName] = 0;
           for (const seq of tableSeqs) {
-            const maxRes = await pool.query<{ max_val: string | null }>(
+            const maxRes = await client.query<{ max_val: string | null }>(
               `SELECT COALESCE(MAX(${quoteIdent(seq.columnName)}), 0)::text AS max_val FROM ${quoteIdent(tableName)};`
             );
             sequences.push({
@@ -441,99 +559,129 @@ export async function createFullDatabaseBackup(options?: {
               lastValue: Number(maxRes.rows[0]?.max_val || 0),
             });
           }
-          return;
-        }
+        } else {
+          const orderCol = cols.includes('id') ? ' ORDER BY "id" ASC' : '';
+          const tableSeqMax = tableSeqs.map(() => 0);
+          let rowCount = 0;
 
-        const orderCol = cols.includes('id') ? ' ORDER BY "id" ASC' : '';
-        const dataRes = await pool.query<Record<string, unknown>>(
-          `SELECT * FROM ${quoteIdent(tableName)}${orderCol};`
-        );
+          await client.query(
+            `DECLARE fp_backup_cursor NO SCROLL CURSOR FOR SELECT * FROM ${quoteIdent(tableName)}${orderCol};`
+          );
+          try {
+            while (true) {
+              const fetchRes = await client.query<Record<string, unknown>>(
+                `FETCH FORWARD ${batchSize} FROM fp_backup_cursor;`
+              );
+              if (fetchRes.rows.length === 0) break;
 
-        const rows = dataRes.rows.map(serializeRowForBackup);
-        tables[tableName] = rows;
-        tableRowCounts[tableName] = rows.length;
-        totalRows += rows.length;
+              for (const rawRow of fetchRes.rows) {
+                const row = serializeRowForBackup(rawRow);
+                const serializedRow = JSON.stringify(row);
+                const rowPiece = rowCount > 0 ? `,${serializedRow}` : serializedRow;
+                canonicalHasher.update(rowPiece, 'utf8');
+                await writeText(rowPiece);
 
-        if (tableName === 'users') usersCount = rows.length;
-        if (tableName === 'user_groups') userGroupsCount = rows.length;
-
-        for (const seq of tableSeqs) {
-          let maxVal = 0;
-          for (const row of rows) {
-            const num = Number(row[seq.columnName] || 0);
-            if (Number.isFinite(num) && num > maxVal) maxVal = num;
+                rowCount++;
+                for (let sIdx = 0; sIdx < tableSeqs.length; sIdx++) {
+                  const num = Number(row[tableSeqs[sIdx].columnName] || 0);
+                  if (Number.isFinite(num) && num > tableSeqMax[sIdx]) {
+                    tableSeqMax[sIdx] = num;
+                  }
+                }
+              }
+            }
+          } finally {
+            await client.query('CLOSE fp_backup_cursor;').catch(() => {});
           }
-          sequences.push({
-            tableName,
-            columnName: seq.columnName,
-            sequenceName: seq.sequenceName,
-            lastValue: maxVal,
-          });
+
+          tableRowCounts[tableName] = rowCount;
+          totalRows += rowCount;
+          if (tableName === 'users') usersCount = rowCount;
+          if (tableName === 'user_groups') userGroupsCount = rowCount;
+
+          for (let sIdx = 0; sIdx < tableSeqs.length; sIdx++) {
+            sequences.push({
+              tableName,
+              columnName: tableSeqs[sIdx].columnName,
+              sequenceName: tableSeqs[sIdx].sequenceName,
+              lastValue: tableSeqMax[sIdx],
+            });
+          }
         }
-      })
-    );
-  }
 
-  const canonicalData = JSON.stringify({ tableOrder, tables });
-  const checksumSha256 = crypto.createHash('sha256').update(canonicalData, 'utf8').digest('hex');
+        canonicalHasher.update(']', 'utf8');
+        await writeText(']');
+      }
 
-  const payload: FullDatabaseBackupPayload = {
-    format: 'financepro-full-db-backup',
-    version: '1.0',
-    createdAt: new Date().toISOString(),
-    createdBy,
-    databaseName,
-    includesUsersAndGroups: includeUsersAndGroups,
-    includesAuditLogs: includeAuditLogs,
-    tableOrder,
-    sequences,
-    tableRowCounts,
-    columnTypes,
-    tables,
-    checksumSha256,
-  };
+      await client.query('COMMIT');
+      inTx = false;
 
-  const jsonBuffer = Buffer.from(JSON.stringify(payload), 'utf8');
-  const buffer = compressGzip ? zlib.gzipSync(jsonBuffer, { level: 6 }) : jsonBuffer;
-  const sha256Hash = crypto.createHash('sha256').update(buffer).digest('hex');
+      canonicalHasher.update('}}', 'utf8');
+      const checksumSha256 = canonicalHasher.digest('hex');
 
-  const stamp = new Date()
-    .toISOString()
-    .replace(/[:.]/g, '-')
-    .replace('T', '_')
-    .slice(0, 19);
-  const prefix = (options?.fileNamePrefix || 'financepro_full_backup').replace(/[^a-zA-Z0-9_-]/g, '_');
-  const ext = compressGzip ? 'fpbackup.json.gz' : 'fpbackup.json';
-  const fileName = `${prefix}_${stamp}.${ext}`;
-  const mimeType = compressGzip ? 'application/gzip' : 'application/json';
+      const footer =
+        `}` +
+        `,"tableRowCounts":${JSON.stringify(tableRowCounts)}` +
+        `,"sequences":${JSON.stringify(sequences)}` +
+        `,"checksumSha256":${JSON.stringify(checksumSha256)}` +
+        `}`;
+      await writeText(footer);
 
-  let localVaultSha256 = '';
-  let localVaultUri = '';
-  if (saveToLocalVault) {
-    const stored = await putBucketObject(buffer, {
-      folderPath: 'bucketdainvicta/GOVERNANCE/BACKUPS',
+      writerEnded = true;
+      writerStream.end();
+      await pipelineDone;
+      if (pipelineError) throw pipelineError;
+    } catch (err) {
+      if (inTx) {
+        await client.query('ROLLBACK').catch(() => {});
+      }
+      throw err;
+    } finally {
+      client.release();
+    }
+
+    const sha256Hash = fileHasher.digest('hex');
+
+    let localVaultSha256 = '';
+    let localVaultUri = '';
+    if (saveToLocalVault) {
+      const stored = await putBucketObjectFromFile(tempFilePath, {
+        folderPath: 'bucketdainvicta/GOVERNANCE/BACKUPS',
+        mimeType,
+        originalName: fileName,
+      });
+      localVaultSha256 = stored.sha256Hash;
+      localVaultUri = stored.storageUri;
+    }
+
+    if (!keepTempFile) {
+      await cleanup();
+    }
+
+    return {
+      fileName,
       mimeType,
-      originalName: fileName,
-    });
-    localVaultSha256 = stored.sha256Hash;
-    localVaultUri = stored.storageUri;
+      compressed: compressGzip,
+      filePath: keepTempFile ? tempFilePath : null,
+      cleanup,
+      sizeBytes,
+      sha256Hash,
+      totalTables: tableOrder.length,
+      totalRows,
+      usersCount,
+      userGroupsCount,
+      tableRowCounts,
+      localVaultSha256,
+      localVaultUri,
+    };
+  } catch (err) {
+    if (!writerEnded) {
+      writerStream.destroy(err instanceof Error ? err : new Error(String(err)));
+      await pipelineDone;
+    }
+    await cleanup();
+    throw err;
   }
-
-  return {
-    fileName,
-    mimeType,
-    compressed: compressGzip,
-    buffer,
-    sizeBytes: buffer.length,
-    sha256Hash,
-    totalTables: tableOrder.length,
-    totalRows,
-    usersCount,
-    userGroupsCount,
-    tableRowCounts,
-    localVaultSha256,
-    localVaultUri,
-  };
 }
 
 export function decodeBackupBuffer(rawBuffer: Buffer): FullDatabaseBackupPayload {
