@@ -1,6 +1,10 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { decryptR2MigrationPart, R2_MIGRATION_PART_BYTES } from './r2MigrationSecurity.ts';
+
+/** Esquema de URI para objetos enviados pela migração com criptografia por bloco (AES-256-GCM). */
+export const R2_CHUNK_ENCRYPTED_SCHEME = 'r2-enc-v1://';
 
 const VAULT_ROOT = path.resolve(process.cwd(), 'vault_storage');
 const OBJECT_BUCKET_DIR = path.join(VAULT_ROOT, 'bucketdainvicta', 'objects');
@@ -261,26 +265,20 @@ export async function getActiveR2ConfigForMigration(): Promise<CloudflareR2Confi
   return resolveActiveR2Bucket();
 }
 
-function toAsciiS3MetaValue(val: string): string {
-  return encodeURIComponent(String(val || '').trim()).slice(0, 1024);
-}
-
 export async function initiateR2MultipartUpload(
   cfg: CloudflareR2Config,
-  objectKey: string,
-  meta: { sha256: string; originalName: string; originalMime: string; logicalFolder: string }
+  objectKey: string
 ): Promise<string> {
   const pathSuffix = `/${cfg.bucketName}/${objectKey.replace(/^\/+/, '')}`;
+  // Nenhum nome, pasta ou hash do arquivo vai para os metadados do R2 (proteção LGPD).
   const signed = signR2Request({
     method: 'POST',
     endpoint: cfg.endpoint,
     path: pathSuffix,
     query: { uploads: '' },
     headers: {
-      'content-type': String(meta.originalMime || 'application/octet-stream').replace(/[^\x20-\x7E]/g, '') || 'application/octet-stream',
-      'x-amz-meta-sha256': String(meta.sha256 || '').replace(/[^a-fA-F0-9]/g, ''),
-      'x-amz-meta-original-name': toAsciiS3MetaValue(meta.originalName),
-      'x-amz-meta-logical-folder': toAsciiS3MetaValue(meta.logicalFolder),
+      'content-type': 'application/octet-stream',
+      'x-amz-meta-cipher': 'aes-256-gcm-chunk-v1',
     },
     accessKeyId: cfg.accessKeyId,
     secretAccessKey: cfg.secretAccessKey,
@@ -497,14 +495,11 @@ async function r2PutEncryptedObject(
   bucketName: string,
   objectKey: string,
   sealed: Buffer,
-  meta: { sha256: string; originalName: string; originalMime: string; logicalFolder: string }
+  _meta?: unknown
 ): Promise<void> {
   const res = await fetchR2Signed(cfg, 'PUT', bucketName, objectKey, sealed, {
     'content-type': 'application/octet-stream',
-    'x-amz-meta-sha256': String(meta.sha256 || '').replace(/[^a-fA-F0-9]/g, ''),
-    'x-amz-meta-original-name': toAsciiS3MetaValue(meta.originalName),
-    'x-amz-meta-original-mime': String(meta.originalMime || 'application/octet-stream').replace(/[^\x20-\x7E]/g, '') || 'application/octet-stream',
-    'x-amz-meta-logical-folder': toAsciiS3MetaValue(meta.logicalFolder),
+    // Nome, pasta e hash ficam apenas no banco; o R2 recebe só o conteúdo criptografado.
     'x-amz-meta-cipher': 'AES-256-GCM',
   });
   if (!res.ok) {
@@ -721,6 +716,27 @@ export async function getBucketObjectBuffer(
   const cleanHash = sha256Hash.replace(/[^a-f0-9]/gi, '').toLowerCase();
   if (!cleanHash) return null;
 
+  // 0. Objetos da migração criptografados por bloco: só o servidor (com a chave mestra) os abre.
+  if (storageUri && storageUri.startsWith(R2_CHUNK_ENCRYPTED_SCHEME)) {
+    const r2Cfg = getCloudflareR2Config();
+    if (!r2Cfg) throw new Error('Cloudflare R2 não configurado para abrir o documento criptografado.');
+    const raw = storageUri.slice(R2_CHUNK_ENCRYPTED_SCHEME.length);
+    const slash = raw.indexOf('/');
+    if (slash <= 0) throw new Error('Referência de objeto criptografado inválida.');
+    const sealed = await r2GetObjectBuffer(r2Cfg, raw.slice(0, slash), raw.slice(slash + 1));
+    if (!sealed) return null;
+    const sealedPart = R2_MIGRATION_PART_BYTES + 16;
+    const plainParts: Buffer[] = [];
+    for (let offset = 0, part = 1; offset < sealed.length; offset += sealedPart, part++) {
+      plainParts.push(decryptR2MigrationPart(sealed.subarray(offset, offset + sealedPart), cleanHash, part));
+    }
+    const plain = Buffer.concat(plainParts);
+    if (crypto.createHash('sha256').update(plain).digest('hex') !== cleanHash) {
+      throw new Error('Integridade do documento R2 não confirmada (SHA-256 divergente).');
+    }
+    return plain;
+  }
+
   // 1. Try Cloudflare R2 if storageUri starts with r2:// or r2-s3://
   if (storageUri && (storageUri.startsWith('r2://') || storageUri.startsWith('r2-s3://'))) {
     const r2Cfg = getCloudflareR2Config();
@@ -755,6 +771,14 @@ export async function deletePhysicalBucketObjectIfUnreferenced(
 ): Promise<void> {
   const cleanHash = sha256Hash.replace(/[^a-f0-9]/gi, '').toLowerCase();
   if (!cleanHash) return;
+
+  if (storageUri && storageUri.startsWith(R2_CHUNK_ENCRYPTED_SCHEME)) {
+    const r2Cfg = getCloudflareR2Config();
+    const raw = storageUri.slice(R2_CHUNK_ENCRYPTED_SCHEME.length);
+    const slash = raw.indexOf('/');
+    if (r2Cfg && slash > 0) await r2DeleteObject(r2Cfg, raw.slice(0, slash), raw.slice(slash + 1)).catch(() => {});
+    return;
+  }
 
   if (storageUri && (storageUri.startsWith('r2://') || storageUri.startsWith('r2-s3://'))) {
     const r2Cfg = getCloudflareR2Config();

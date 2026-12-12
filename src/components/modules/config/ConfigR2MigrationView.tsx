@@ -491,6 +491,29 @@ export const ConfigR2MigrationView: React.FC<ConfigR2MigrationViewProps> = ({ ws
     }
   };
 
+  // Log persistente no servidor (todas as tentativas, com unidade, pasta/subpasta e arquivo).
+  const handleDownloadServerLog = async (status: 'failed' | 'all') => {
+    if (!selectedBatchId) return;
+    try {
+      const token = getAuthToken();
+      const res = await fetch(`/api/migration/batches/${selectedBatchId}/logs?status=${status}&format=csv`, {
+        headers: {
+          'x-unit-id': String(getActiveUnitHeader()),
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+      });
+      if (!res.ok) await parseJsonResponse(res, 'Falha ao baixar o log da migração.');
+      const url = URL.createObjectURL(await res.blob());
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `log-migracao-r2-${selectedBatchId}-${status === 'failed' ? 'falhas' : 'completo'}.csv`;
+      a.click();
+      window.setTimeout(() => URL.revokeObjectURL(url), 10_000);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Erro ao baixar o log da migração.');
+    }
+  };
+
   const handleDownloadAgentFile = async (batch: MigrationBatch, kind: 'mjs' | 'bat') => {
     try {
       const token = getAuthToken();
@@ -1165,6 +1188,26 @@ export const ConfigR2MigrationView: React.FC<ConfigR2MigrationViewProps> = ({ ws
                 <Download className="w-3.5 h-3.5" />
                 Exportar CSV ({filteredIssues.length})
               </button>
+              <button
+                type="button"
+                onClick={() => void handleDownloadServerLog('failed')}
+                disabled={!selectedBatchId}
+                title="Histórico salvo no servidor: unidade, pasta/subpasta, arquivo, tentativa e motivo da falha"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-red-300 bg-red-50 px-3 py-1.5 font-semibold text-red-800 hover:bg-red-100 disabled:opacity-50 dark:border-red-800 dark:bg-red-950/40 dark:text-red-200"
+              >
+                <Download className="w-3.5 h-3.5" />
+                Log de Falhas
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleDownloadServerLog('all')}
+                disabled={!selectedBatchId}
+                title="Histórico completo do lote: arquivos enviados e com falha"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-semibold text-slate-800 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+              >
+                <Download className="w-3.5 h-3.5" />
+                Log Completo
+              </button>
               {!browserSync?.running && (
                 <button
                   type="button"
@@ -1631,7 +1674,7 @@ export const ConfigR2MigrationView: React.FC<ConfigR2MigrationViewProps> = ({ ws
                   <span className="font-mono">{browserSync.currentTopSubfolder}</span>
                 </span>
                 <span className="font-mono text-[10px] text-slate-600 dark:text-slate-300">
-                  Carga equilibrada (12/pacote · 3 envios simultâneos)
+                  Carga equilibrada (40/pacote · 4 envios simultâneos · blocos criptografados)
                   {browserSync.memoryCleanupCount > 0 ? ` · Memória limpa ${browserSync.memoryCleanupCount}x` : ''}
                   {browserSync.resumedSkippedCount > 0 ? ` · ${browserSync.resumedSkippedCount} pulado(s) na retomada` : ''}
                 </span>

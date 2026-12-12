@@ -9,6 +9,7 @@ import {
   bigint,
   uuid,
   varchar,
+  index,
 } from 'drizzle-orm/pg-core';
 
 export const units = pgTable('units', {
@@ -392,7 +393,7 @@ export const documentFolderNodes = pgTable('document_folder_nodes', {
   normalizedName: text('normalized_name').notNull(),
   folderPath: text('folder_path').notNull(),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
-});
+}, (t) => [index('document_folder_nodes_parent_idx').on(t.parentFolderId)]);
 
 export const folderPermissionRules = pgTable('folder_permission_rules', {
   id: serial('id').primaryKey(),
@@ -1791,7 +1792,10 @@ export const vaultMigrationItemLogs = pgTable('vault_migration_item_logs', {
   attempt: integer('attempt').notNull().default(1),
   reason: text('reason').notNull().default(''),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
-});
+}, (t) => [
+  index('vault_migration_item_logs_batch_status_idx').on(t.batchId, t.status),
+  index('vault_migration_item_logs_item_idx').on(t.migrationItemId),
+]);
 
 // =============================================================================
 // GOVERNANÇA -> BACKUP & RESTORE EM NUVEM (GOOGLE DRIVE) & AGENDAMENTO AUTOMÁTICO

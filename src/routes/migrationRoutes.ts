@@ -1,3 +1,4 @@
+import path from 'node:path';
 import crypto from 'node:crypto';
 import type { Express, NextFunction, Response } from 'express';
 import express from 'express';
@@ -9,13 +10,21 @@ import {
   clients,
   documentObjects,
   financialTitles,
+  documentFolderNodes,
   units,
   vaultMigrationBatches,
+  vaultMigrationItemLogs,
   vaultMigrationItems,
 } from '../db/schema.ts';
 import { type AuthRequest, requireAdmin, requireAuth } from '../middleware/auth.ts';
 import { parsePositiveIntId, sanitizeErrorMessage } from '../utils/validation.ts';
-import { limitFolderName, limitFolderSegments } from '../utils/folderNameLimit.ts';
+import { limitFileName, limitFolderName, limitFolderSegments, versionedFileName } from '../utils/folderNameLimit.ts';
+import {
+  deriveR2MigrationFileKey,
+  folderNodeId,
+  R2_MIGRATION_KEY_VERSION,
+  r2MigrationCipherSize,
+} from '../services/r2MigrationSecurity.ts';
 import { resolveTrustedPublicOrigin } from '../utils/networkSecurity.ts';
 import { migrationHasPending, migrationObjectKey, R2_PART_BYTES, validPartNumbers, validateTransferSize } from '../utils/r2TransferPolicy.ts';
 import {
@@ -30,6 +39,7 @@ import {
   initiateR2MultipartUpload,
   purgeAllBucketObjects,
   putBucketObject,
+  R2_CHUNK_ENCRYPTED_SCHEME,
   sanitizeFileName,
   validateUploadFile,
 } from '../services/bucketStorage.ts';
@@ -262,6 +272,12 @@ export function registerMigrationRoutes(
   // Download pre-configured Windows CLI script (.mjs) or .bat launcher
   app.get('/api/migration/batches/:id/agent-script', requireAuth, requireAdmin, async (req: AuthRequest, res) => {
     try {
+      // O agente Windows enviava blocos sem criptografia; com o R2 ativo, só o envio direto criptografado é aceito.
+      if (await getActiveR2ConfigForMigration()) {
+        return res.status(410).json({
+          error: 'O agente Windows foi desativado: use "Selecionar Pasta e Enviar Agora", que criptografa cada bloco antes do envio ao R2.',
+        });
+      }
       const batchId = parsePositiveIntId(req.params.id);
       if (!batchId) return res.status(400).json({ error: 'ID do lote inválido.' });
       const kind = String(req.query.kind || 'mjs');
@@ -345,6 +361,61 @@ export function registerMigrationRoutes(
     }
   });
 
+  /** Pasta de permissão do documento: caminho na unidade ou subpasta dentro da admissão. */
+  function permissionFolderOf(doc: { unitFolderPath?: string | null; relativeSubpath?: string | null; admissionId?: number | null }) {
+    const unitFolder = normalizeFolderPath(doc.unitFolderPath || '');
+    if (unitFolder) return unitFolder;
+    const rel = normalizeFolderPath(doc.relativeSubpath || '');
+    const dir = rel.includes('/') ? rel.slice(0, rel.lastIndexOf('/')) : '';
+    return doc.admissionId ? normalizeFolderPath(`ADM-${doc.admissionId}/${dir}`) : dir;
+  }
+
+  /** Registra a cadeia de pastas (com IDs HMAC opacos) e devolve o ID da pasta final. */
+  async function ensureFolderNodes(unitId: number, folderPath: string): Promise<string | null> {
+    const segments = normalizeFolderPath(folderPath).split('/').filter(Boolean);
+    if (!segments.length || !unitId) return null;
+    let parent: string | null = null;
+    const rows: Array<typeof documentFolderNodes.$inferInsert> = [];
+    for (let i = 0; i < segments.length; i++) {
+      const path = segments.slice(0, i + 1).join('/');
+      const id = folderNodeId(unitId, path);
+      rows.push({
+        id, unitId, parentFolderId: parent, folderName: segments[i],
+        normalizedName: segments[i].normalize('NFD').replace(/\p{M}/gu, '').toLocaleLowerCase('pt-BR'),
+        folderPath: path,
+      });
+      parent = id;
+    }
+    await db.insert(documentFolderNodes).values(rows).onConflictDoNothing();
+    return parent;
+  }
+
+  async function writeMigrationLog(entry: {
+    batchId: number; item?: Partial<typeof vaultMigrationItems.$inferSelect> | null; sourcePath?: string;
+    unitName?: string; folderPath?: string; fileName?: string; status: string; reason?: string;
+  }) {
+    const item = entry.item || null;
+    const sourcePath = String(entry.sourcePath || item?.legacySourcePath || '').slice(0, 4000);
+    const parts = sourcePath.split('/').filter(Boolean);
+    const [prev] = item?.id
+      ? await db.select({ n: sql<number>`count(*)::int` }).from(vaultMigrationItemLogs)
+          .where(eq(vaultMigrationItemLogs.migrationItemId, item.id))
+      : [{ n: 0 }];
+    await db.insert(vaultMigrationItemLogs).values({
+      batchId: entry.batchId,
+      migrationItemId: item?.id ?? null,
+      unitId: item?.unitId ?? null,
+      sourcePath,
+      unitName: String(entry.unitName || item?.unitFolderName || parts[1] || '').slice(0, 500),
+      folderPath: String(entry.folderPath || item?.unitFolderPath || parts.slice(0, -1).join('/')).slice(0, 4000),
+      fileName: String(entry.fileName || item?.fileName || parts[parts.length - 1] || '').slice(0, 500),
+      status: entry.status,
+      attempt: Number(prev?.n || 0) + 1,
+      // Mensagens são truncadas e nunca incluem URLs assinadas, chaves ou conteúdo.
+      reason: String(entry.reason || '').replace(/https?:\/\/\S+/g, '[url]').slice(0, 1000),
+    });
+  }
+
   // Core Incremental & Initial Manifest Diff + Presigned R2 S3 URL Issuer
   app.post('/api/migration/batches/:id/manifest-diff', requireAdminOrBatchAgent, async (req: AuthRequest, res) => {
     try {
@@ -374,6 +445,7 @@ export function registerMigrationRoutes(
           mimeType: string;
           sizeBytes: number;
           sha256Hash: string;
+          sourceMtimeMs?: number;
         }>;
       };
 
@@ -417,6 +489,7 @@ export function registerMigrationRoutes(
             versionNumber: documentObjects.versionNumber,
             legacySourcePath: documentObjects.legacySourcePath,
             mimeType: documentObjects.mimeType,
+            sourceMtimeMs: documentObjects.sourceMtimeMs,
           })
           .from(documentObjects)
           .where(isNull(documentObjects.deletedAt)),
@@ -493,10 +566,10 @@ export function registerMigrationRoutes(
       const docByUnitLogicalKey = new Map<string, (typeof allDocs)[number]>();
       const docByUnitAndHash = new Map<string, (typeof allDocs)[number]>();
       const storageUriBySha = new Map<string, string>();
-      // Com o R2 ativo, arquivos gravados no armazenamento local do servidor (bucket:// ou vault://)
-      // não contam como "já enviados": são reenviados ao R2 e o registro é corrigido.
+      // Com o R2 ativo, arquivos gravados no disco local do servidor (bucket:// ou vault://) ou enviados
+      // ao R2 sem criptografia (r2-s3://) não contam como "já enviados": são reenviados criptografados.
       const isLocalStoredUri = (uri?: string | null) =>
-        Boolean(r2Cfg) && Boolean(uri) && !/^r2(-s3)?:\/\//i.test(String(uri));
+        Boolean(r2Cfg) && Boolean(uri) && !/^(r2|r2-enc-v1):\/\//i.test(String(uri));
       for (const d of allDocs) {
         if (d.sha256Hash && d.storageUri && !d.storageUri.endsWith('pending-sync') && !isLocalStoredUri(d.storageUri)) {
           storageUriBySha.set(d.sha256Hash, d.storageUri);
@@ -532,8 +605,15 @@ export function registerMigrationRoutes(
       for (const f of files) {
         incScanned++;
         incBytes += Number(f.sizeBytes || 0);
-        const safeName = sanitizeFileName(f.fileName);
-        // Pastas com mais de 260 caracteres são encurtadas para 258 (corte da direita para a esquerda).
+        // Remove caracteres inválidos sem o corte de 180 de sanitizeFileName: limitFileName reduz para 250
+        // preservando a extensão (necessária para a política de extensões bloqueadas) e evitando colisões.
+        let safeName = limitFileName(
+          path.basename(String(f.fileName || 'arquivo').trim()).replace(/[\r\n\0<>:"/\\|?*]+/g, '_') || 'arquivo.bin'
+        );
+        const sourceMtimeMs = Number.isSafeInteger(Number(f.sourceMtimeMs)) && Number(f.sourceMtimeMs) > 0
+          ? Number(f.sourceMtimeMs)
+          : null;
+        // Nomes de pastas/arquivos acima de 250 caracteres são reduzidos sem colisão (ver folderNameLimit).
         f.unitFolderName = limitFolderName(String(f.unitFolderName || ''));
         if (typeof f.contractFolderName === 'string') f.contractFolderName = limitFolderName(f.contractFolderName);
 
@@ -781,7 +861,7 @@ export function registerMigrationRoutes(
         if (itemScope === 'unit') incUnitFiles++;
         if (itemScope === 'interlinked') incInterlinked++;
 
-        const relInsideContract =
+        let relInsideContract =
           matchedAdm && folderSegments.length > matchedSegmentIndex + 1
             ? [...folderSegments.slice(matchedSegmentIndex + 1), safeName].join('/')
             : matchedAdm
@@ -795,12 +875,35 @@ export function registerMigrationRoutes(
           ? `bucketdainvicta/U${matchedUnit.id}/C${matchedAdm.clientId}/ADM-${matchedAdm.id}${subDirPart}`
           : `bucketdainvicta/U${matchedUnit.id}/UNIT${unitFolderPath ? `/${unitFolderPath}` : ''}`;
 
-        const logicalKey = matchedAdm
-          ? `${matchedUnit.id}::${matchedAdm.id}::${relInsideContract.toLowerCase()}`
-          : `UNIT::${matchedUnit.id}::${unitFolderPath.toLowerCase()}::${safeName.toLowerCase()}`;
-        const existingAtPath = matchedAdm
-          ? docByLogicalKey.get(logicalKey)
-          : docByUnitLogicalKey.get(logicalKey);
+        const keyFor = (rel: string, name: string) => matchedAdm
+          ? `${matchedUnit!.id}::${matchedAdm.id}::${rel.toLowerCase()}`
+          : `UNIT::${matchedUnit!.id}::${unitFolderPath.toLowerCase()}::${name.toLowerCase()}`;
+        const docAt = (key: string) => (matchedAdm ? docByLogicalKey.get(key) : docByUnitLogicalKey.get(key));
+        let logicalKey = keyFor(relInsideContract, safeName);
+        let existingAtPath = docAt(logicalKey);
+
+        // Versionamento por data/hora de modificação (mtime): conteúdo diferente no mesmo caminho
+        // vira A_V2, A_V3...; só sobrescreve quando o mtime é idêntico. Sem mtime, nunca sobrescreve.
+        if (existingAtPath && existingAtPath.sha256Hash !== f.sha256Hash) {
+          const sameMtime = sourceMtimeMs !== null && existingAtPath.sourceMtimeMs === sourceMtimeMs;
+          if (!sameMtime) {
+            const baseName = safeName;
+            const relDir = relInsideContract.includes('/') ? relInsideContract.slice(0, relInsideContract.lastIndexOf('/') + 1) : '';
+            let version = 2;
+            for (;;) {
+              const candidateName = versionedFileName(baseName, version);
+              const candidate = docAt(keyFor(`${relDir}${candidateName}`, candidateName));
+              if (!candidate || candidate.sha256Hash === f.sha256Hash) {
+                safeName = candidateName;
+                relInsideContract = `${relDir}${candidateName}`;
+                logicalKey = keyFor(relInsideContract, safeName);
+                existingAtPath = candidate;
+                break;
+              }
+              version++;
+            }
+          }
+        }
 
         // Case A: Same logical path & same SHA-256 -> Unchanged (0 bytes)
         if (existingAtPath && existingAtPath.sha256Hash === f.sha256Hash && existingAtPath.storageUri && !existingAtPath.storageUri.endsWith('pending-sync') && !isLocalStoredUri(existingAtPath.storageUri)) {
@@ -930,6 +1033,9 @@ export function registerMigrationRoutes(
                 scope: docScope,
                 legacySourcePath: f.legacySourcePath || '',
                 versionNumber: (docForUpdate.versionNumber || 1) + 1,
+                sourceMtimeMs,
+                encryptionKeyVersion: existingStorageUri.startsWith(R2_CHUNK_ENCRYPTED_SCHEME) ? R2_MIGRATION_KEY_VERSION : 0,
+                folderNodeId: await ensureFolderNodes(matchedUnit.id, permissionFolderOf({ unitFolderPath, relativeSubpath: relInsideContract, admissionId: matchedAdm?.id })),
                 lastSyncedAt: new Date(),
                 migrationBatchId: batchId,
               })
@@ -956,6 +1062,9 @@ export function registerMigrationRoutes(
                 sha256Hash: f.sha256Hash,
                 storageUri: existingStorageUri,
                 uploadedBy: `Agente R2 (${batch.batchCode})`,
+                sourceMtimeMs,
+                encryptionKeyVersion: existingStorageUri.startsWith(R2_CHUNK_ENCRYPTED_SCHEME) ? R2_MIGRATION_KEY_VERSION : 0,
+                folderNodeId: await ensureFolderNodes(matchedUnit.id, permissionFolderOf({ unitFolderPath, relativeSubpath: relInsideContract, admissionId: matchedAdm?.id })),
                 versionNumber: 1,
                 lastSyncedAt: new Date(),
                 migrationBatchId: batchId,
@@ -1035,6 +1144,7 @@ export function registerMigrationRoutes(
             mimeType: f.mimeType || 'application/octet-stream',
             sizeBytes: Number(f.sizeBytes || 0),
             sha256Hash: f.sha256Hash || '',
+            sourceMtimeMs,
             action: actionType,
             status: 'awaiting_upload',
           })
@@ -1044,60 +1154,18 @@ export function registerMigrationRoutes(
         const objectKey = migrationObjectKey(cleanHash);
 
         if (r2Cfg) {
-          const storageUri = `r2-s3://${r2Cfg.bucketName}/${objectKey}`;
-          if (req.body?.resumable === true) {
-            decisions.push({
-              legacySourcePath: f.legacySourcePath, action: actionType, itemScope, itemId: migItem.id,
-              uploadMode: 'r2_multipart', objectKey, storageUri,
-            });
+          // Envio sempre criptografado por bloco no navegador antes de sair da máquina.
+          if (req.body?.resumable !== true) {
+            await db.update(vaultMigrationItems).set({
+              status: 'failed', errorMessage: 'Use o envio direto pela tela (criptografado por bloco).', updatedAt: new Date(),
+            }).where(eq(vaultMigrationItems.id, migItem.id));
+            decisions.push({ legacySourcePath: f.legacySourcePath, action: 'error', itemId: migItem.id, errorMessage: 'Envio sem criptografia por bloco não é aceito.' });
             continue;
           }
-          if (Number(f.sizeBytes || 0) >= 28 * 1024 * 1024) {
-            const uploadId = await initiateR2MultipartUpload(r2Cfg, objectKey, {
-              sha256: cleanHash,
-              originalName: safeName,
-              originalMime: f.mimeType || 'application/octet-stream',
-              logicalFolder: targetFolderPath,
-            });
-            decisions.push({
-              legacySourcePath: f.legacySourcePath,
-              action: actionType,
-              itemScope,
-              itemId: migItem.id,
-              uploadMode: 'r2_multipart',
-              objectKey,
-              uploadId,
-              storageUri,
-            });
-          } else if (preferServerFallback) {
-            decisions.push({
-              legacySourcePath: f.legacySourcePath,
-              action: actionType,
-              itemScope,
-              itemId: migItem.id,
-              uploadMode: 'server_fallback',
-            });
-          } else {
-            const presignedPutUrl = createR2PresignedUrl({
-              method: 'PUT',
-              endpoint: r2Cfg.endpoint,
-              bucketName: r2Cfg.bucketName,
-              objectKey,
-              expiresSeconds: 3600,
-              accessKeyId: r2Cfg.accessKeyId,
-              secretAccessKey: r2Cfg.secretAccessKey,
-            });
-            decisions.push({
-              legacySourcePath: f.legacySourcePath,
-              action: actionType,
-              itemScope,
-              itemId: migItem.id,
-              uploadMode: 'r2_presigned',
-              objectKey,
-              presignedPutUrl,
-              storageUri,
-            });
-          }
+          decisions.push({
+            legacySourcePath: f.legacySourcePath, action: actionType, itemScope, itemId: migItem.id,
+            uploadMode: 'r2_multipart', objectKey, storageUri: `${R2_CHUNK_ENCRYPTED_SCHEME}${r2Cfg.bucketName}/${objectKey}`,
+          });
         } else {
           decisions.push({
             legacySourcePath: f.legacySourcePath,
@@ -1160,20 +1228,23 @@ export function registerMigrationRoutes(
       if (!cfg) return res.status(409).json({ error: 'Configure Cloudflare R2 para envio direto e retomável.' });
       validateTransferSize(Number(item.sizeBytes));
       const objectKey = migrationObjectKey(item.sha256Hash);
-      const storageUri = `r2-s3://${cfg.bucketName}/${objectKey}`;
-      if (await verifyMigrationR2Object(cfg, objectKey, Number(item.sizeBytes))) {
+      const storageUri = `${R2_CHUNK_ENCRYPTED_SCHEME}${cfg.bucketName}/${objectKey}`;
+      if (await verifyMigrationR2Object(cfg, objectKey, r2MigrationCipherSize(Number(item.sizeBytes)))) {
         return res.json({ complete: true, objectKey, storageUri, itemId });
       }
       const suppliedId = String(req.body?.uploadId || '');
       if (suppliedId.length > 2048) return res.status(400).json({ error: 'UploadId inválido.' });
       const remoteParts = suppliedId ? await listMigrationR2Parts(cfg, objectKey, suppliedId) : null;
       const uploadId = remoteParts === null
-        ? await initiateR2MultipartUpload(cfg, objectKey, {
-          sha256: item.sha256Hash, originalName: item.fileName,
-          originalMime: item.mimeType || 'application/octet-stream', logicalFolder: item.unitFolderPath || '',
-        })
+        ? await initiateR2MultipartUpload(cfg, objectKey)
         : suppliedId;
-      res.json({ complete: false, itemId, objectKey, storageUri, uploadId, partSize: R2_PART_BYTES, parts: remoteParts || [] });
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        complete: false, itemId, objectKey, storageUri, uploadId, partSize: R2_PART_BYTES, parts: remoteParts || [],
+        // Chave exclusiva deste arquivo (derivada da chave mestra); usada só para cifrar os blocos no navegador.
+        encryptionKey: deriveR2MigrationFileKey(item.sha256Hash).toString('base64'),
+        encryptionKeyVersion: R2_MIGRATION_KEY_VERSION,
+      });
     } catch (error) {
       res.status(500).json({ error: sanitizeErrorMessage(error, 'Falha ao recuperar sessão de envio R2.') });
     }
@@ -1302,9 +1373,10 @@ export function registerMigrationRoutes(
       }
       const [item] = await db.select({ sizeBytes: vaultMigrationItems.sizeBytes }).from(vaultMigrationItems)
         .where(and(eq(vaultMigrationItems.id, Number(req.body.itemId)), eq(vaultMigrationItems.batchId, batchId))).limit(1);
-      if (!await verifyMigrationR2Object(r2Cfg, objectKey, Number(item.sizeBytes))) {
+      const sealedSize = r2MigrationCipherSize(Number(item.sizeBytes));
+      if (!await verifyMigrationR2Object(r2Cfg, objectKey, sealedSize)) {
         await completeR2MultipartUpload(r2Cfg, objectKey, uploadId, parts);
-        if (!await verifyMigrationR2Object(r2Cfg, objectKey, Number(item.sizeBytes))) {
+        if (!await verifyMigrationR2Object(r2Cfg, objectKey, sealedSize)) {
           return res.status(409).json({ error: 'Objeto ainda não confirmado no R2.' });
         }
       }
@@ -1424,6 +1496,9 @@ export function registerMigrationRoutes(
             scope: docScope,
             legacySourcePath: item.legacySourcePath,
             versionNumber: (existingDoc.versionNumber || 1) + 1,
+            sourceMtimeMs: item.sourceMtimeMs,
+            encryptionKeyVersion: storageUri.startsWith(R2_CHUNK_ENCRYPTED_SCHEME) ? R2_MIGRATION_KEY_VERSION : 0,
+            folderNodeId: await ensureFolderNodes(item.unitId || 1, permissionFolderOf(item)),
             integrativeCode,
             lastSyncedAt: new Date(),
             migrationBatchId: batchId,
@@ -1459,6 +1534,9 @@ export function registerMigrationRoutes(
           sha256Hash: sha,
           storageUri,
           uploadedBy: `Agente R2 (${batch?.batchCode || batchId})`,
+          sourceMtimeMs: item.sourceMtimeMs,
+          encryptionKeyVersion: storageUri.startsWith(R2_CHUNK_ENCRYPTED_SCHEME) ? R2_MIGRATION_KEY_VERSION : 0,
+          folderNodeId: await ensureFolderNodes(item.unitId || 1, permissionFolderOf(item)),
           versionNumber: 1,
           lastSyncedAt: new Date(),
           migrationBatchId: batchId,
@@ -1490,6 +1568,8 @@ export function registerMigrationRoutes(
         documentObjectId: docId ?? null,
         storageUri,
         integrativeCode,
+        encryptionKeyVersion: storageUri.startsWith(R2_CHUNK_ENCRYPTED_SCHEME) ? R2_MIGRATION_KEY_VERSION : 0,
+        folderNodeId: await ensureFolderNodes(item.unitId || 1, permissionFolderOf(item)),
         status: 'completed',
         updatedAt: new Date(),
       })
@@ -1520,10 +1600,12 @@ export function registerMigrationRoutes(
 
         if (!entry.success) {
           failed++;
+          const reason = String(entry.errorMessage || 'Falha no upload').slice(0, 1000);
           await db
             .update(vaultMigrationItems)
-            .set({ status: 'failed', errorMessage: entry.errorMessage || 'Falha no upload', updatedAt: new Date() })
+            .set({ status: 'failed', errorMessage: reason, updatedAt: new Date() })
             .where(eq(vaultMigrationItems.id, item.id));
+          await writeMigrationLog({ batchId, item, status: 'failed', reason });
           await db
             .update(vaultMigrationBatches)
             .set({ failedCount: sql`${vaultMigrationBatches.failedCount} + 1`, updatedAt: new Date() })
@@ -1535,11 +1617,13 @@ export function registerMigrationRoutes(
         if (entry.storageUri) {
           const cfg = await getActiveR2ConfigForMigration();
           const objectKey = migrationObjectKey(item.sha256Hash);
-          if (!cfg || entry.storageUri !== `r2-s3://${cfg.bucketName}/${objectKey}` ||
-              !await verifyMigrationR2Object(cfg, objectKey, Number(item.sizeBytes))) {
+          if (!cfg || entry.storageUri !== `${R2_CHUNK_ENCRYPTED_SCHEME}${cfg.bucketName}/${objectKey}` ||
+              !await verifyMigrationR2Object(cfg, objectKey, r2MigrationCipherSize(Number(item.sizeBytes)))) {
+            await writeMigrationLog({ batchId, item, status: 'failed', reason: 'Upload R2 não confirmado.' });
             return res.status(409).json({ error: 'Upload R2 não confirmado. Retome o item antes de concluir.' });
           }
           await finalizeSingleCommittedItem({ batchId, item, storageUri: entry.storageUri });
+          await writeMigrationLog({ batchId, item, status: 'completed' });
           committed++;
         }
       }
@@ -1548,6 +1632,69 @@ export function registerMigrationRoutes(
       res.json({ ok: true, committed, failed });
     } catch (error) {
       res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao confirmar itens do lote.') });
+    }
+  });
+
+  // Registro de falhas detectadas no navegador antes de existir item no servidor (ex.: leitura/SHA-256).
+  app.post('/api/migration/batches/:id/logs', requireAdminOrBatchAgent, async (req: AuthRequest, res) => {
+    try {
+      const batchId = parsePositiveIntId(req.params.id);
+      if (!batchId) return res.status(400).json({ error: 'ID do lote inválido.' });
+      const entries = Array.isArray(req.body?.entries) ? req.body.entries.slice(0, 100) : [];
+      for (const e of entries) {
+        const status = ['failed', 'skipped', 'blocked', 'unmatched'].includes(e?.status) ? e.status : 'failed';
+        await writeMigrationLog({
+          batchId,
+          sourcePath: String(e?.sourcePath || ''),
+          unitName: String(e?.unitName || ''),
+          folderPath: String(e?.folderPath || ''),
+          fileName: String(e?.fileName || ''),
+          status,
+          reason: String(e?.reason || ''),
+        });
+      }
+      res.json({ ok: true, recorded: entries.length });
+    } catch (error) {
+      res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao registrar log da migração.') });
+    }
+  });
+
+  // Log persistente de progresso/falhas por arquivo: JSON paginado ou CSV para download.
+  app.get('/api/migration/batches/:id/logs', requireAuth, requireAdmin, async (req: AuthRequest, res) => {
+    try {
+      const batchId = parsePositiveIntId(req.params.id);
+      if (!batchId) return res.status(400).json({ error: 'ID do lote inválido.' });
+      const requested = String(req.query.status || 'all');
+      const status = ['all', 'completed', 'failed', 'skipped', 'blocked', 'unmatched'].includes(requested) ? requested : 'all';
+      const where = status === 'all'
+        ? eq(vaultMigrationItemLogs.batchId, batchId)
+        : and(eq(vaultMigrationItemLogs.batchId, batchId), eq(vaultMigrationItemLogs.status, status));
+      const isCsv = req.query.format === 'csv';
+      const limit = isCsv ? 200_000 : Math.min(1000, Math.max(1, Number(req.query.limit) || 300));
+      const rows = await db.select().from(vaultMigrationItemLogs).where(where)
+        .orderBy(desc(vaultMigrationItemLogs.id)).limit(limit);
+      const [summary] = await db.select({
+        total: sql<number>`count(*)::int`,
+        completed: sql<number>`count(*) filter (where ${vaultMigrationItemLogs.status} = 'completed')::int`,
+        failed: sql<number>`count(*) filter (where ${vaultMigrationItemLogs.status} = 'failed')::int`,
+      }).from(vaultMigrationItemLogs).where(eq(vaultMigrationItemLogs.batchId, batchId));
+      if (!isCsv) return res.json({ logs: rows, summary });
+      const esc = (v: unknown) => {
+        const text = String(v ?? '');
+        // Evita fórmulas ao abrir no Excel.
+        const safe = /^[=+\-@]/.test(text) ? `'${text}` : text;
+        return `"${safe.replace(/"/g, '""')}"`;
+      };
+      const header = ['data_hora', 'status', 'tentativa', 'unidade', 'pasta_subpasta', 'arquivo', 'caminho_origem', 'motivo'];
+      const lines = rows.map((r) => [
+        r.createdAt.toISOString(), r.status, r.attempt, r.unitName, r.folderPath, r.fileName, r.sourcePath, r.reason,
+      ].map(esc).join(';'));
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Content-Disposition', `attachment; filename="log-migracao-r2-${batchId}-${status}.csv"`);
+      res.send(`\uFEFF${[header.join(';'), ...lines].join('\r\n')}`);
+    } catch (error) {
+      res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao consultar logs da migração.') });
     }
   });
 

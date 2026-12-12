@@ -5,4 +5,8 @@ description: Why files must go to Cloudflare R2 and how local-stored documents a
 - SigV4 query params must be sorted by byte order (uppercase before lowercase), never localeCompare — otherwise multipart part uploads fail with SignatureDoesNotMatch (shown to user as HTTP 502).
 - Without R2_ACCOUNT_ID (or R2_ENDPOINT) the app silently falls back to local disk (`bucket://` URIs). Production is Autoscale, so local disk is ephemeral and those binaries are lost.
 **Why:** in Dec 2026, production had ~7.1k documents (2.6 GB) stored as `bucket://` because the account ID was missing.
-**How to apply:** R2 URIs are `r2://` / `r2-s3://`. With R2 active, manifest-diff treats local URIs as not uploaded and re-sends them, updating the same document record. Re-sends need a NEW migration session, because the browser's IndexedDB done-files checkpoint is per batch.
+**How to apply:** safe R2 URIs are `r2://` (server-encrypted) and `r2-enc-v1://` (browser-encrypted per 8 MB block, key derived from R2_MIGRATION_MASTER_KEY_V1 + file SHA-256). `r2-s3://` is legacy plaintext and is re-sent. With R2 active, manifest-diff treats local URIs as not uploaded and re-sends them, updating the same document record. Re-sends need a NEW migration session, because the browser's IndexedDB done-files checkpoint is per batch.
+- Migration file versioning uses the source file's modification time (mtime), never access/view time. Same path + different content: same mtime updates the pointer, different or missing mtime creates Name_V2, _V3... Never overwrite without mtime.
+**Why:** the user explicitly corrected this (Dec 2026).
+- No PII may reach R2: object keys are HMAC-opaque and no name/folder metadata is sent. Never use SESSION_SECRET or fixed keys for encryption.
+**Why:** LGPD requirement stated by the user.

@@ -2,7 +2,6 @@ import crypto from 'node:crypto';
 
 export const R2_MIGRATION_KEY_VERSION = 1;
 export const R2_MIGRATION_PART_BYTES = 8 * 1024 * 1024;
-const MAX_SEGMENT_CHARS = 250;
 
 function masterKey(version = R2_MIGRATION_KEY_VERSION): Buffer {
   const raw = process.env[`R2_MIGRATION_MASTER_KEY_V${version}`]?.trim();
@@ -49,7 +48,8 @@ export function decryptR2MigrationPart(cipherTextAndTag: Buffer, sha256Hash: str
 
 export function r2MigrationCipherSize(plainBytes: number, partBytes = R2_MIGRATION_PART_BYTES): number {
   if (!Number.isSafeInteger(plainBytes) || plainBytes < 0) throw new Error('Tamanho de arquivo inválido.');
-  return plainBytes + Math.ceil(plainBytes / partBytes) * 16;
+  // Arquivo vazio ainda gera 1 bloco (só a tag GCM de 16 bytes), igual ao envio do navegador.
+  return plainBytes + Math.max(1, Math.ceil(plainBytes / partBytes)) * 16;
 }
 
 export function migrationObjectKey(sha256Hash: string, version = R2_MIGRATION_KEY_VERSION): string {
@@ -75,33 +75,4 @@ export function folderNodeIdsForPath(unitId: number, folderPath: string): string
   const ids: string[] = [];
   for (let i = 1; i <= segments.length; i++) ids.push(folderNodeId(unitId, segments.slice(0, i).join('/')));
   return ids;
-}
-
-export function normalizeR2Segment(input: string, isFile = false): string {
-  const original = String(input || '').replace(/[\\/]/g, '_').replace(/[\u0000-\u001f\u007f]/g, '').trim();
-  const decomposed = original.normalize('NFKD').replace(/\p{M}/gu, '');
-  const collapsed = decomposed.replace(/\s+/gu, ' ').replace(/\.{2,}/gu, '.').trim().replace(/[. ]+$/u, '');
-  const extIndex = isFile ? collapsed.lastIndexOf('.') : -1;
-  const extension = extIndex > 0 ? collapsed.slice(extIndex) : '';
-  let stem = extension ? collapsed.slice(0, extIndex) : collapsed;
-  const lossy = collapsed !== original;
-  const suffix = lossy || Array.from(original).length > MAX_SEGMENT_CHARS
-    ? `~${crypto.createHmac('sha256', deriveKey('r2-name-collision-hmac-v1')).update(original).digest('hex').slice(0, 8)}`
-    : '';
-  const maxExt = Math.min(Array.from(extension).length, 32);
-  const safeExt = Array.from(extension).slice(0, maxExt).join('');
-  const budget = Math.max(1, MAX_SEGMENT_CHARS - Array.from(safeExt).length - Array.from(suffix).length);
-  stem = Array.from(stem).slice(0, budget).join('').replace(/[. ]+$/u, '');
-  const result = `${stem || 'arquivo'}${suffix}${safeExt}`.slice(0, MAX_SEGMENT_CHARS);
-  return result || 'arquivo';
-}
-
-export function versionedR2FileName(fileName: string, version: number): string {
-  if (version < 2) return normalizeR2Segment(fileName, true);
-  const clean = normalizeR2Segment(fileName, true);
-  const dot = clean.lastIndexOf('.');
-  const stem = dot > 0 ? clean.slice(0, dot) : clean;
-  const ext = dot > 0 ? clean.slice(dot) : '';
-  const suffix = `_V${version}`;
-  return `${Array.from(stem).slice(0, Math.max(1, MAX_SEGMENT_CHARS - suffix.length - Array.from(ext).length)).join('')}${suffix}${ext}`;
 }

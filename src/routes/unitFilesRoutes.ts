@@ -1,3 +1,4 @@
+import { folderNodeId } from '../services/r2MigrationSecurity.ts';
 import type { Express, RequestHandler } from 'express';
 import { and, desc, eq, isNull } from 'drizzle-orm';
 import { db } from '../db/index.ts';
@@ -841,6 +842,8 @@ export function registerUnitFilesRoutes(app: Express, deps: UnitFilesDeps) {
         unitId,
         scope,
         folderPrefix,
+        // Vínculo opaco (HMAC) com a pasta registrada pela migração R2; regra continua avaliada pelo prefixo.
+        folderNodeId: folderPrefix && process.env.R2_MIGRATION_MASTER_KEY_V1 ? folderNodeId(unitId, folderPrefix) : null,
         targetType,
         targetId,
         canView: normalizeTriState(body.canView),

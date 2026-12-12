@@ -754,6 +754,24 @@ export async function startBrowserFolderSync(params: StartBrowserFolderSyncParam
     return selectedRootName || '(não identificada)';
   };
 
+  // Falhas que ainda não têm item no servidor (leitura/SHA-256, pacote) vão para o log persistente.
+  const pendingServerLogs: Array<Record<string, string>> = [];
+  const queueServerLog = (folderPath: string, fileName: string, relativePath: string, reason: string) => {
+    pendingServerLogs.push({
+      status: 'failed', sourcePath: relativePath, unitName: resolveIssueUnitLabel(relativePath),
+      folderPath, fileName, reason: String(reason || '').slice(0, 1000),
+    });
+  };
+  const flushServerLogs = async () => {
+    if (dryRun || !targetBatch || pendingServerLogs.length === 0) return;
+    const entries = pendingServerLogs.splice(0, 100);
+    try {
+      await apiFetch(`/api/migration/batches/${targetBatch.id}/logs`, { method: 'POST', body: JSON.stringify({ entries }) });
+    } catch {
+      pendingServerLogs.unshift(...entries); // tenta novamente no próximo pacote
+    }
+  };
+
   const recordIssue = (
     category: MigrationIssueCategory,
     folderPath: string,
@@ -871,8 +889,8 @@ export async function startBrowserFolderSync(params: StartBrowserFolderSyncParam
   }, 90_000);
 
   // Carga reduzida para evitar sobrecarga no bucket R2 e no Replit
-  const CHUNK_SIZE = 12;
-  const UPLOAD_CONCURRENCY = 3;
+  const CHUNK_SIZE = 40; // menos idas ao servidor por arquivo (manifesto aceita até 100)
+  const UPLOAD_CONCURRENCY = 4; // ~4 arquivos x 2 blocos de 8 MB (cifrado + original) ≈ 128 MB no pico
   const FILE_BREATHE_MS = 40;
   const CHUNK_BREATHE_MS = 120;
   const CLEANUP_EVERY_FILES = 48;
@@ -942,6 +960,7 @@ export async function startBrowserFolderSync(params: StartBrowserFolderSyncParam
           mimeType: string;
           sizeBytes: number;
           sha256Hash: string;
+          sourceMtimeMs: number;
           _file: File;
         }> = [];
 
@@ -987,6 +1006,7 @@ export async function startBrowserFolderSync(params: StartBrowserFolderSyncParam
               mimeType: guessBrowserMime(f),
               sizeBytes: f.size,
               sha256Hash,
+              sourceMtimeMs: f.lastModified,
               _file: f,
             });
           } catch (hashErr) {
@@ -995,6 +1015,7 @@ export async function startBrowserFolderSync(params: StartBrowserFolderSyncParam
             counters.failed++;
             counters.lastError = reason;
             recordIssue('failed', displayFolderPath, f.name, rel, f.size, reason);
+            queueServerLog(displayFolderPath, f.name, rel, reason);
             upsertProcessingEntry(rel, displayFolderPath, f.name, 'erro', f.size);
           }
         }
@@ -1074,6 +1095,14 @@ export async function startBrowserFolderSync(params: StartBrowserFolderSyncParam
                 'concluido',
                 source.sizeBytes
               );
+            }
+          } else if (d.action === 'error') {
+            // Falha registrada no servidor: entra em "Falhas" e a fila continua.
+            counters.failed++;
+            if (source) {
+              const reason = (d as { errorMessage?: string }).errorMessage || d.reason || 'Falha ao preparar o envio.';
+              recordIssue('failed', source.displayFolderPath, source.fileName, source.legacySourcePath, source.sizeBytes, reason);
+              upsertProcessingEntry(source.legacySourcePath, source.displayFolderPath, source.fileName, 'erro', source.sizeBytes);
             }
           } else if (d.action === 'blocked_ext') {
             counters.blocked++;
@@ -1320,10 +1349,12 @@ export async function startBrowserFolderSync(params: StartBrowserFolderSyncParam
             const rel = item.relativePath || item.file.webkitRelativePath || item.file.name;
             const folder = rel.includes('/') ? rel.split('/').slice(1, -1).join('/') : selectedRootName;
             recordIssue('failed', folder, item.file.name, rel, item.file.size, msg);
+            queueServerLog(folder, item.file.name, rel, msg);
           }
         }
       }
     }
+    await flushServerLogs();
 
     if (shouldCancel()) return;
 
