@@ -33,6 +33,7 @@ import { registerDocumentDownloadRoutes } from '../documentDownloadRoutes.ts';
 import { registerUnitFilesRoutes } from '../unitFilesRoutes.ts';
 import { registerMigrationRoutes } from '../migrationRoutes.ts';
 import { registerCadastrosRoutes } from '../cadastrosRoutes.ts';
+import { registerFinancialRoutes } from '../financialRoutes.ts';
 import { generateIntegrativeCode } from '../../services/integrativeVaultService.ts';
 import { folderNodeChain } from '../../services/r2MigrationSecurity.ts';
 import { permissionFolderOf } from '../../utils/folderPermissionPath.ts';
@@ -136,6 +137,9 @@ before(async () => {
     broadcast: () => {},
   });
   registerCadastrosRoutes(app);
+  registerFinancialRoutes(app, {
+    broadcast: () => {},
+  });
 
   server = await new Promise<http.Server>((resolve) => {
     const srv = app.listen(0, '127.0.0.1', () => resolve(srv));
@@ -1360,4 +1364,75 @@ test('GET /api/cadastros/clients omite documentos de subpasta negada em docsCoun
   assert.equal(itemAAdmin.docsCount, 2);
   assert.equal(itemAAdmin.docsSampleNames.includes(deniedNameA), true);
   assert.equal(itemAAdmin.docsSampleNames.includes(allowedNameA), true);
+});
+
+test('GET /api/admissions/:id oculta documentos de subpasta negada na ficha da admissão', async () => {
+  const { clientRow, admRow } = await createTestClientAndAdmission('AdmissionFicha');
+
+  const deniedName = `contrato_restrito_${SUFFIX}.pdf`;
+  const allowedName = `extrato_liberado_${SUFFIX}.pdf`;
+
+  const deniedDoc = await insertMigratedClientDoc({
+    clientId: clientRow.id,
+    admissionId: admRow.id,
+    unitFolderPath: '',
+    relativeSubpath: `Sigiloso/${deniedName}`,
+    fileName: deniedName,
+    isInterlinked: false,
+    storageUri: `local-test://test/${SUFFIX}/${deniedName}`,
+  });
+
+  const allowedDoc = await insertMigratedClientDoc({
+    clientId: clientRow.id,
+    admissionId: admRow.id,
+    unitFolderPath: '',
+    relativeSubpath: `Publico/${allowedName}`,
+    fileName: allowedName,
+    isInterlinked: false,
+    storageUri: `local-test://test/${SUFFIX}/${allowedName}`,
+  });
+
+  const saveDeny = await apiFetch('/api/config/folder-permissions/save', adminToken, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      unitId: testUnitId,
+      scope: 'client',
+      folderPrefix: `ADM-${admRow.id}/Sigiloso`,
+      targetType: 'group',
+      targetId: testGroupId,
+      canView: 'deny',
+      canPrint: 'inherit',
+      canDownload: 'inherit',
+      canEdit: 'inherit',
+      canDelete: 'inherit',
+    }),
+  });
+  assert.equal(saveDeny.status, 200);
+
+  type AdmissionResponse = {
+    admission: { id: number };
+    documents: Array<{ id: number; fileName: string }>;
+  };
+
+  // Não-admin abre a ficha da admissão: vê apenas o documento da subpasta permitida.
+  const resNonAdmin = await apiFetch(`/api/admissions/${admRow.id}`, nonAdminToken);
+  assert.equal(resNonAdmin.status, 200);
+  const bodyNonAdmin = (await resNonAdmin.json()) as AdmissionResponse;
+  assert.equal(bodyNonAdmin.admission.id, admRow.id);
+  assert.equal(
+    bodyNonAdmin.documents.some((d) => d.id === deniedDoc.id || d.fileName === deniedName),
+    false,
+    'arquivo em subpasta negada não pode aparecer em GET /api/admissions/:id'
+  );
+  assert.equal(bodyNonAdmin.documents.length, 1);
+  assert.equal(bodyNonAdmin.documents[0].id, allowedDoc.id);
+
+  // Controle positivo: admin continua vendo ambos os arquivos na ficha da admissão.
+  const resAdmin = await apiFetch(`/api/admissions/${admRow.id}`, adminToken);
+  assert.equal(resAdmin.status, 200);
+  const bodyAdmin = (await resAdmin.json()) as AdmissionResponse;
+  assert.equal(bodyAdmin.documents.length, 2);
+  assert.equal(bodyAdmin.documents.some((d) => d.id === deniedDoc.id), true);
+  assert.equal(bodyAdmin.documents.some((d) => d.id === allowedDoc.id), true);
 });

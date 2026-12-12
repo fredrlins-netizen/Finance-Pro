@@ -36,6 +36,7 @@ import {
 } from '../middleware/auth.ts';
 import { iviDraftCollectionMessage } from '../services/ivi.ts';
 import { dispatchIviSectorNotification } from '../services/internalMessaging.ts';
+import { evaluateDocumentAccess, loadFolderRulesForUser } from '../services/documentAccessService.ts';
 import { emitSantanderBoletoForTitle, emitSantanderPixForTitle } from '../services/santander.ts';
 import { phonesMatchBR, sendGotalkMessage, toPlus55UnmaskedPhone } from '../services/gotalk.ts';
 import type { UazapiCredentials, UazapiSendResult } from '../services/uazapi.ts';
@@ -2068,12 +2069,29 @@ export function registerFinancialRoutes(
         return res.status(403).json({ error: 'Sem permissão para acessar fichas desta unidade.' });
       }
 
-      const [clientRows, docs, scenarios, processes] = await Promise.all([
+      const [clientRows, docs, scenarios, processes, folderRules] = await Promise.all([
         db.select().from(clients).where(eq(clients.id, adm.clientId)).limit(1),
-        db.select().from(documentObjects).where(eq(documentObjects.admissionId, adm.id)),
+        db
+          .select()
+          .from(documentObjects)
+          .where(and(eq(documentObjects.admissionId, adm.id), isNull(documentObjects.deletedAt))),
         db.select().from(recalcScenarios).where(eq(recalcScenarios.admissionId, adm.id)),
         db.select().from(legalProcesses).where(eq(legalProcesses.admissionId, adm.id)),
+        loadFolderRulesForUser(adm.unitId),
       ]);
+
+      const visibleDocs = docs.filter(
+        (d) =>
+          evaluateDocumentAccess({
+            authUser: req.authUser!,
+            doc: {
+              ...d,
+              clientId: d.clientId ?? adm.clientId,
+            },
+            folderRules,
+            context: 'client_dossier',
+          }).view
+      );
 
       const procIds = processes.map((p) => p.id);
       const movements =
@@ -2088,7 +2106,7 @@ export function registerFinancialRoutes(
       res.json({
         admission: adm,
         client: clientRows[0] || null,
-        documents: docs.filter((d) => !d.deletedAt),
+        documents: visibleDocs,
         recalcScenarios: scenarios,
         legalProcesses: processes,
         legalMovements: movements,
