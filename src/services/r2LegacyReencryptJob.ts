@@ -104,6 +104,56 @@ export interface ReencryptJobState {
   lastProgressAt: string | null;
 }
 
+export const REENCRYPT_CRON_SECRET_ENV = 'R2_REENCRYPT_CRON_SECRET';
+
+export interface ReencryptCronSummary {
+  ok: true;
+  resumed: boolean;
+  status: ReencryptJobStatus;
+  running: boolean;
+  waitingResume: boolean;
+  stopRequested: boolean;
+  done: boolean;
+  processed: number;
+  total: number;
+  migrated: number;
+  failed: number;
+  bytes: number;
+  resumeCount: number;
+  lastProgressAt: string | null;
+  heartbeatAt: string | null;
+  finishedAt: string | null;
+}
+
+export function getConfiguredReencryptCronSecret(): string {
+  return String(process.env[REENCRYPT_CRON_SECRET_ENV] || '').trim();
+}
+
+export function isReencryptCronSecretConfigured(): boolean {
+  return getConfiguredReencryptCronSecret().length > 0;
+}
+
+export function toReencryptCronSummary(state: ReencryptJobState, resumed: boolean): ReencryptCronSummary {
+  return {
+    ok: true,
+    resumed,
+    status: state.status,
+    running: state.running,
+    waitingResume: state.waitingResume,
+    stopRequested: state.stopRequested,
+    done: !state.running,
+    processed: state.processed,
+    total: state.total,
+    migrated: state.migrated,
+    failed: state.failed,
+    bytes: state.bytes,
+    resumeCount: state.resumeCount,
+    lastProgressAt: state.lastProgressAt,
+    heartbeatAt: state.heartbeatAt,
+    finishedAt: state.finishedAt,
+  };
+}
+
 const DEFAULT_STATE_KEY = 'r2_legacy_reencrypt_job';
 let stateKey = DEFAULT_STATE_KEY;
 /** Heartbeat mais velho que isso = instância dona considerada morta. */
@@ -385,6 +435,17 @@ export async function resumeReencryptJobIfOrphaned(): Promise<boolean> {
   } finally {
     if (!handedOff) localBusy = false;
   }
+}
+
+/**
+ * Acionamento chamado por agendador externo (Scheduled Deployment / cron autenticado):
+ * tenta retomar um reenvio órfão imediatamente e retorna o resumo para o agendador saber
+ * se avançou, se outra instância já está processando ou se já terminou.
+ */
+export async function triggerScheduledReencryptResume(): Promise<ReencryptCronSummary> {
+  const resumed = await resumeReencryptJobIfOrphaned();
+  const state = await getReencryptJobState();
+  return toReencryptCronSummary(state, resumed);
 }
 
 /** Liga o vigia que retoma o reenvio sozinho ao subir o servidor e se a instância dona cair. */

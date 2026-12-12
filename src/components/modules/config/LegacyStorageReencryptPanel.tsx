@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { AlertTriangle, Loader2, Play, RefreshCw, ShieldAlert, ShieldCheck, Square } from 'lucide-react';
+import { AlertTriangle, Check, Clock, Copy, Loader2, Play, RefreshCw, ShieldAlert, ShieldCheck, Square } from 'lucide-react';
 import { apiFetch } from '../../../lib/api.ts';
 
 type SourceKey =
@@ -49,6 +49,7 @@ interface JobState {
   bytes: number;
   recentErrors: Array<{ documentId: number; source?: SourceKey; error: string; at: string }>;
   lastError: string | null;
+  cronTriggerConfigured?: boolean;
 }
 
 function formatBytes(n: number): string {
@@ -103,6 +104,7 @@ export default function LegacyStorageReencryptPanel() {
   const [loading, setLoading] = useState(false);
   const [starting, setStarting] = useState(false);
   const [resuming, setResuming] = useState(false);
+  const [copiedCronCmd, setCopiedCronCmd] = useState(false);
 
   const refresh = useCallback(async () => {
     setLoading(true);
@@ -190,6 +192,22 @@ export default function LegacyStorageReencryptPanel() {
   );
   const pending = (report?.totals['r2-s3'].documents || 0) + (report?.totals.bucket.documents || 0);
   const pct = job && job.total ? Math.min(100, Math.round((job.processed / job.total) * 100)) : 0;
+  const cronEndpointPath = '/api/migration/legacy-storage/reencrypt/cron';
+  const cronEndpointUrl =
+    typeof window !== 'undefined' && window.location?.origin
+      ? `${window.location.origin}${cronEndpointPath}`
+      : cronEndpointPath;
+  const cronCurlCommand = `curl -fsS -X POST "${cronEndpointUrl}" -H "Authorization: Bearer $R2_REENCRYPT_CRON_SECRET"`;
+
+  const copyCronCommand = async () => {
+    try {
+      await navigator.clipboard.writeText(cronCurlCommand);
+      setCopiedCronCmd(true);
+      window.setTimeout(() => setCopiedCronCmd(false), 2000);
+    } catch {
+      /* navegador bloqueou acesso à área de transferência */
+    }
+  };
 
   return (
     <div className="rounded-xl border border-slate-200 bg-white p-4 space-y-3 dark:border-slate-700 dark:bg-slate-900">
@@ -398,13 +416,69 @@ export default function LegacyStorageReencryptPanel() {
         </div>
       )}
 
+      <details className="rounded-lg border border-slate-200 bg-slate-50/70 px-3 py-2 text-[11px] text-slate-700 dark:border-slate-700 dark:bg-slate-950/40 dark:text-slate-300">
+        <summary className="flex cursor-pointer list-none items-center justify-between gap-2 font-semibold text-slate-800 dark:text-slate-100">
+          <span className="inline-flex items-center gap-1.5">
+            <Clock className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400" />
+            Acionamento agendado (avançar sem ninguém logado)
+          </span>
+          {job?.cronTriggerConfigured !== undefined && (
+            <span
+              className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                job.cronTriggerConfigured
+                  ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/70 dark:text-emerald-300'
+                  : 'bg-amber-100 text-amber-800 dark:bg-amber-950/70 dark:text-amber-300'
+              }`}
+            >
+              {job.cronTriggerConfigured ? 'Segredo configurado' : 'Segredo pendente'}
+            </span>
+          )}
+        </summary>
+        <div className="mt-2 space-y-2 text-[10px] leading-relaxed text-slate-600 dark:text-slate-300">
+          <p>
+            Para concluir grandes volumes em Autoscale sem depender de alguém manter o painel aberto, configure um
+            agendamento recorrente (ex.: Replit Scheduled Deployment ou cron HTTP a cada 2 a 5 minutos):
+          </p>
+          <ol className="list-decimal pl-4 space-y-1">
+            <li>
+              Defina o segredo <code className="font-mono font-semibold text-slate-800 dark:text-slate-100">R2_REENCRYPT_CRON_SECRET</code> nos Secrets do servidor com um token aleatório longo.
+            </li>
+            <li>
+              Agende uma requisição <code className="font-mono font-semibold">POST {cronEndpointPath}</code> enviando o cabeçalho{' '}
+              <code className="font-mono">Authorization: Bearer &lt;segredo&gt;</code> (ou{' '}
+              <code className="font-mono">x-cron-secret: &lt;segredo&gt;</code>). Chamadas sem o segredo válido recebem HTTP 401/403.
+            </li>
+            <li>
+              Cada chamada aciona a retomada imediata se o reenvio estiver pausado e retorna um resumo JSON com{' '}
+              <code className="font-mono">running</code>, <code className="font-mono">waitingResume</code>,{' '}
+              <code className="font-mono">processed</code>, <code className="font-mono">total</code> e{' '}
+              <code className="font-mono">done</code>. Quando <code className="font-mono">done</code> for{' '}
+              <code className="font-mono">true</code>, o agendamento já pode ser desativado.
+            </li>
+          </ol>
+          <div className="flex items-center gap-2 rounded-md border border-slate-200 bg-white px-2.5 py-1.5 dark:border-slate-700 dark:bg-slate-900">
+            <code className="flex-1 overflow-x-auto whitespace-nowrap font-mono text-[10px] text-slate-800 dark:text-slate-200">
+              {cronCurlCommand}
+            </code>
+            <button
+              type="button"
+              onClick={() => void copyCronCommand()}
+              className="inline-flex shrink-0 items-center gap-1 rounded border border-slate-200 px-2 py-1 text-[10px] font-semibold text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+            >
+              {copiedCronCmd ? <Check className="w-3 h-3 text-emerald-600" /> : <Copy className="w-3 h-3" />}
+              {copiedCronCmd ? 'Copiado' : 'Copiar'}
+            </button>
+          </div>
+        </div>
+      </details>
+
       <p className="text-[10px] text-slate-500 dark:text-slate-400">
         O objeto antigo no R2 só é apagado depois que o arquivo criptografado é relido e o SHA-256 confere. Arquivos do
         disco local nunca são apagados. O progresso fica salvo no banco: ao desligar por inatividade em Autoscale, a
-        concessão é liberada na hora para retomada imediata no próximo acesso (manter esta aba aberta ou agendar um ping
-        periódico em /api/health mantém o avanço contínuo). Pode ser interrompido e iniciado de novo: só os arquivos ainda
-        pendentes são processados. Anexos de WhatsApp, gravações de chamadas, arquivos de comunicação, anexos de processos
-        e backups do banco entram no mesmo reenvio.
+        concessão é liberada na hora para retomada imediata no próximo acesso ou pelo acionamento agendado em{' '}
+        {cronEndpointPath}. Pode ser interrompido e iniciado de novo: só os arquivos ainda pendentes são processados.
+        Anexos de WhatsApp, gravações de chamadas, arquivos de comunicação, anexos de processos e backups do banco entram
+        no mesmo reenvio.
       </p>
 
       {error && (

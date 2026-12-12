@@ -26,7 +26,7 @@ import {
   R2_MIGRATION_KEY_VERSION,
   r2MigrationCipherSize,
 } from '../services/r2MigrationSecurity.ts';
-import { resolveTrustedPublicOrigin } from '../utils/networkSecurity.ts';
+import { resolveTrustedPublicOrigin, timingSafeEqualStr } from '../utils/networkSecurity.ts';
 import { migrationHasPending, migrationObjectKey, R2_PART_BYTES, validPartNumbers, validateTransferSize } from '../utils/r2TransferPolicy.ts';
 import {
   canPreviewInline,
@@ -48,10 +48,14 @@ import {
 import { streamChunkEncryptedObject } from '../services/bucketObjectStream.ts';
 import { buildLegacyStorageReport, type LegacyScheme } from '../services/r2LegacyReencrypt.ts';
 import {
+  getConfiguredReencryptCronSecret,
   getReencryptJobState,
+  isReencryptCronSecretConfigured,
+  REENCRYPT_CRON_SECRET_ENV,
   requestReencryptJobStop,
   resumeReencryptJobIfOrphaned,
   startReencryptJob,
+  triggerScheduledReencryptResume,
 } from '../services/r2LegacyReencryptJob.ts';
 import {
   assignIntegrativeCodesBatch,
@@ -2138,7 +2142,11 @@ export function registerMigrationRoutes(
 
   app.get('/api/migration/legacy-storage/reencrypt', requireAuth, requireAdmin, async (_req: AuthRequest, res) => {
     try {
-      return res.json(await getReencryptJobState());
+      const state = await getReencryptJobState();
+      return res.json({
+        ...state,
+        cronTriggerConfigured: isReencryptCronSecretConfigured(),
+      });
     } catch (error) {
       return res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao ler o estado do reenvio.') });
     }
@@ -2185,6 +2193,34 @@ export function registerMigrationRoutes(
       return res.json({ resumed, state: await getReencryptJobState() });
     } catch (error) {
       return res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao retomar o reenvio.') });
+    }
+  });
+
+  // Acionamento agendado sem usuário logado (autenticado exclusivamente por R2_REENCRYPT_CRON_SECRET)
+  app.post('/api/migration/legacy-storage/reencrypt/cron', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+    const configuredSecret = getConfiguredReencryptCronSecret();
+    if (!configuredSecret) {
+      return res.status(403).json({
+        error: `Acionamento agendado desativado: configure o segredo ${REENCRYPT_CRON_SECRET_ENV} no servidor.`,
+      });
+    }
+
+    const authHeader = String(req.headers.authorization || '').trim();
+    const bearerMatch = /^Bearer\s+(.+)$/i.exec(authHeader);
+    const providedSecret = bearerMatch
+      ? bearerMatch[1].trim()
+      : String(req.headers['x-cron-secret'] || '').trim();
+
+    if (!providedSecret || !timingSafeEqualStr(providedSecret, configuredSecret)) {
+      return res.status(401).json({ error: 'Token de agendamento ausente ou inválido.' });
+    }
+
+    try {
+      const summary = await triggerScheduledReencryptResume();
+      return res.json(summary);
+    } catch (error) {
+      return res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao acionar o reenvio agendado.') });
     }
   });
 

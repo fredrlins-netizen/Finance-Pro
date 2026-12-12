@@ -19,7 +19,8 @@
     "test:streaming-uploads": "node --import tsx --test --test-force-exit --test-concurrency=1 src/routes/__tests__/streamingUploadsEndpoints.test.ts",
     "test:legal-tasks-uploads": "node --import tsx --test --test-force-exit --test-concurrency=1 src/routes/__tests__/legalAndTasksAttachmentsEndpoints.test.ts",
     "test:reencrypt-lease": "node --import tsx --test --test-force-exit --test-concurrency=1 src/services/__tests__/reencryptJobLease.test.ts",
-    "test:reencrypt-sources": "node --import tsx --test --test-force-exit --test-concurrency=1 src/services/__tests__/reencryptLegacySources.test.ts"
+    "test:reencrypt-sources": "node --import tsx --test --test-force-exit --test-concurrency=1 src/services/__tests__/reencryptLegacySources.test.ts",
+    "test:reencrypt-cron": "node --import tsx --test --test-force-exit --test-concurrency=1 src/routes/__tests__/reencryptCronEndpoint.test.ts"
   },
   "dependencies": {
     "@google/genai": "^3.3.0",
