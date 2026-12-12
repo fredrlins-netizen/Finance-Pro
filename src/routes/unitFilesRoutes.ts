@@ -1,5 +1,5 @@
 import { folderNodeId } from '../services/r2MigrationSecurity.ts';
-import { migratedFolderPath } from '../utils/folderPermissionPath.ts';
+import { canonicalFolderKey, migratedFolderPath, permissionFolderOf } from '../utils/folderPermissionPath.ts';
 import type { Express, RequestHandler } from 'express';
 import { and, desc, eq, isNull } from 'drizzle-orm';
 import { db } from '../db/index.ts';
@@ -158,7 +158,7 @@ function resolveDocTreePlacement(params: {
       key: `${uidPrefix}/CLIENTES/C${doc.clientId}/ADM-${doc.admissionId}`,
       label: admLabel,
       kind: 'admission',
-      rawPrefix: cleanUnitFolder,
+      rawPrefix: cleanUnitFolder || `ADM-${doc.admissionId}`,
       clientId: doc.clientId,
       admissionId: doc.admissionId,
     });
@@ -184,7 +184,7 @@ function resolveDocTreePlacement(params: {
         key: `${segments[segments.length - 1].key}/${sp}`,
         label: sp,
         kind: 'unit_folder',
-        rawPrefix: cleanUnitFolder,
+        rawPrefix: cleanUnitFolder || (doc.admissionId ? `ADM-${doc.admissionId}/${subAcc}` : subAcc),
         clientId: doc.clientId,
         admissionId: doc.admissionId,
       });
@@ -194,7 +194,7 @@ function resolveDocTreePlacement(params: {
   return {
     branch: 'clients',
     segments,
-    rawFolderPrefix: cleanUnitFolder,
+    rawFolderPrefix: permissionFolderOf(doc),
     treeNodePath: segments[segments.length - 1].key,
   };
 }
@@ -398,15 +398,20 @@ export function registerUnitFilesRoutes(app: Express, deps: UnitFilesDeps) {
 
         // Inclui pastas com regras explícitas onde o usuário tem permissão de visualizar (mesmo que vazias)
         for (const rule of allRules) {
-          if (rule.unitId === u.id && rule.folderPrefix && (rule.scope === 'unit' || rule.scope === 'all')) {
+          const cleanRulePrefix = normalizeFolderPath(rule.folderPrefix);
+          if (
+            rule.unitId === u.id &&
+            cleanRulePrefix &&
+            (rule.scope === 'unit' || (rule.scope === 'all' && !/^ADM-\d+(\/|$)/i.test(cleanRulePrefix)))
+          ) {
             const p = evaluateScopePermissions({
               authUser: req.authUser!,
               unitId: u.id,
               scopeKey: 'unitFiles',
-              folderPath: rule.folderPrefix,
+              folderPath: cleanRulePrefix,
               folderRules: allRules,
             });
-            if (p.view) ensureUnitSubfolderChain(rule.folderPrefix);
+            if (p.view) ensureUnitSubfolderChain(cleanRulePrefix);
           }
         }
       }
@@ -567,10 +572,11 @@ export function registerUnitFilesRoutes(app: Express, deps: UnitFilesDeps) {
       const admMap = new Map(allAdms.map((a) => [a.id, a]));
 
       const permUnitId = requestedUnitId || permittedUnits[0]?.id || req.activeUnitId || 1;
+      const isClientBranchNode = nodePath.includes('/CLIENTES');
       const folderPermissions = evaluateScopePermissions({
         authUser: req.authUser!,
         unitId: permUnitId,
-        scopeKey: 'unitFiles',
+        scopeKey: isClientBranchNode ? 'clientDocs' : 'unitFiles',
         folderPath: folderPrefix,
         folderRules: allRules,
       });
@@ -590,10 +596,10 @@ export function registerUnitFilesRoutes(app: Express, deps: UnitFilesDeps) {
               return false;
             }
           } else if (folderPrefix) {
-            const docFolder = normalizeFolderPath(d.unitFolderPath || '');
+            const docFolder = permissionFolderOf(d);
             if (includeSubfolders) {
               if (!folderMatchesPrefix(docFolder, folderPrefix)) return false;
-            } else if (docFolder.toLowerCase() !== folderPrefix.toLowerCase()) {
+            } else if (canonicalFolderKey(docFolder) !== canonicalFolderKey(folderPrefix)) {
               return false;
             }
           }

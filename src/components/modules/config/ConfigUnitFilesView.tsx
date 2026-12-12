@@ -564,8 +564,9 @@ export const ConfigUnitFilesView: React.FC<ConfigUnitFilesViewProps> = ({
                   const defaultUid =
                     selectedNode?.unitId ||
                     (selectedUnitId > 0 ? selectedUnitId : currentUser.defaultUnitId || fallbackUnits[0]?.id || 1);
+                  const isClientBranch = Boolean(selectedNode?.path.includes('/CLIENTES'));
                   setUploadUnitId(defaultUid);
-                  setUploadFolder(selectedNode?.rawFolderPrefix || 'ADMINISTRAÇÃO');
+                  setUploadFolder(!isClientBranch && selectedNode?.rawFolderPrefix ? selectedNode.rawFolderPrefix : 'ADMINISTRAÇÃO');
                   setUploadFile(null);
                   setUploadOpen(true);
                 }}
@@ -583,8 +584,10 @@ export const ConfigUnitFilesView: React.FC<ConfigUnitFilesViewProps> = ({
                   const defaultUid =
                     selectedNode?.unitId ||
                     (selectedUnitId > 0 ? selectedUnitId : currentUser.defaultUnitId || fallbackUnits[0]?.id || 1);
+                  const isClientBranch = Boolean(selectedNode?.path.includes('/CLIENTES'));
                   setPermUnitId(defaultUid);
                   setRulePrefix(selectedNode?.rawFolderPrefix || '');
+                  if (isClientBranch) setRuleScope('client');
                   setRuleEditId(null);
                   setPermModalOpen(true);
                   loadFolderRules(defaultUid);
@@ -1334,7 +1337,7 @@ export const ConfigUnitFilesView: React.FC<ConfigUnitFilesViewProps> = ({
                     type="text"
                     value={rulePrefix}
                     onChange={(e) => setRulePrefix(e.target.value)}
-                    placeholder="Ex: ADMINISTRAÇÃO"
+                    placeholder="Ex: ADMINISTRAÇÃO ou ADM-12/Procurações"
                     className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-1.5 text-slate-900 dark:text-slate-100"
                   />
                 </div>

@@ -42,11 +42,15 @@ const restrictedUser = {
 };
 
 /** Regra como gravada por POST /api/config/folder-permissions/save. */
-function rule(folderPrefix: string, perms: { view?: Tri; download?: Tri }, target: { user?: number } = {}) {
+function rule(
+  folderPrefix: string,
+  perms: { view?: Tri; download?: Tri },
+  opts: { user?: number; scope?: 'all' | 'unit' | 'client' } = {}
+) {
   return {
-    id: ruleSeq++, unitId: UNIT, scope: 'all', folderPrefix,
+    id: ruleSeq++, unitId: UNIT, scope: opts.scope ?? 'all', folderPrefix,
     folderNodeId: folderPrefix ? folderNodeId(UNIT, migratedFolderPath(folderPrefix)) : null,
-    targetType: target.user ? 'user' : 'group', targetId: target.user ?? GROUP,
+    targetType: opts.user ? 'user' : 'group', targetId: opts.user ?? GROUP,
     canView: perms.view ?? 'inherit', canPrint: 'inherit', canDownload: perms.download ?? 'inherit',
     canEdit: 'inherit', canDelete: 'inherit', createdBy: 'teste', createdAt: new Date(), updatedAt: new Date(),
   } as any;
@@ -65,11 +69,52 @@ function migratedDoc(sourcePath: string, version = 1, extra: Record<string, unkn
   return doc;
 }
 
+/** Documento de cliente/admissão migrado sem pasta da unidade (relativeSubpath dentro da admissão). */
+function migratedAdmissionDoc(
+  admissionId: number,
+  relSourcePath: string,
+  version = 1,
+  extra: Record<string, unknown> = {}
+) {
+  const segments = limitFolderSegments(relSourcePath.split('/'));
+  const fileName = versionedFileName(segments[segments.length - 1], version);
+  const relDir = segments.slice(0, -1).join('/');
+  const relativeSubpath = relDir ? `${relDir}/${fileName}` : fileName;
+  const doc = {
+    unitId: UNIT, scope: 'client', clientId: 100 + admissionId, admissionId, isInterlinked: false,
+    unitFolderPath: '', relativeSubpath, fileName, ...extra,
+  } as any;
+  doc.folderNodeId = folderNodeChain(UNIT, permissionFolderOf(doc)).at(-1)?.id ?? null;
+  return doc;
+}
+
+/** Documento interligado migrado (cliente/admissão dentro de uma pasta departamental da unidade). */
+function migratedInterlinkedDoc(
+  admissionId: number,
+  unitSourceDir: string,
+  relSourcePath: string,
+  version = 1
+) {
+  const unitSegs = limitFolderSegments(unitSourceDir.split('/'));
+  const relSegs = limitFolderSegments(relSourcePath.split('/'));
+  const fileName = versionedFileName(relSegs[relSegs.length - 1], version);
+  const relDir = relSegs.slice(0, -1).join('/');
+  const unitFolderPath = [...unitSegs, ...(relDir ? [relDir] : [])].join('/');
+  const relativeSubpath = relDir ? `${relDir}/${fileName}` : fileName;
+  const doc = {
+    unitId: UNIT, scope: 'client', clientId: 100 + admissionId, admissionId, isInterlinked: true,
+    unitFolderPath, relativeSubpath, fileName,
+  } as any;
+  doc.folderNodeId = folderNodeChain(UNIT, permissionFolderOf(doc)).at(-1)?.id ?? null;
+  return doc;
+}
+
 function access(doc: any, rules: any[], who: any = user) {
   // 'direct' é o contexto de /api/documents/:id/download e /api/vault/i/:code; 'unit_browser' o da listagem.
   return {
     direct: evaluateDocumentAccess({ authUser: who, doc, folderRules: rules, context: 'direct' }),
     browser: evaluateDocumentAccess({ authUser: who, doc, folderRules: rules, context: 'unit_browser' }),
+    dossier: evaluateDocumentAccess({ authUser: who, doc, folderRules: rules, context: 'client_dossier' }),
   };
 }
 
@@ -156,4 +201,114 @@ test('regra salva antes da migração tem o mesmo folder_node_id da pasta migrad
   assert.equal(ancestors.at(-1), deep.folderNodeId);
   // Diferença de maiúsculas/acentos NFD no cadastro da regra gera o mesmo vínculo.
   assert.equal(rule('administração'.normalize('NFD'), {}).folderNodeId, parent.folderNodeId);
+});
+
+test('regra "negar" em subpasta de admissão bloqueia visualizar e baixar arquivos migrados dessa admissão', () => {
+  const rules = [rule('ADM-55/Procurações', { view: 'deny' }, { scope: 'client' })];
+  const denied = access(migratedAdmissionDoc(55, 'Procurações/Assinadas/proc.pdf'), rules);
+  const sibling = access(migratedAdmissionDoc(55, 'Comprovantes/conta.pdf'), rules);
+  const otherAdm = access(migratedAdmissionDoc(56, 'Procurações/Assinadas/proc.pdf'), rules);
+
+  for (const ctx of [denied.direct, denied.browser, denied.dossier]) {
+    assert.equal(ctx.view, false);
+    assert.equal(ctx.download, false);
+  }
+  for (const ctx of [sibling.direct, sibling.browser, otherAdm.direct, otherAdm.browser]) {
+    assert.equal(ctx.view, true);
+    assert.equal(ctx.download, true);
+  }
+});
+
+test('negar só o download em subpasta de admissão mantém a visualização', () => {
+  const rules = [rule('ADM-55/Procurações', { download: 'deny' }, { scope: 'client' })];
+  const r = access(migratedAdmissionDoc(55, 'Procurações/proc.pdf'), rules);
+  for (const ctx of [r.direct, r.browser, r.dossier]) {
+    assert.equal(ctx.view, true);
+    assert.equal(ctx.download, false);
+  }
+});
+
+test('"permitir" na raiz da admissão é herdado pelas subpastas, e "negar" em subpasta vence', () => {
+  const rules = [
+    rule('ADM-55', { view: 'allow', download: 'allow' }, { user: restrictedUser.id, scope: 'client' }),
+    rule('ADM-55/Sigiloso', { view: 'deny' }, { user: restrictedUser.id, scope: 'client' }),
+  ];
+  const rootFile = access(migratedAdmissionDoc(55, 'rg.pdf'), rules, restrictedUser);
+  const child = access(migratedAdmissionDoc(55, 'Procurações/Assinadas/proc.pdf'), rules, restrictedUser);
+  const secret = access(migratedAdmissionDoc(55, 'Sigiloso/Laudos/laudo.pdf'), rules, restrictedUser);
+  const otherAdm = access(migratedAdmissionDoc(56, 'Procurações/proc.pdf'), rules, restrictedUser);
+
+  for (const ctx of [rootFile.direct, rootFile.browser, child.direct, child.browser]) {
+    assert.equal(ctx.view, true);
+    assert.equal(ctx.download, true);
+  }
+  for (const ctx of [secret.direct, secret.browser, otherAdm.direct, otherAdm.browser]) {
+    assert.equal(ctx.view, false);
+    assert.equal(ctx.download, false);
+  }
+});
+
+test('subpasta de admissão com nome longo (> 250) e NFD bate com a regra e com o folder_node_id', () => {
+  const admRule = rule(`ADM-55/${LONG.normalize('NFC')}`, { view: 'deny' }, { scope: 'client' });
+  const docNfc = migratedAdmissionDoc(55, `${LONG.normalize('NFC')}/Sub/contrato.pdf`, 2);
+  const rNfc = access(docNfc, [admRule]);
+  assert.equal(rNfc.direct.view, false);
+  assert.equal(rNfc.direct.download, false);
+  assert.equal(rNfc.browser.view, false);
+  const ancestors = folderNodeIdsForPath(UNIT, permissionFolderOf(docNfc));
+  assert.ok(ancestors.includes(admRule.folderNodeId));
+  assert.equal(ancestors.at(-1), docNfc.folderNodeId);
+
+  // Mesmo quando o arquivo veio em NFD (macOS) com nome longo reduzido, a regra em NFC continua bloqueando.
+  const docNfd = migratedAdmissionDoc(55, `${LONG.normalize('NFD')}/Sub/contrato.pdf`, 2);
+  const rNfd = access(docNfd, [admRule]);
+  assert.equal(rNfd.direct.view, false);
+  assert.equal(rNfd.direct.download, false);
+  assert.equal(rNfd.browser.view, false);
+});
+
+test('documento interligado respeita regras de pasta nos contextos direct e unit_browser', () => {
+  const doc = migratedInterlinkedDoc(55, 'ADMINISTRAÇÃO/RH/Contrato 101', 'Procurações/proc.pdf');
+
+  // Regra scope=all negando a pasta-pai bloqueia em direct, unit_browser e client_dossier.
+  const denyAll = access(doc, [rule('ADMINISTRAÇÃO/RH', { view: 'deny' }, { scope: 'all' })]);
+  for (const ctx of [denyAll.direct, denyAll.browser, denyAll.dossier]) {
+    assert.equal(ctx.view, false);
+    assert.equal(ctx.download, false);
+  }
+
+  // Regra scope=unit negando visualização bloqueia no navegador da unidade (interseção), mas mantém direct via dossiê de cliente.
+  const denyUnitView = access(doc, [rule('ADMINISTRAÇÃO/RH', { view: 'deny' }, { scope: 'unit' })]);
+  assert.equal(denyUnitView.browser.view, false);
+  assert.equal(denyUnitView.browser.download, false);
+  assert.equal(denyUnitView.direct.view, true);
+  assert.equal(denyUnitView.direct.download, true);
+
+  // Regra scope=unit negando apenas download bloqueia download tanto em unit_browser quanto em direct.
+  const denyUnitDl = access(doc, [rule('ADMINISTRAÇÃO/RH', { download: 'deny' }, { scope: 'unit' })]);
+  assert.equal(denyUnitDl.browser.view, true);
+  assert.equal(denyUnitDl.browser.download, false);
+  assert.equal(denyUnitDl.direct.view, true);
+  assert.equal(denyUnitDl.direct.download, false);
+
+  // Usuário restrito: permitir na pasta-pai libera direct e unit_browser; negar em subpasta específica bloqueia ambos.
+  const restrictedRules = [
+    rule('ADMINISTRAÇÃO/RH', { view: 'allow', download: 'allow' }, { user: restrictedUser.id, scope: 'all' }),
+    rule('ADMINISTRAÇÃO/RH/Contrato 101/Sigiloso', { view: 'deny' }, { user: restrictedUser.id, scope: 'all' }),
+  ];
+  const allowedInterlinked = access(doc, restrictedRules, restrictedUser);
+  assert.equal(allowedInterlinked.direct.view, true);
+  assert.equal(allowedInterlinked.direct.download, true);
+  assert.equal(allowedInterlinked.browser.view, true);
+  assert.equal(allowedInterlinked.browser.download, true);
+
+  const secretInterlinked = access(
+    migratedInterlinkedDoc(55, 'ADMINISTRAÇÃO/RH/Contrato 101', 'Sigiloso/laudo.pdf'),
+    restrictedRules,
+    restrictedUser
+  );
+  assert.equal(secretInterlinked.direct.view, false);
+  assert.equal(secretInterlinked.direct.download, false);
+  assert.equal(secretInterlinked.browser.view, false);
+  assert.equal(secretInterlinked.browser.download, false);
 });

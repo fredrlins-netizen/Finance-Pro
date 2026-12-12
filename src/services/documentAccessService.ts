@@ -8,7 +8,7 @@ import {
   type PermissionTriState,
 } from '../db/schema.ts';
 import type { AuthRequest } from '../middleware/auth.ts';
-import { folderKeyMatchesPrefix, folderPrefixDepth } from '../utils/folderPermissionPath.ts';
+import { folderKeyMatchesPrefix, folderPrefixDepth, permissionFolderOf } from '../utils/folderPermissionPath.ts';
 
 export type DocActionKey = 'view' | 'print' | 'download' | 'edit' | 'delete';
 export type FolderRuleRow = typeof folderPermissionRules.$inferSelect;
@@ -201,6 +201,7 @@ export function evaluateDocumentAccess(params: {
     unitId: number;
     scope?: string | null;
     clientId?: number | null;
+    admissionId?: number | null;
     unitFolderPath?: string | null;
     relativeSubpath?: string | null;
     isInterlinked?: boolean | null;
@@ -214,7 +215,7 @@ export function evaluateDocumentAccess(params: {
   }
 
   const unitId = Number(doc.unitId || 1);
-  const folderPath = normalizeFolderPath(doc.unitFolderPath || doc.relativeSubpath || '');
+  const folderPath = permissionFolderOf(doc);
   const isUnitDoc = doc.scope === 'unit' || !doc.clientId;
   const isInterlinked = Boolean(doc.isInterlinked || (doc.clientId && doc.unitFolderPath));
 
