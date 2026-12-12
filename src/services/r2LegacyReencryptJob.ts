@@ -60,6 +60,8 @@ interface PersistedJob {
   ownerId: string | null;
   /** Epoch em ms segundo o relógio do banco. */
   heartbeatAt: number | null;
+  /** Horário ISO do último item processado (para mostrar quando o reenvio avançou pela última vez). */
+  lastProgressAt: string | null;
   resumeCount: number;
   lastResumedAt: string | null;
   /** Quedas seguidas por erro inesperado sem avanço; ao atingir o limite o reenvio para com status "error". */
@@ -99,6 +101,7 @@ export interface ReencryptJobState {
   resumeCount: number;
   lastResumedAt: string | null;
   heartbeatAt: string | null;
+  lastProgressAt: string | null;
 }
 
 const DEFAULT_STATE_KEY = 'r2_legacy_reencrypt_job';
@@ -138,6 +141,7 @@ function emptyJob(): PersistedJob {
     lastError: null,
     ownerId: null,
     heartbeatAt: null,
+    lastProgressAt: null,
     resumeCount: 0,
     lastResumedAt: null,
     crashCount: 0,
@@ -215,8 +219,10 @@ export async function claimReencryptLease(claimerId: string = instanceId): Promi
 interface LocalRun {
   ownerId: string;
   job: PersistedJob;
-  /** Parar por pedido do usuário (vem do banco) ou porque a concessão foi perdida. */
+  /** Parar por pedido do usuário (vem do banco), encerramento da instância ou concessão perdida. */
   stop: boolean;
+  /** Encerramento limpo (SIGTERM/SIGINT): solta a concessão mantendo status="running" para retomada imediata. */
+  shuttingDown: boolean;
   leaseLost: boolean;
   dirty: boolean;
 }
@@ -225,6 +231,7 @@ let local: LocalRun | null = null;
 let activeRunPromise: Promise<void> | null = null;
 /** Trava síncrona: impede duas execuções na mesma instância (duplo clique / vigia + botão). */
 let localBusy = false;
+let initialWatchTimer: NodeJS.Timeout | null = null;
 let watcher: NodeJS.Timeout | null = null;
 
 function toPublicState(job: PersistedJob, nowMs: number): ReencryptJobState {
@@ -252,6 +259,7 @@ function toPublicState(job: PersistedJob, nowMs: number): ReencryptJobState {
     resumeCount: job.resumeCount,
     lastResumedAt: job.lastResumedAt,
     heartbeatAt: job.heartbeatAt ? new Date(Number(job.heartbeatAt)).toISOString() : null,
+    lastProgressAt: job.lastProgressAt,
   };
 }
 
@@ -381,15 +389,107 @@ export async function resumeReencryptJobIfOrphaned(): Promise<boolean> {
 
 /** Liga o vigia que retoma o reenvio sozinho ao subir o servidor e se a instância dona cair. */
 export function startReencryptResumeWatcher(): void {
-  if (watcher) return;
+  if (watcher || initialWatchTimer) return;
   const tick = () => {
     void resumeReencryptJobIfOrphaned().catch((err) => {
       console.warn('[r2-reencrypt] falha ao verificar retomada:', err instanceof Error ? err.message : err);
     });
   };
-  setTimeout(tick, 5_000).unref();
+  initialWatchTimer = setTimeout(() => {
+    initialWatchTimer = null;
+    tick();
+  }, 2_000);
+  initialWatchTimer.unref();
   watcher = setInterval(tick, WATCH_INTERVAL_MS);
   watcher.unref();
+}
+
+export function stopReencryptResumeWatcher(): void {
+  if (initialWatchTimer) {
+    clearTimeout(initialWatchTimer);
+    initialWatchTimer = null;
+  }
+  if (watcher) {
+    clearInterval(watcher);
+    watcher = null;
+  }
+}
+
+async function releaseLeaseInDb(run: LocalRun): Promise<boolean> {
+  if (flushing) await flushing;
+  const snapshot = { ...run.job, recentErrors: [...run.job.recentErrors] };
+  return mutateJob((cur, nowMs) => {
+    if (cur.status !== 'running' || cur.ownerId !== run.ownerId) return { next: null, result: false };
+    const stopRequested = cur.stopRequested || snapshot.stopRequested;
+    if (stopRequested) {
+      const next: PersistedJob = {
+        ...snapshot,
+        status: 'stopped',
+        stopRequested: true,
+        finishedAt: new Date(nowMs).toISOString(),
+        ownerId: null,
+        heartbeatAt: null,
+        resumeCount: cur.resumeCount,
+        lastResumedAt: cur.lastResumedAt,
+      };
+      return { next, result: true };
+    }
+    const next: PersistedJob = {
+      ...snapshot,
+      status: 'running',
+      stopRequested: false,
+      ownerId: null,
+      heartbeatAt: null,
+      resumeCount: cur.resumeCount,
+      lastResumedAt: cur.lastResumedAt,
+    };
+    return { next, result: true };
+  });
+}
+
+/**
+ * Chamado ao receber SIGTERM/SIGINT: interrompe novos itens, grava o progresso mais recente
+ * e libera a concessão (ownerId/heartbeatAt = null) mantendo status="running" para que a
+ * próxima instância retome imediatamente sem esperar o vencimento de LEASE_MS (~90 s).
+ */
+export async function releaseReencryptLeaseOnShutdown(graceMs = 3_000): Promise<boolean> {
+  stopReencryptResumeWatcher();
+  const run = local;
+  const promise = activeRunPromise;
+  if (!run) return false;
+
+  run.shuttingDown = true;
+  run.stop = true;
+
+  if (promise) {
+    let settled = false;
+    let timer: NodeJS.Timeout | null = null;
+    try {
+      await Promise.race([
+        promise.then(() => {
+          settled = true;
+        }),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, Math.max(0, graceMs));
+          timer.unref();
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+    if (settled) return true;
+  }
+
+  // Algum worker ainda está em transferência pesada e o prazo de encerramento esgotou:
+  // marca a concessão como perdida localmente (evita sobrescrita tardia) e libera no banco agora.
+  run.leaseLost = true;
+  const released = await releaseLeaseInDb(run);
+  if (released) {
+    console.log(
+      `[r2-reencrypt] concessão liberada no encerramento (${run.job.processed}/${run.job.total}); retomada imediata disponível.`
+    );
+  }
+  return released;
 }
 
 // ---------------------------------------------------------------------------
@@ -401,6 +501,7 @@ function launchRun(cfg: CloudflareR2Config, job: PersistedJob) {
     ownerId: job.ownerId || instanceId,
     job: { ...job, recentErrors: [...job.recentErrors] },
     stop: false,
+    shuttingDown: false,
     leaseLost: false,
     dirty: false,
   };
@@ -467,6 +568,67 @@ async function finish(run: LocalRun, err: unknown) {
   if (run.leaseLost) return;
   const errMsg = err ? (err instanceof Error ? err.message : String(err)) : null;
   const snapshot = { ...run.job, recentErrors: [...run.job.recentErrors] };
+
+  if (run.shuttingDown) {
+    const outcome = await mutateJob<PersistedJob | 'released' | null>((cur, nowMs) => {
+      if (cur.status !== 'running' || cur.ownerId !== run.ownerId) return { next: null, result: null };
+      const stopRequested = cur.stopRequested || snapshot.stopRequested;
+      if (stopRequested) {
+        const next: PersistedJob = {
+          ...snapshot,
+          stopRequested: true,
+          lastError: errMsg || snapshot.lastError,
+          status: 'stopped',
+          finishedAt: new Date(nowMs).toISOString(),
+          ownerId: null,
+          heartbeatAt: null,
+          resumeCount: cur.resumeCount,
+          lastResumedAt: cur.lastResumedAt,
+        };
+        return { next, result: next };
+      }
+      const next: PersistedJob = {
+        ...snapshot,
+        status: 'running',
+        stopRequested: false,
+        ownerId: null,
+        heartbeatAt: null,
+        resumeCount: cur.resumeCount,
+        lastResumedAt: cur.lastResumedAt,
+      };
+      return { next, result: 'released' as const };
+    });
+    if (outcome === 'released') {
+      console.log(
+        `[r2-reencrypt] concessão liberada no encerramento (${snapshot.processed}/${snapshot.total}); retomada imediata disponível.`
+      );
+      return;
+    }
+    if (!outcome) return;
+    await db.insert(auditLogs).values({
+      userId: outcome.actorId,
+      userName: outcome.startedBy || 'Sistema',
+      action: 'R2_LEGACY_REENCRYPT',
+      entityType: 'document_object',
+      entityId: outcome.unitId ? `unit:${outcome.unitId}` : 'all',
+      details: {
+        schemes: outcome.schemes,
+        limit: outcome.limit,
+        processed: outcome.processed,
+        migrated: outcome.migrated,
+        failed: outcome.failed,
+        oldObjectsDeleted: outcome.oldObjectsDeleted,
+        oldObjectsKept: outcome.oldObjectsKept,
+        bytes: outcome.bytes,
+        stopped: true,
+        status: outcome.status,
+        resumeCount: outcome.resumeCount,
+      },
+      unitId: outcome.unitId,
+    });
+    return;
+  }
+
   const final = await mutateJob((cur, nowMs) => {
     if (cur.status !== 'running' || cur.ownerId !== run.ownerId) return { next: null, result: null };
     const stopRequested = cur.stopRequested || snapshot.stopRequested;
@@ -575,6 +737,7 @@ async function runJob(cfg: CloudflareR2Config, run: LocalRun) {
     page.forEach((d, idx) => {
       if (seenUris.has(d.storageUri)) {
         job.processed++;
+        job.lastProgressAt = new Date().toISOString();
         markDone(idx);
         return;
       }
@@ -592,6 +755,7 @@ async function runJob(cfg: CloudflareR2Config, run: LocalRun) {
           const fresh = await currentStorageUri(src, obj.id);
           if (fresh !== obj.storageUri) {
             job.processed++;
+            job.lastProgressAt = new Date().toISOString();
             markDone(idx);
             continue;
           }
@@ -600,6 +764,7 @@ async function runJob(cfg: CloudflareR2Config, run: LocalRun) {
           outcome = { status: 'failed', error: err instanceof Error ? err.message : String(err) };
         }
         job.processed++;
+        job.lastProgressAt = new Date().toISOString();
         if (outcome.status === 'migrated') {
           job.migrated += outcome.recordsUpdated;
           job.bytes += outcome.bytes;

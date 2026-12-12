@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Loader2, RefreshCw, ShieldAlert, ShieldCheck, Square } from 'lucide-react';
+import { AlertTriangle, Loader2, Play, RefreshCw, ShieldAlert, ShieldCheck, Square } from 'lucide-react';
 import { apiFetch } from '../../../lib/api.ts';
 
 type SourceKey =
@@ -33,6 +33,8 @@ interface JobState {
   waitingResume: boolean;
   resumeCount: number;
   lastResumedAt: string | null;
+  heartbeatAt: string | null;
+  lastProgressAt: string | null;
   startedAt: string | null;
   finishedAt: string | null;
   startedBy: string | null;
@@ -53,6 +55,22 @@ function formatBytes(n: number): string {
   const units = ['B', 'KB', 'MB', 'GB', 'TB'];
   const i = Math.min(units.length - 1, Math.floor(Math.log(n) / Math.log(1024)));
   return `${(n / 1024 ** i).toFixed(i ? 1 : 0)} ${units[i]}`;
+}
+
+function formatDateTimeWithRelative(iso: string | null): string | null {
+  if (!iso) return null;
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return null;
+  const formatted = date.toLocaleString('pt-BR');
+  const diffMs = Math.max(0, Date.now() - date.getTime());
+  const diffMin = Math.floor(diffMs / 60_000);
+  if (diffMin < 1) return `${formatted} (agora há pouco)`;
+  if (diffMin < 60) return `${formatted} (há ${diffMin} min)`;
+  const diffHours = Math.floor(diffMin / 60);
+  const remMin = diffMin % 60;
+  if (diffHours < 24) return `${formatted} (há ${diffHours}h${remMin ? ` ${remMin}min` : ''})`;
+  const diffDays = Math.floor(diffHours / 24);
+  return `${formatted} (há ${diffDays} dia${diffDays > 1 ? 's' : ''})`;
 }
 
 const SOURCE_LABEL: Record<SourceKey, string> = {
@@ -82,6 +100,7 @@ export default function LegacyStorageReencryptPanel() {
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
   const [starting, setStarting] = useState(false);
+  const [resuming, setResuming] = useState(false);
 
   const refresh = useCallback(async () => {
     setLoading(true);
@@ -145,6 +164,22 @@ export default function LegacyStorageReencryptPanel() {
       setJob(r.state);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Erro ao interromper.');
+    }
+  };
+
+  const resumeNow = async () => {
+    if (resuming) return;
+    setError('');
+    setResuming(true);
+    try {
+      const r = await apiFetch<{ resumed: boolean; state: JobState }>('/api/migration/legacy-storage/reencrypt/resume', {
+        method: 'POST',
+      });
+      setJob(r.state);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Erro ao retomar o reenvio.');
+    } finally {
+      setResuming(false);
     }
   };
 
@@ -230,7 +265,10 @@ export default function LegacyStorageReencryptPanel() {
             </span>
           </div>
           <div className="h-1.5 rounded bg-slate-200 dark:bg-slate-800">
-            <div className="h-1.5 rounded bg-emerald-600" style={{ width: `${pct}%` }} />
+            <div
+              className={`h-1.5 rounded ${job.running && job.waitingResume && !job.stopRequested ? 'bg-amber-500' : 'bg-emerald-600'}`}
+              style={{ width: `${pct}%` }}
+            />
           </div>
           <div className="text-[11px] text-slate-600 dark:text-slate-300 tabular-nums">
             {job.migrated.toLocaleString('pt-BR')} criptografado(s) · {formatBytes(job.bytes)} ·{' '}
@@ -238,6 +276,42 @@ export default function LegacyStorageReencryptPanel() {
             {job.oldObjectsKept ? `${job.oldObjectsKept.toLocaleString('pt-BR')} mantido(s) · ` : ''}
             <span className={job.failed ? 'text-red-700 dark:text-red-300' : ''}>{job.failed} falha(s)</span>
           </div>
+          {job.running && job.waitingResume && !job.stopRequested && (
+            <div className="rounded-md border border-amber-300 bg-amber-50 px-2.5 py-2 text-[11px] text-amber-900 space-y-1.5 dark:border-amber-700/70 dark:bg-amber-950/50 dark:text-amber-200">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1.5 font-semibold">
+                  <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                  Aguardando retomada — nenhuma instância processando agora
+                </span>
+                <button
+                  type="button"
+                  onClick={() => void resumeNow()}
+                  disabled={resuming}
+                  className="inline-flex items-center gap-1 rounded-md bg-amber-700 px-2.5 py-1 text-[10px] font-bold text-white hover:bg-amber-800 disabled:opacity-50"
+                >
+                  {resuming ? <Loader2 className="w-3 h-3 animate-spin" /> : <Play className="w-3 h-3" />}
+                  Retomar agora
+                </button>
+              </div>
+              <p className="text-[10px] leading-relaxed">
+                Em Autoscale, o servidor pode hibernar quando ninguém está usando o sistema e pausar o reenvio. O
+                progresso está salvo no banco e retoma automaticamente em poucos segundos com qualquer acesso ao sistema,
+                ou imediatamente clicando em &quot;Retomar agora&quot;.
+              </p>
+              {(job.lastProgressAt || job.heartbeatAt || job.startedAt) && (
+                <p className="text-[10px] font-medium">
+                  Último avanço:{' '}
+                  {formatDateTimeWithRelative(job.lastProgressAt || job.heartbeatAt || job.startedAt)}
+                </p>
+              )}
+            </div>
+          )}
+          {job.running && !job.waitingResume && !job.stopRequested && job.lastProgressAt && (
+            <p className="text-[10px] text-slate-500 dark:text-slate-400">
+              Último avanço: {formatDateTimeWithRelative(job.lastProgressAt)} · Manter esta tela aberta mantém o servidor
+              ativo em Autoscale.
+            </p>
+          )}
           {job.resumeCount > 0 && (
             <p className="text-[10px] text-slate-500 dark:text-slate-400">
               Retomado automaticamente {job.resumeCount}× após reinício do servidor
@@ -324,9 +398,11 @@ export default function LegacyStorageReencryptPanel() {
 
       <p className="text-[10px] text-slate-500 dark:text-slate-400">
         O objeto antigo no R2 só é apagado depois que o arquivo criptografado é relido e o SHA-256 confere. Arquivos do
-        disco local nunca são apagados. O progresso fica salvo no banco: se o servidor reiniciar, o reenvio continua
-        sozinho de onde parou. Pode ser interrompido e iniciado de novo: só os arquivos ainda pendentes são processados.
-        Anexos de WhatsApp, gravações de chamadas, arquivos de comunicação e anexos de processos entram no mesmo reenvio.
+        disco local nunca são apagados. O progresso fica salvo no banco: ao desligar por inatividade em Autoscale, a
+        concessão é liberada na hora para retomada imediata no próximo acesso (manter esta aba aberta ou agendar um ping
+        periódico em /api/health mantém o avanço contínuo). Pode ser interrompido e iniciado de novo: só os arquivos ainda
+        pendentes são processados. Anexos de WhatsApp, gravações de chamadas, arquivos de comunicação e anexos de processos
+        entram no mesmo reenvio.
       </p>
 
       {error && (

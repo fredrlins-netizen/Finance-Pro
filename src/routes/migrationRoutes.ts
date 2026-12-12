@@ -50,6 +50,7 @@ import { buildLegacyStorageReport, type LegacyScheme } from '../services/r2Legac
 import {
   getReencryptJobState,
   requestReencryptJobStop,
+  resumeReencryptJobIfOrphaned,
   startReencryptJob,
 } from '../services/r2LegacyReencryptJob.ts';
 import {
@@ -2163,6 +2164,15 @@ export function registerMigrationRoutes(
       return res.json({ stopping, state: await getReencryptJobState() });
     } catch (error) {
       return res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao interromper o reenvio.') });
+    }
+  });
+
+  app.post('/api/migration/legacy-storage/reencrypt/resume', requireAuth, requireAdmin, async (_req: AuthRequest, res) => {
+    try {
+      const resumed = await resumeReencryptJobIfOrphaned();
+      return res.json({ resumed, state: await getReencryptJobState() });
+    } catch (error) {
+      return res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao retomar o reenvio.') });
     }
   });
 

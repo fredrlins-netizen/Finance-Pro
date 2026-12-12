@@ -114,6 +114,7 @@ const {
   __testing,
   claimReencryptLease,
   getReencryptJobState,
+  releaseReencryptLeaseOnShutdown,
   requestReencryptJobStop,
   resumeReencryptJobIfOrphaned,
   startReencryptJob,
@@ -506,6 +507,84 @@ test('falha na conferência do SHA-256 mantém o cadastro em r2-s3:// e nunca ap
     );
   } finally {
     r2Interceptor = null;
+    __testing.resetInstanceId();
+  }
+});
+
+test('releaseReencryptLeaseOnShutdown libera a concessão na hora e permite retomada imediata sem esperar LEASE_MS', async () => {
+  r2Log.length = 0;
+  const { unitId, docs } = await createTestUnitWithDocs('e2e-sigterm-release', [8_000, 10_000, 12_000, 9_000]);
+  const [, d2] = docs;
+
+  await setJob({ status: 'idle', ownerId: null, heartbeatAt: null, stopRequested: false, lastProgressAt: null });
+  __testing.setInstanceId('instancia-SIGTERM-A');
+
+  // Retém d2 no GET legado para simular uma transferência em andamento quando o SIGTERM chega.
+  const heldResponses: http.ServerResponse[] = [];
+  let d2Held = false;
+  r2Interceptor = (req, res, reqPath) => {
+    if (req.method === 'GET' && reqPath === d2.legacyPath) {
+      d2Held = true;
+      heldResponses.push(res);
+      return true;
+    }
+    return false;
+  };
+
+  try {
+    await startReencryptJob({
+      unitId,
+      schemes: ['r2-s3'],
+      concurrency: 1,
+      actor: { id: 0, name: 'Teste' },
+    });
+
+    // Aguarda d1 concluir (lastProgressAt preenchido) e o worker estacionar em d2.
+    await waitFor(
+      async () => {
+        const s = await getReencryptJobState();
+        return d2Held && s.processed === 1 && Boolean(s.lastProgressAt);
+      },
+      5_000,
+      'd1 concluir e d2 ficar retido'
+    );
+
+    // Simula SIGTERM com prazo curto (100 ms): d2 ainda está retido, então a concessão é liberada à força.
+    const released = await releaseReencryptLeaseOnShutdown(100);
+    assert.equal(released, true);
+
+    // Libera a conexão retida da instância A (que já marcou leaseLost = true).
+    r2Interceptor = null;
+    for (const res of heldResponses.splice(0)) res.destroy();
+
+    // Estado no banco: ainda running, sem dono, aguardando retomada e com lastProgressAt salvo.
+    const afterShutdown = await getReencryptJobState();
+    assert.equal(afterShutdown.status, 'running');
+    assert.equal(afterShutdown.running, true);
+    assert.equal(afterShutdown.waitingResume, true);
+    assert.equal(afterShutdown.heartbeatAt, null);
+    assert.ok(afterShutdown.lastProgressAt, 'lastProgressAt deve ficar salvo para o painel exibir');
+    assert.equal(afterShutdown.processed, 1);
+
+    // Instância B assume IMEDIATAMENTE (sem envelhecer heartbeatAt por LEASE_MS) e conclui todos os 4 documentos.
+    __testing.setInstanceId('instancia-SIGTERM-B');
+    const resumed = await resumeReencryptJobIfOrphaned();
+    assert.equal(resumed, true, 'outra instância deve retomar imediatamente após liberação no shutdown');
+    await __testing.waitForActiveRun();
+
+    const finalState = await getReencryptJobState();
+    assert.equal(finalState.status, 'finished');
+    assert.equal(finalState.running, false);
+    assert.equal(finalState.waitingResume, false);
+    assert.equal(finalState.resumeCount, 1);
+    assert.equal(finalState.processed, 4);
+    assert.equal(finalState.migrated, 4);
+    assert.equal(finalState.failed, 0);
+    assert.equal(finalState.oldObjectsDeleted, 4);
+    assert.ok(finalState.lastProgressAt);
+  } finally {
+    r2Interceptor = null;
+    for (const res of heldResponses.splice(0)) res.destroy();
     __testing.resetInstanceId();
   }
 });

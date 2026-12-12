@@ -70,7 +70,10 @@ import { registerReportsRoutes } from './src/routes/reportsRoutes.ts';
 import { registerCompanyLegalRoutes } from './src/routes/companyLegalRoutes.ts';
 import { registerDataHubRoutes } from './src/routes/dataHubRoutes.ts';
 import { registerMigrationRoutes } from './src/routes/migrationRoutes.ts';
-import { startReencryptResumeWatcher } from './src/services/r2LegacyReencryptJob.ts';
+import {
+  releaseReencryptLeaseOnShutdown,
+  startReencryptResumeWatcher,
+} from './src/services/r2LegacyReencryptJob.ts';
 import { registerUnitFilesRoutes } from './src/routes/unitFilesRoutes.ts';
 import { logDocumentIntegrityFailure, registerDocumentDownloadRoutes } from './src/routes/documentDownloadRoutes.ts';
 import { registerBackupRoutes } from './src/routes/backupRoutes.ts';
@@ -371,8 +374,17 @@ let sqlProxyChild: ChildProcess | null = null;
 let ensureProxyPromise: Promise<void> | null = null;
 let lastProxyFailureAt = 0;
 let lastSqlVerifiedAt = 0;
-let proxySignalHandlersRegistered = false;
 const SQL_HEALTH_RECHECK_MS = 30_000;
+
+function cleanupSqlProxyChild(): void {
+  if (sqlProxyChild && sqlProxyChild.exitCode === null && !sqlProxyChild.killed) {
+    try {
+      sqlProxyChild.kill('SIGTERM');
+    } catch {
+      // ignore cleanup failure
+    }
+  }
+}
 
 function testUnixSocket(socketPath: string): Promise<'ok' | 'econnrefused' | 'enoent'> {
   return new Promise((resolve) => {
@@ -490,21 +502,6 @@ async function ensureSqlHostProxySocket(force = false): Promise<void> {
           }
         }
         await terminateStaleSqlProxies(instanceConnection);
-      }
-
-      if (!proxySignalHandlersRegistered) {
-        proxySignalHandlersRegistered = true;
-        const cleanupProxy = () => {
-          if (sqlProxyChild && sqlProxyChild.exitCode === null && !sqlProxyChild.killed) {
-            try {
-              sqlProxyChild.kill('SIGTERM');
-            } catch {
-              // ignore cleanup failure
-            }
-          }
-        };
-        process.once('SIGINT', cleanupProxy);
-        process.once('SIGTERM', cleanupProxy);
       }
 
       const child = spawn(
@@ -13071,6 +13068,35 @@ async function startServer() {
   server.listen(listenPort, '0.0.0.0', () => {
     console.log(`FinancePro Assessoria server running on http://0.0.0.0:${listenPort}`);
   });
+
+  // Encerramento limpo (Autoscale / reinício): libera a concessão do reenvio criptografado antes
+  // de derrubar o proxy SQL ou o servidor, permitindo retomada imediata sem esperar LEASE_MS (~90 s).
+  let shutdownStarted = false;
+  const handleShutdownSignal = (signal: NodeJS.Signals) => {
+    if (shutdownStarted) return;
+    shutdownStarted = true;
+    console.log(`[server] ${signal} recebido; liberando concessão de reenvio e encerrando...`);
+    const hardExitTimer = setTimeout(() => {
+      cleanupSqlProxyChild();
+      process.exit(0);
+    }, 6_000);
+    hardExitTimer.unref();
+
+    void Promise.resolve(releaseReencryptLeaseOnShutdown(3_000))
+      .catch((err) => {
+        console.warn(
+          '[r2-reencrypt] falha ao liberar concessão no encerramento:',
+          err instanceof Error ? err.message : err
+        );
+      })
+      .finally(() => {
+        cleanupSqlProxyChild();
+        server.close(() => process.exit(0));
+        setTimeout(() => process.exit(0), 500).unref();
+      });
+  };
+  process.once('SIGTERM', () => handleShutdownSignal('SIGTERM'));
+  process.once('SIGINT', () => handleShutdownSignal('SIGINT'));
 }
 
 startServer();
