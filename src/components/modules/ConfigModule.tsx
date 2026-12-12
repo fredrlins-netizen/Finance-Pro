@@ -1678,6 +1678,7 @@ export const ConfigModule: React.FC<ConfigModuleProps> = ({
         <ConfigBackupRestoreView
           wsTick={wsTick}
           onToast={showToast}
+          onOpenR2Migration={() => switchTab('r2_migration')}
           onDatabaseRestored={async () => {
             await loadAll();
             onUnitsUpdated();

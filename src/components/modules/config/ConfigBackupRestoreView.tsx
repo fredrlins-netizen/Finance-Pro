@@ -94,6 +94,7 @@ interface BackupExecutionItem {
   driveFolderId: string;
   driveWebViewLink: string;
   localVaultSha256: string;
+  localVaultUri?: string;
   sizeBytes: number;
   sha256Hash: string;
   totalTables: number;
@@ -153,6 +154,19 @@ interface ConfigBackupRestoreViewProps {
   wsTick?: number;
   onToast: (msg: string) => void;
   onDatabaseRestored?: () => Promise<void> | void;
+  onOpenR2Migration?: () => void;
+}
+
+type SnapshotStorageKind = 'local_disk' | 'r2_encrypted' | 'r2' | 'r2_plain';
+
+function classifySnapshotVaultUri(uri?: string | null): SnapshotStorageKind | null {
+  const clean = String(uri || '').trim().toLowerCase();
+  if (!clean) return null;
+  if (clean.startsWith('bucket://')) return 'local_disk';
+  if (clean.startsWith('r2-enc-v1://')) return 'r2_encrypted';
+  if (clean.startsWith('r2://')) return 'r2';
+  if (clean.startsWith('r2-s3://')) return 'r2_plain';
+  return null;
 }
 
 const WEEKDAYS = [
@@ -169,12 +183,15 @@ export const ConfigBackupRestoreView: React.FC<ConfigBackupRestoreViewProps> = (
   wsTick,
   onToast,
   onDatabaseRestored,
+  onOpenR2Migration,
 }) => {
   const [loading, setLoading] = useState(true);
   const [inventory, setInventory] = useState<DbInventory | null>(null);
   const [showAllTables, setShowAllTables] = useState(false);
   const [schedules, setSchedules] = useState<BackupScheduleItem[]>([]);
   const [executions, setExecutions] = useState<BackupExecutionItem[]>([]);
+  const [localDiskSnapshotsCount, setLocalDiskSnapshotsCount] = useState<number | null>(null);
+  const [localDiskSnapshotsBytes, setLocalDiskSnapshotsBytes] = useState<number>(0);
   const [serverTimeBRT, setServerTimeBRT] = useState('');
 
   // Manual backup options
@@ -236,11 +253,19 @@ export const ConfigBackupRestoreView: React.FC<ConfigBackupRestoreViewProps> = (
         inventory: DbInventory;
         schedules: BackupScheduleItem[];
         executions: BackupExecutionItem[];
+        localDiskSnapshotsCount?: number;
+        localDiskSnapshotsBytes?: number;
         serverTimeBRT: string;
       }>('/api/admin/backup/overview');
       setInventory(data.inventory || null);
       setSchedules(data.schedules || []);
       setExecutions(data.executions || []);
+      setLocalDiskSnapshotsCount(
+        typeof data.localDiskSnapshotsCount === 'number' ? data.localDiskSnapshotsCount : null
+      );
+      setLocalDiskSnapshotsBytes(
+        typeof data.localDiskSnapshotsBytes === 'number' ? data.localDiskSnapshotsBytes : 0
+      );
       setServerTimeBRT(data.serverTimeBRT || '');
     } catch (err) {
       onToast(err instanceof Error ? err.message : 'Erro ao carregar dados de backup.');
@@ -840,6 +865,16 @@ export const ConfigBackupRestoreView: React.FC<ConfigBackupRestoreViewProps> = (
     [executions]
   );
 
+  const localDiskSummary = useMemo(() => {
+    const visibleLocal = executions.filter((e) => classifySnapshotVaultUri(e.localVaultUri) === 'local_disk');
+    const count = localDiskSnapshotsCount !== null ? localDiskSnapshotsCount : visibleLocal.length;
+    const bytes =
+      localDiskSnapshotsCount !== null
+        ? localDiskSnapshotsBytes
+        : visibleLocal.reduce((acc, item) => acc + Number(item.sizeBytes || 0), 0);
+    return { count, bytes };
+  }, [executions, localDiskSnapshotsCount, localDiskSnapshotsBytes]);
+
   if (loading) {
     return (
       <div className="rounded-xl border border-slate-200 bg-white p-8 text-center text-xs text-slate-500 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-400">
@@ -850,6 +885,40 @@ export const ConfigBackupRestoreView: React.FC<ConfigBackupRestoreViewProps> = (
 
   return (
     <div className="space-y-5 text-xs">
+      {localDiskSummary.count > 0 && (
+        <div
+          role="alert"
+          className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-xl border border-amber-300 bg-amber-50 p-4 text-amber-950 dark:border-amber-700/80 dark:bg-amber-950/50 dark:text-amber-100"
+        >
+          <div className="flex items-start gap-3">
+            <div className="rounded-lg bg-amber-100 p-2 text-amber-700 dark:bg-amber-900/70 dark:text-amber-300 shrink-0">
+              <AlertTriangle className="w-4 h-4" />
+            </div>
+            <div className="space-y-1">
+              <div className="font-display text-xs font-bold">
+                {localDiskSummary.count === 1
+                  ? '1 snapshot de backup está salvo apenas no disco local do servidor'
+                  : `${localDiskSummary.count} snapshots de backup estão salvos apenas no disco local do servidor`}
+                {localDiskSummary.bytes > 0 ? ` (${formatBytes(localDiskSummary.bytes)})` : ''}
+              </div>
+              <p className="text-[11px] leading-relaxed text-amber-900/90 dark:text-amber-200/90">
+                No ambiente publicado (Autoscale), o disco local (<span className="font-mono">bucket://</span>) é efêmero e esses arquivos podem se perder em reinícios ou novas publicações. Execute o <strong>Reenvio Criptografado</strong> (marcando a opção de incluir arquivos do disco local) na aba <strong>Migração R2</strong> para movê-los ao Cloudflare R2.
+              </p>
+            </div>
+          </div>
+          {onOpenR2Migration && (
+            <button
+              type="button"
+              onClick={onOpenR2Migration}
+              className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-amber-700 px-3.5 py-2 font-semibold text-white hover:bg-amber-800 whitespace-nowrap shrink-0 dark:bg-amber-600 dark:hover:bg-amber-500"
+            >
+              <ShieldCheck className="w-3.5 h-3.5" />
+              Abrir Reenvio Criptografado (R2)
+            </button>
+          )}
+        </div>
+      )}
+
       {/* 1. Inventário da Base de Dados */}
       <div className="rounded-xl border border-slate-200 bg-white p-4 space-y-4 dark:border-slate-700 dark:bg-slate-900">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -1499,8 +1568,18 @@ export const ConfigBackupRestoreView: React.FC<ConfigBackupRestoreViewProps> = (
                   </td>
                 </tr>
               ) : (
-                executions.map((ex) => (
-                  <tr key={ex.id} className="hover:bg-slate-50/80 dark:hover:bg-slate-800/40">
+                executions.map((ex) => {
+                  const vaultKind = classifySnapshotVaultUri(ex.localVaultUri);
+                  const isLocalOnly = vaultKind === 'local_disk';
+                  return (
+                  <tr
+                    key={ex.id}
+                    className={
+                      isLocalOnly
+                        ? 'bg-amber-50/50 hover:bg-amber-50 dark:bg-amber-950/20 dark:hover:bg-amber-950/35'
+                        : 'hover:bg-slate-50/80 dark:hover:bg-slate-800/40'
+                    }
+                  >
                     <td className="px-4 py-2.5 whitespace-nowrap text-slate-700 dark:text-slate-200">
                       <div>{formatDateTimeBR(ex.startedAt)}</div>
                       <div className="text-[10px] text-slate-500 dark:text-slate-400">{ex.executedByName}</div>
@@ -1533,17 +1612,55 @@ export const ConfigBackupRestoreView: React.FC<ConfigBackupRestoreViewProps> = (
                       {formatBytes(ex.sizeBytes)}
                     </td>
                     <td className="px-4 py-2.5 text-[11px]">
-                      {ex.driveFileId ? (
-                        <span className="font-semibold text-blue-700 dark:text-blue-400">
-                          ☁️ Google Drive (Sincronizado)
-                        </span>
-                      ) : ex.driveSyncStatus === 'pendente_sync' ? (
-                        <span className="font-semibold text-amber-700 dark:text-amber-300">
-                          ⏳ Aguardando Sync Drive
-                        </span>
-                      ) : (
-                        <span className="text-slate-500 dark:text-slate-400">{ex.cloudProvider}</span>
-                      )}
+                      <div className="flex flex-col items-start gap-1">
+                        {ex.driveFileId ? (
+                          <span className="font-semibold text-blue-700 dark:text-blue-400">
+                            ☁️ Google Drive (Sincronizado)
+                          </span>
+                        ) : ex.driveSyncStatus === 'pendente_sync' ? (
+                          <span className="font-semibold text-amber-700 dark:text-amber-300">
+                            ⏳ Aguardando Sync Drive
+                          </span>
+                        ) : (
+                          <span className="text-slate-500 dark:text-slate-400">{ex.cloudProvider}</span>
+                        )}
+                        {vaultKind === 'local_disk' && (
+                          <span
+                            title="Snapshot salvo apenas no disco local efêmero (bucket://). Execute o Reenvio Criptografado na aba Migração R2 para enviá-lo ao Cloudflare R2."
+                            className="inline-flex items-center gap-1 rounded-md border border-amber-300 bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-900 dark:border-amber-700 dark:bg-amber-950/80 dark:text-amber-200"
+                          >
+                            <AlertTriangle className="w-3 h-3 shrink-0" />
+                            Só no disco local
+                          </span>
+                        )}
+                        {vaultKind === 'r2_encrypted' && (
+                          <span
+                            title="Snapshot protegido e criptografado no Cloudflare R2 (r2-enc-v1://)."
+                            className="inline-flex items-center gap-1 rounded-md border border-emerald-200 bg-emerald-50 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-800 dark:border-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300"
+                          >
+                            <ShieldCheck className="w-3 h-3 shrink-0" />
+                            R2 Criptografado
+                          </span>
+                        )}
+                        {vaultKind === 'r2' && (
+                          <span
+                            title="Snapshot armazenado no Cloudflare R2 (r2://)."
+                            className="inline-flex items-center gap-1 rounded-md border border-emerald-200 bg-emerald-50 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-800 dark:border-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300"
+                          >
+                            <Cloud className="w-3 h-3 shrink-0" />
+                            Cofre R2
+                          </span>
+                        )}
+                        {vaultKind === 'r2_plain' && (
+                          <span
+                            title="Snapshot no R2 em formato legado sem criptografia por bloco (r2-s3://). Reenvie na aba Migração R2."
+                            className="inline-flex items-center gap-1 rounded-md border border-amber-200 bg-amber-50 px-1.5 py-0.5 text-[10px] font-semibold text-amber-800 dark:border-amber-800 dark:bg-amber-950/60 dark:text-amber-300"
+                          >
+                            <AlertTriangle className="w-3 h-3 shrink-0" />
+                            R2 sem criptografia
+                          </span>
+                        )}
+                      </div>
                     </td>
                     <td className="px-4 py-2.5 text-right whitespace-nowrap">
                       <div className="inline-flex items-center gap-1.5">
@@ -1596,7 +1713,8 @@ export const ConfigBackupRestoreView: React.FC<ConfigBackupRestoreViewProps> = (
                       </div>
                     </td>
                   </tr>
-                ))
+                  );
+                })
               )}
             </tbody>
           </table>

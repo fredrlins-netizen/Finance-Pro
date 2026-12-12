@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import { pipeline } from 'node:stream/promises';
 import type { Express } from 'express';
-import { asc, desc, eq } from 'drizzle-orm';
+import { asc, desc, eq, like, sql } from 'drizzle-orm';
 import multer from 'multer';
 import { db } from '../db/index.ts';
 import { auditLogs, backupExecutions, backupSchedules } from '../db/schema.ts';
@@ -41,17 +41,29 @@ export function registerBackupRoutes(
   // 1. Overview: live DB inventory + schedules + execution history
   app.get('/api/admin/backup/overview', requireAuth, requireAdmin, async (_req: AuthRequest, res) => {
     try {
-      const [inventory, schedules, executions] = await Promise.all([
+      const [inventory, schedules, executions, localVaultStatsRows] = await Promise.all([
         getDatabaseInventory(),
         db.select().from(backupSchedules).orderBy(asc(backupSchedules.id)),
         db.select().from(backupExecutions).orderBy(desc(backupExecutions.startedAt)).limit(60),
+        db
+          .select({
+            count: sql<number>`count(*)::int`,
+            bytes: sql<number>`coalesce(sum(${backupExecutions.sizeBytes}), 0)::bigint`,
+          })
+          .from(backupExecutions)
+          .where(like(backupExecutions.localVaultUri, 'bucket://%')),
       ]);
+
+      const localDiskSnapshotsCount = Number(localVaultStatsRows[0]?.count || 0);
+      const localDiskSnapshotsBytes = Number(localVaultStatsRows[0]?.bytes || 0);
 
       const nowBrt = getNowInSaoPaulo();
       res.json({
         inventory,
         schedules,
         executions,
+        localDiskSnapshotsCount,
+        localDiskSnapshotsBytes,
         timezone: 'America/Sao_Paulo',
         serverTimeBRT: nowBrt.slotKey,
       });
