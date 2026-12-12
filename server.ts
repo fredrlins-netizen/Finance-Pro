@@ -224,6 +224,7 @@ import {
 } from './src/services/bucketStorage.ts';
 import { R2_MIGRATION_KEY_VERSION } from './src/services/r2MigrationSecurity.ts';
 import { streamChunkEncryptedObject } from './src/services/bucketObjectStream.ts';
+import { ensureCapacityTelemetryStarted, getCapacityTelemetrySnapshot } from './src/services/capacityTelemetry.ts';
 import { handleMulterLimitError, withUploadLimit } from './src/middleware/uploadError.ts';
 import { and, asc, count, desc, eq, inArray, isNull, or, sql } from 'drizzle-orm';
 
@@ -740,6 +741,16 @@ async function startServer() {
   // Public health check
   app.get('/api/health', (_req, res) => {
     res.json({ status: 'ok', service: 'FinancePro Assessoria' });
+  });
+
+  // Diagnóstico leve de capacidade (pool PostgreSQL, event loop, memória e disco temporário) — restrito a administradores
+  if (process.env.LOAD_TEST_TELEMETRY === '1') {
+    ensureCapacityTelemetryStarted();
+  }
+  app.get('/api/system/capacity-telemetry', requireAuth, requireAdmin, (req: AuthRequest, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const resetPeaks = req.query.resetPeaks === '1' || req.query.resetPeaks === 'true';
+    return res.json(getCapacityTelemetrySnapshot(resetPeaks));
   });
 
   // Public CAPTCHA endpoint
