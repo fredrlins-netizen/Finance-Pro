@@ -32,6 +32,7 @@ import { signCorporateToken } from '../../middleware/auth.ts';
 import { registerDocumentDownloadRoutes } from '../documentDownloadRoutes.ts';
 import { registerUnitFilesRoutes } from '../unitFilesRoutes.ts';
 import { registerMigrationRoutes } from '../migrationRoutes.ts';
+import { registerCadastrosRoutes } from '../cadastrosRoutes.ts';
 import { generateIntegrativeCode } from '../../services/integrativeVaultService.ts';
 import { folderNodeChain } from '../../services/r2MigrationSecurity.ts';
 import { permissionFolderOf } from '../../utils/folderPermissionPath.ts';
@@ -134,6 +135,7 @@ before(async () => {
   registerMigrationRoutes(app, {
     broadcast: () => {},
   });
+  registerCadastrosRoutes(app);
 
   server = await new Promise<http.Server>((resolve) => {
     const srv = app.listen(0, '127.0.0.1', () => resolve(srv));
@@ -1231,4 +1233,131 @@ test('GET /api/unit-files/list avalia folderPermissions como clientDocs ao filtr
   };
   assert.equal(bodyUnit.folderPermissions.view, true);
   assert.equal(bodyUnit.folderPermissions.edit, false);
+});
+
+test('GET /api/cadastros/clients omite documentos de subpasta negada em docsCount, docsSampleNames e busca textual', async () => {
+  const { clientRow: clientA, admRow: admA } = await createTestClientAndAdmission('ClientsListA');
+  const { clientRow: clientB, admRow: admB } = await createTestClientAndAdmission('ClientsListB');
+
+  const deniedNameA = `segredo_fiscal_${SUFFIX}.pdf`;
+  const allowedNameA = `comprovante_livre_${SUFFIX}.pdf`;
+  const deniedNameB = `laudo_oculto_${SUFFIX}.pdf`;
+
+  await insertMigratedClientDoc({
+    clientId: clientA.id,
+    admissionId: admA.id,
+    unitFolderPath: '',
+    relativeSubpath: `Sigiloso/${deniedNameA}`,
+    fileName: deniedNameA,
+    isInterlinked: false,
+    storageUri: `local-test://test/${SUFFIX}/${deniedNameA}`,
+  });
+
+  await insertMigratedClientDoc({
+    clientId: clientA.id,
+    admissionId: admA.id,
+    unitFolderPath: '',
+    relativeSubpath: `Publico/${allowedNameA}`,
+    fileName: allowedNameA,
+    isInterlinked: false,
+    storageUri: `local-test://test/${SUFFIX}/${allowedNameA}`,
+  });
+
+  await insertMigratedClientDoc({
+    clientId: clientB.id,
+    admissionId: admB.id,
+    unitFolderPath: '',
+    relativeSubpath: `Sigiloso/${deniedNameB}`,
+    fileName: deniedNameB,
+    isInterlinked: false,
+    storageUri: `local-test://test/${SUFFIX}/${deniedNameB}`,
+  });
+
+  for (const admId of [admA.id, admB.id]) {
+    const saveDeny = await apiFetch('/api/config/folder-permissions/save', adminToken, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        unitId: testUnitId,
+        scope: 'client',
+        folderPrefix: `ADM-${admId}/Sigiloso`,
+        targetType: 'group',
+        targetId: testGroupId,
+        canView: 'deny',
+        canPrint: 'inherit',
+        canDownload: 'inherit',
+        canEdit: 'inherit',
+        canDelete: 'inherit',
+      }),
+    });
+    assert.equal(saveDeny.status, 200);
+  }
+
+  type ClientsListResponse = {
+    total: number;
+    data: Array<{ id: number; fullName: string; docsCount: number; docsSampleNames: string[] }>;
+  };
+
+  // 1. Não-admin lista Cliente A: vê apenas o documento permitido em docsCount e docsSampleNames.
+  const resClientA = await apiFetch(
+    `/api/cadastros/clients?q=${encodeURIComponent(clientA.fullName)}`,
+    nonAdminToken
+  );
+  assert.equal(resClientA.status, 200);
+  const bodyA = (await resClientA.json()) as ClientsListResponse;
+  const itemA = bodyA.data.find((c) => c.id === clientA.id);
+  assert.ok(itemA, 'Cliente A deve aparecer na listagem para não-admin');
+  assert.equal(itemA.docsCount, 1, 'docsCount deve ignorar arquivo em subpasta negada');
+  assert.deepEqual(itemA.docsSampleNames, [allowedNameA]);
+
+  // 2. Busca por nome do arquivo negado (q e docQuery) não pode localizar o Cliente A para não-admin.
+  const resSearchQ = await apiFetch(
+    `/api/cadastros/clients?q=${encodeURIComponent(deniedNameA)}`,
+    nonAdminToken
+  );
+  assert.equal(resSearchQ.status, 200);
+  const bodySearchQ = (await resSearchQ.json()) as ClientsListResponse;
+  assert.equal(bodySearchQ.data.some((c) => c.id === clientA.id), false);
+
+  const resSearchDocQuery = await apiFetch(
+    `/api/cadastros/clients?docQuery=${encodeURIComponent(deniedNameA)}`,
+    nonAdminToken
+  );
+  assert.equal(resSearchDocQuery.status, 200);
+  const bodySearchDocQuery = (await resSearchDocQuery.json()) as ClientsListResponse;
+  assert.equal(bodySearchDocQuery.data.some((c) => c.id === clientA.id), false);
+
+  // 3. Busca por nome do arquivo permitido continua localizando o Cliente A.
+  const resSearchAllowed = await apiFetch(
+    `/api/cadastros/clients?docQuery=${encodeURIComponent(allowedNameA)}`,
+    nonAdminToken
+  );
+  assert.equal(resSearchAllowed.status, 200);
+  const bodySearchAllowed = (await resSearchAllowed.json()) as ClientsListResponse;
+  assert.equal(bodySearchAllowed.data.some((c) => c.id === clientA.id), true);
+
+  // 4. Cliente B (apenas com arquivo negado) aparece como sem documentos (docsCount=0) para não-admin.
+  const resClientBWithout = await apiFetch(
+    `/api/cadastros/clients?q=${encodeURIComponent(clientB.fullName)}&docFilter=without_docs`,
+    nonAdminToken
+  );
+  assert.equal(resClientBWithout.status, 200);
+  const bodyBWithout = (await resClientBWithout.json()) as ClientsListResponse;
+  const itemB = bodyBWithout.data.find((c) => c.id === clientB.id);
+  assert.ok(itemB, 'Cliente B deve aparecer em without_docs quando só tem arquivo negado');
+  assert.equal(itemB.docsCount, 0);
+  assert.deepEqual(itemB.docsSampleNames, []);
+
+  // 5. Controle positivo: admin continua vendo ambos os arquivos de Cliente A e localizando por docQuery.
+  const resAdmin = await apiFetch(
+    `/api/cadastros/clients?docQuery=${encodeURIComponent(deniedNameA)}`,
+    adminToken
+  );
+  assert.equal(resAdmin.status, 200);
+  const bodyAdmin = (await resAdmin.json()) as ClientsListResponse;
+  const itemAAdmin = bodyAdmin.data.find((c) => c.id === clientA.id);
+  assert.ok(itemAAdmin, 'admin deve localizar Cliente A por arquivo em subpasta negada ao grupo');
+  assert.equal(itemAAdmin.docsCount, 2);
+  assert.equal(itemAAdmin.docsSampleNames.includes(deniedNameA), true);
+  assert.equal(itemAAdmin.docsSampleNames.includes(allowedNameA), true);
 });

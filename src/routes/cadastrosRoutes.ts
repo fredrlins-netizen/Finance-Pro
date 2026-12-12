@@ -28,6 +28,7 @@ import {
 } from '../db/schema.ts';
 import { ensureCommonCadastrosSeed } from '../db/seed.ts';
 import { type AuthRequest, getAllowedUnitIds, isUnitPermitted, requireAnyModule, requireAuth } from '../middleware/auth.ts';
+import { evaluateDocumentAccess, loadFolderRulesForUser } from '../services/documentAccessService.ts';
 import { syncClientLegalAndEscavadorStatus } from '../services/legalSync.ts';
 import { getEntityTypeAliases, normalizeAuditLogRecord } from '../utils/auditDiff.ts';
 import { parsePositiveIntId, sanitizeErrorMessage } from '../utils/validation.ts';
@@ -338,11 +339,14 @@ export function registerCadastrosRoutes(
       const sortDir = String(req.query.sortDir || 'asc') === 'desc' ? 'desc' : 'asc';
       const allowedUnitIds = getAllowedUnitIds(req);
 
-      const [allClients, allDocs, allAdms] = await Promise.all([
+      const [allClients, allDocs, allAdms, allFolderRules] = await Promise.all([
         db.select().from(clients).orderBy(desc(clients.id)),
         db
           .select({
             id: documentObjects.id,
+            unitId: documentObjects.unitId,
+            scope: documentObjects.scope,
+            isInterlinked: documentObjects.isInterlinked,
             clientId: documentObjects.clientId,
             admissionId: documentObjects.admissionId,
             fileName: documentObjects.fileName,
@@ -357,6 +361,7 @@ export function registerCadastrosRoutes(
         db
           .select({ id: admissions.id, clientId: admissions.clientId, assetOwnerId: admissions.assetOwnerId })
           .from(admissions),
+        loadFolderRulesForUser(),
       ]);
 
       const admClientMap = new Map<number, number[]>();
@@ -397,10 +402,21 @@ export function registerCadastrosRoutes(
       };
 
       for (const d of allDocs) {
+        if (allowedUnitIds && !allowedUnitIds.includes(d.unitId)) continue;
+        const owners = !d.clientId && d.admissionId ? admClientMap.get(d.admissionId) || [] : [];
+        const eff = evaluateDocumentAccess({
+          authUser: req.authUser!,
+          doc: {
+            ...d,
+            clientId: d.clientId ?? owners[0] ?? null,
+          },
+          folderRules: allFolderRules,
+          context: 'client_dossier',
+        });
+        if (!eff.view) continue;
         if (d.clientId) {
           attachDocToClient(d.clientId, d);
-        } else if (d.admissionId) {
-          const owners = admClientMap.get(d.admissionId) || [];
+        } else if (owners.length > 0) {
           for (const cid of owners) attachDocToClient(cid, d);
         }
       }
