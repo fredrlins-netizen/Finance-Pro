@@ -1,40 +1,216 @@
 /**
- * Estado persistido e trava entre instâncias do reenvio criptografado (r2LegacyReencryptJob).
- * Usa o banco de desenvolvimento numa chave própria de system_settings, apagada ao final.
+ * Estado persistido, trava entre instâncias e retomada ponta a ponta do reenvio criptografado
+ * (r2LegacyReencryptJob) contra um R2 simulado em memória e o banco de desenvolvimento (em chave
+ * própria de system_settings e unidade de teste isolada, ambos apagados ao final).
  * Rodar: npm run test:reencrypt-lease
  *
- * Confere: só uma instância assume o reenvio enquanto a outra mantém o heartbeat; um reenvio sem
- * heartbeat recente é assumido (retomada) e conta como retomada; interromper um reenvio sem dono o
- * encerra na hora; interromper com dono vivo só marca o pedido; reenvio parado não é assumido.
+ * Confere:
+ * - só uma instância assume o reenvio enquanto a outra mantém o heartbeat;
+ * - reenvio sem heartbeat recente é assumido (retomada) e conta como retomada;
+ * - interromper um reenvio sem dono o encerra na hora; com dono vivo só marca o pedido;
+ * - reenvio parado não é assumido;
+ * - queda no meio de uma página com concorrência retoma do cursor salvo (sem pular documento em
+ *   andamento, sem repetir os já concluídos, sem apagar objetos antigos antes da conferência do
+ *   SHA-256) e termina com todos os documentos em r2-enc-v1:// e contadores batendo com o total;
+ * - falha na conferência do SHA-256 nunca apaga o objeto antigo no R2.
  */
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { sql } from 'drizzle-orm';
-import { db, pool } from '../../db/index.ts';
-import {
+import crypto from 'node:crypto';
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
+
+// ---------------------------------------------------------------------------
+// R2 simulado em memória: HEAD/GET (com Range)/PUT/DELETE + registro de operações
+// e interceptação opcional para simular queda no meio de uma página.
+// ---------------------------------------------------------------------------
+const BUCKET = 'bucketdainvicta';
+const objects = new Map<string, Buffer>();
+interface R2LogEntry {
+  method: string;
+  path: string;
+  range?: string;
+}
+const r2Log: R2LogEntry[] = [];
+type R2Interceptor = (
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  path: string
+) => boolean | void;
+let r2Interceptor: R2Interceptor | null = null;
+
+const r2Server = http.createServer((req, res) => {
+  const reqPath = decodeURIComponent(new URL(req.url || '/', 'http://x').pathname);
+  if (!String(req.headers.authorization || '').startsWith('AWS4-HMAC-SHA256 ')) {
+    res.statusCode = 403;
+    return res.end();
+  }
+  r2Log.push({
+    method: req.method || 'GET',
+    path: reqPath,
+    range: typeof req.headers.range === 'string' ? req.headers.range : undefined,
+  });
+  if (r2Interceptor && r2Interceptor(req, res, reqPath) === true) {
+    return;
+  }
+  if (reqPath === `/${BUCKET}` && req.method === 'HEAD') {
+    res.statusCode = 200;
+    return res.end();
+  }
+  if (req.method === 'PUT') {
+    const chunks: Buffer[] = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      objects.set(reqPath, Buffer.concat(chunks));
+      res.statusCode = 200;
+      res.end();
+    });
+    return;
+  }
+  if (req.method === 'DELETE') {
+    objects.delete(reqPath);
+    res.statusCode = 204;
+    return res.end();
+  }
+  const obj = objects.get(reqPath);
+  if (!obj) {
+    res.statusCode = 404;
+    return res.end();
+  }
+  if (req.method === 'HEAD') {
+    res.writeHead(200, { 'Content-Length': String(obj.length) });
+    return res.end();
+  }
+  const m = /^bytes=(\d+)-(\d+)$/.exec(String(req.headers.range || ''));
+  if (m) {
+    const start = Number(m[1]);
+    const end = Math.min(Number(m[2]), obj.length - 1);
+    const body = obj.subarray(start, end + 1);
+    res.writeHead(206, {
+      'Content-Length': String(body.length),
+      'Content-Range': `bytes ${start}-${end}/${obj.length}`,
+    });
+    return res.end(body);
+  }
+  res.writeHead(200, { 'Content-Length': String(obj.length) });
+  res.end(obj);
+});
+await new Promise<void>((resolve) => r2Server.listen(0, '127.0.0.1', () => resolve()));
+
+// Isola o teste: aponta o R2 para o simulador e usa uma chave mestra gerada na hora.
+for (const k of ['R2_ACCOUNT_ID', 'CLOUDFLARE_ACCOUNT_ID', 'R2_BUCKET_NAME', 'BUCKET_DA_INVICTA']) {
+  delete process.env[k];
+}
+process.env.R2_ENDPOINT = `http://127.0.0.1:${(r2Server.address() as AddressInfo).port}`;
+process.env.R2_ACCESS_KEY_ID = 'teste';
+process.env.R2_SECRET_ACCESS_KEY = 'teste';
+process.env.R2_MIGRATION_MASTER_KEY_V1 = crypto.randomBytes(32).toString('base64');
+
+const { sql } = await import('drizzle-orm');
+const { db, pool } = await import('../../db/index.ts');
+const { getBucketObjectBuffer } = await import('../bucketStorage.ts');
+const { migrationObjectKey } = await import('../r2MigrationSecurity.ts');
+const {
   __testing,
   claimReencryptLease,
   getReencryptJobState,
   requestReencryptJobStop,
-} from '../r2LegacyReencryptJob.ts';
+  resumeReencryptJobIfOrphaned,
+  startReencryptJob,
+} = await import('../r2LegacyReencryptJob.ts');
 
 const KEY = `r2_legacy_reencrypt_job__test_${process.pid}`;
+const TAG = `tst-resume-${process.pid}`;
+const sha = (b: Buffer) => crypto.createHash('sha256').update(b).digest('hex');
+
+const createdUnitIds: number[] = [];
+
+async function quiet<T>(fn: (tx: Parameters<Parameters<typeof db.transaction>[0]>[0]) => Promise<T>): Promise<T> {
+  return db.transaction(async (tx) => {
+    await tx.execute(sql`SELECT set_config('app.audit_skip', '1', true)`);
+    return fn(tx);
+  });
+}
 
 async function setJob(patch: Record<string, unknown>) {
   await __testing.mutateJob((cur, nowMs) => ({
-    next: { ...cur, ...patch, heartbeatAt: patch.heartbeatAt === 'now' ? nowMs : (patch.heartbeatAt as number | null) ?? cur.heartbeatAt },
+    next: {
+      ...cur,
+      ...patch,
+      heartbeatAt: patch.heartbeatAt === 'now' ? nowMs : (patch.heartbeatAt as number | null) ?? cur.heartbeatAt,
+    },
     result: null,
   }));
 }
 
+interface TestDoc {
+  id: number;
+  name: string;
+  plain: Buffer;
+  sha256: string;
+  legacyUri: string;
+  legacyPath: string;
+  encryptedPath: string;
+}
+
+async function createTestUnitWithDocs(suffix: string, sizes: number[]): Promise<{ unitId: number; docs: TestDoc[] }> {
+  const code = `${TAG}-${suffix}`;
+  const docs: TestDoc[] = [];
+  let unitId = 0;
+  await quiet(async (tx) => {
+    const u = await tx.execute(sql`
+      INSERT INTO units (code, name, city, state)
+      VALUES (${code}, ${code}, 'Teste', 'SP')
+      RETURNING id`);
+    unitId = Number((u.rows[0] as { id: number }).id);
+    createdUnitIds.push(unitId);
+
+    for (let i = 0; i < sizes.length; i++) {
+      const name = `doc-${i + 1}.pdf`;
+      const plain = crypto.randomBytes(sizes[i]);
+      const hash = sha(plain);
+      const legacyPath = `/${BUCKET}/legado/${code}/${name}`;
+      const legacyUri = `r2-s3://${BUCKET}/legado/${code}/${name}`;
+      const encryptedPath = `/${BUCKET}/${migrationObjectKey(hash)}`;
+      objects.set(legacyPath, plain);
+
+      const ins = await tx.execute(sql`
+        INSERT INTO document_objects
+          (scope, folder_path, file_name, doc_category, mime_type, size_bytes, sha256_hash, storage_uri, unit_id)
+        VALUES
+          ('unit', '/teste', ${name}, 'arquivo_unidade', 'application/pdf', ${plain.length}, ${hash}, ${legacyUri}, ${unitId})
+        RETURNING id`);
+      const id = Number((ins.rows[0] as { id: number }).id);
+      docs.push({ id, name, plain, sha256: hash, legacyUri, legacyPath, encryptedPath });
+    }
+  });
+  return { unitId, docs };
+}
+
+async function waitFor(predicate: () => boolean | Promise<boolean>, timeoutMs = 10_000, label = 'condição'): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await predicate()) return;
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  throw new Error(`Tempo esgotado aguardando: ${label}`);
+}
+
 before(() => __testing.setStateKey(KEY));
 after(async () => {
-  await db.transaction(async (tx) => {
-    await tx.execute(sql`SELECT set_config('app.audit_skip', '1', true)`);
+  r2Interceptor = null;
+  await quiet(async (tx) => {
+    for (const unitId of createdUnitIds) {
+      await tx.execute(sql`DELETE FROM document_objects WHERE unit_id = ${unitId}`);
+      await tx.execute(sql`DELETE FROM audit_logs WHERE unit_id = ${unitId}`);
+      await tx.execute(sql`DELETE FROM units WHERE id = ${unitId}`);
+    }
     await tx.execute(sql`DELETE FROM system_settings WHERE key = ${KEY}`);
   });
+  __testing.resetInstanceId();
   __testing.resetStateKey();
   await pool.end().catch(() => {});
+  r2Server.close();
 });
 
 test('outra instância não assume enquanto a dona mantém o heartbeat', async () => {
@@ -91,4 +267,245 @@ test('interromper reenvio sem dona encerra na hora e ele não é mais retomado',
   assert.ok(state.finishedAt);
   assert.equal(await claimReencryptLease('instancia-B'), null);
   assert.equal(await requestReencryptJobStop(), false);
+});
+
+test('queda no meio da página retoma do cursor salvo sem pular nem repetir documentos e sem apagar antes do SHA-256', async () => {
+  r2Log.length = 0;
+  const sizes = [11_000, 17_500, 23_000, 9_500, 14_200, 19_800];
+  const expectedTotalBytes = sizes.reduce((acc, n) => acc + n, 0);
+  const { unitId, docs } = await createTestUnitWithDocs('e2e-resume', sizes);
+  const [d1, d2, d3, d4, d5, d6] = docs;
+
+  // Garante estado inicial idle na chave de teste.
+  await setJob({ status: 'idle', ownerId: null, heartbeatAt: null, stopRequested: false });
+  __testing.setInstanceId('instancia-A');
+
+  // Intercepta o R2 durante a execução da instância A (concorrência 3):
+  // - d1 e d3 concluem normalmente;
+  // - d2 fica retido no GET de conferência (já fez PUT, mas ainda não conferiu o SHA-256 nem apagou o antigo);
+  // - d4 e d5 (pegos pelos dois workers livres após d1 e d3) ficam retidos no GET legado, deixando d6 na fila.
+  const heldResponses: http.ServerResponse[] = [];
+  let d2HeldAtVerify = false;
+  let d4HeldAtLegacyGet = false;
+  let d5HeldAtLegacyGet = false;
+  r2Interceptor = (req, res, reqPath) => {
+    if (req.method === 'GET' && reqPath === d2.encryptedPath) {
+      d2HeldAtVerify = true;
+      heldResponses.push(res);
+      return true;
+    }
+    if (req.method === 'GET' && reqPath === d4.legacyPath) {
+      d4HeldAtLegacyGet = true;
+      heldResponses.push(res);
+      return true;
+    }
+    if (req.method === 'GET' && reqPath === d5.legacyPath) {
+      d5HeldAtLegacyGet = true;
+      heldResponses.push(res);
+      return true;
+    }
+    return false;
+  };
+
+  try {
+    const started = await startReencryptJob({
+      unitId,
+      schemes: ['r2-s3'],
+      concurrency: 3,
+      actor: { id: 0, name: 'Teste' },
+    });
+    assert.equal(started.total, 6);
+
+    // Espera d1 e d3 terminarem e os 3 workers estacionarem em d2, d4 e d5.
+    await waitFor(
+      () =>
+        d2HeldAtVerify &&
+        d4HeldAtLegacyGet &&
+        d5HeldAtLegacyGet &&
+        !objects.has(d1.legacyPath) &&
+        !objects.has(d3.legacyPath),
+      10_000,
+      'd1 e d3 concluírem enquanto os 3 workers ficam retidos em d2, d4 e d5'
+    );
+
+    // Aguarda um ciclo curto para os workers de d1 e d3 atualizarem contadores/markDone antes do heartbeat.
+    await waitFor(
+      async () => {
+        const s = await getReencryptJobState();
+        return s.processed === 2 && s.migrated === 2 && s.oldObjectsDeleted === 2;
+      },
+      5_000,
+      'contadores em memória refletirem d1 e d3'
+    );
+
+    // Simula um tick de heartbeat gravando o progresso no meio da página.
+    await __testing.flushActiveRun();
+
+    const mid = (await __testing.readJob()).job;
+    assert.equal(mid.status, 'running');
+    assert.equal(mid.ownerId, 'instancia-A');
+    // d3 já terminou, mas d2 ainda está em andamento: o cursor NÃO pode passar de d1.id.
+    assert.equal(mid.cursor, d1.id, 'cursor não pode pular d2 enquanto d2 estiver em andamento');
+    assert.equal(mid.processed, 2);
+    assert.equal(mid.migrated, 2);
+    assert.equal(mid.oldObjectsDeleted, 2);
+    // d2 já fez PUT do objeto criptografado, mas NÃO apagou o legado porque a conferência SHA-256 não concluiu.
+    assert.equal(objects.has(d2.encryptedPath), true);
+    assert.equal(objects.has(d2.legacyPath), true, 'objeto antigo de d2 não pode ser apagado antes da conferência SHA-256');
+    assert.equal(objects.has(d4.legacyPath), true);
+    assert.equal(objects.has(d5.legacyPath), true);
+    assert.equal(objects.has(d6.legacyPath), true);
+
+    // "Mata" a instância A abruptamente (sem chamar finish) e derruba as conexões pendentes.
+    const dying = __testing.killActiveRun();
+    r2Interceptor = null;
+    for (const res of heldResponses.splice(0)) res.destroy();
+    await dying;
+
+    // Estado persistido continua exatamente no ponto do último heartbeat (sem finish gravado).
+    const afterCrash = (await __testing.readJob()).job;
+    assert.equal(afterCrash.status, 'running');
+    assert.equal(afterCrash.ownerId, 'instancia-A');
+    assert.equal(afterCrash.cursor, d1.id);
+    assert.equal(afterCrash.processed, 2);
+    assert.equal(afterCrash.failed, 0);
+
+    // Instância B entra em cena: enquanto o heartbeat da A é recente, não assume.
+    __testing.setInstanceId('instancia-B');
+    assert.equal(await resumeReencryptJobIfOrphaned(), false);
+
+    // Envelhece o heartbeat da instância A (simula instância A morta há > LEASE_MS).
+    const { nowMs } = await __testing.readJob();
+    await setJob({ heartbeatAt: nowMs - __testing.LEASE_MS - 1000 });
+
+    // Instância B retoma automaticamente (usa claimReencryptLease internamente).
+    assert.equal(await resumeReencryptJobIfOrphaned(), true);
+    await __testing.waitForActiveRun();
+    // Congela o log do R2 produzido exclusivamente pelo job (antes das leituras de conferência do teste).
+    const jobLog = [...r2Log];
+
+    const finalState = await getReencryptJobState();
+    assert.equal(finalState.status, 'finished', JSON.stringify(finalState));
+    assert.equal(finalState.running, false);
+    assert.equal(finalState.resumeCount, 1);
+    assert.equal(finalState.total, 6);
+    assert.equal(finalState.processed, 6);
+    assert.equal(finalState.migrated, 6);
+    assert.equal(finalState.failed, 0);
+    assert.equal(finalState.oldObjectsDeleted, 6);
+    assert.equal(finalState.oldObjectsKept, 0);
+    assert.equal(finalState.bytes, expectedTotalBytes);
+
+    // Todos os 6 documentos terminam em r2-enc-v1://, descriptografam byte a byte e os antigos sumiram.
+    const rows = (
+      await db.execute(sql`
+        SELECT id, storage_uri, encryption_key_version
+          FROM document_objects
+         WHERE unit_id = ${unitId}
+         ORDER BY id`)
+    ).rows as Array<{ id: number; storage_uri: string; encryption_key_version: number }>;
+    assert.equal(rows.length, 6);
+    for (let i = 0; i < docs.length; i++) {
+      const doc = docs[i];
+      const row = rows[i];
+      assert.equal(row.id, doc.id);
+      assert.ok(row.storage_uri.startsWith('r2-enc-v1://'), `doc ${doc.name}: ${row.storage_uri}`);
+      assert.equal(row.encryption_key_version, 1);
+      assert.equal(objects.has(doc.legacyPath), false, `objeto antigo de ${doc.name} deveria ter sido apagado`);
+      const decrypted = await getBucketObjectBuffer(doc.sha256, row.storage_uri);
+      assert.ok(decrypted && decrypted.equals(doc.plain), `conteúdo descriptografado de ${doc.name} diverge`);
+    }
+
+    // Documentos já concluídos antes da queda (d1 e d3) nunca foram repetidos na retomada.
+    for (const doneDoc of [d1, d3]) {
+      const legacyGets = jobLog.filter((e) => e.method === 'GET' && e.path === doneDoc.legacyPath);
+      const encPuts = jobLog.filter((e) => e.method === 'PUT' && e.path === doneDoc.encryptedPath);
+      assert.equal(legacyGets.length, 1, `${doneDoc.name} não deveria ter sido relido na retomada`);
+      assert.equal(encPuts.length, 1, `${doneDoc.name} não deveria ter sido reenviado na retomada`);
+    }
+
+    // d2 reaproveitou o objeto criptografado já gravado (1 único PUT), mas só apagou o antigo depois do GET de conferência na retomada.
+    const d2Puts = jobLog.filter((e) => e.method === 'PUT' && e.path === d2.encryptedPath);
+    assert.equal(d2Puts.length, 1, 'd2 deveria reaproveitar o objeto criptografado já enviado antes da queda');
+
+    // Para TODOS os documentos, DELETE do legado só ocorreu depois do PUT e do GET de conferência SHA-256.
+    for (const doc of docs) {
+      const putIdx = jobLog.findIndex((e) => e.method === 'PUT' && e.path === doc.encryptedPath);
+      let lastVerifyGetIdx = -1;
+      for (let i = 0; i < jobLog.length; i++) {
+        if (jobLog[i].method === 'GET' && jobLog[i].path === doc.encryptedPath && jobLog[i].range) {
+          lastVerifyGetIdx = i;
+        }
+      }
+      const delIdx = jobLog.findIndex((e) => e.method === 'DELETE' && e.path === doc.legacyPath);
+      assert.ok(putIdx >= 0, `PUT ausente para ${doc.name}`);
+      assert.ok(lastVerifyGetIdx > putIdx, `GET de conferência SHA-256 deve ocorrer após PUT para ${doc.name}`);
+      assert.ok(delIdx > lastVerifyGetIdx, `DELETE do legado só pode ocorrer após conferência SHA-256 para ${doc.name}`);
+    }
+  } finally {
+    r2Interceptor = null;
+    for (const res of heldResponses.splice(0)) res.destroy();
+    __testing.resetInstanceId();
+  }
+});
+
+test('falha na conferência do SHA-256 mantém o cadastro em r2-s3:// e nunca apaga o objeto antigo', async () => {
+  r2Log.length = 0;
+  const { unitId, docs } = await createTestUnitWithDocs('e2e-sha-fail', [12_345]);
+  const [doc] = docs;
+
+  await setJob({ status: 'idle', ownerId: null, heartbeatAt: null, stopRequested: false });
+  __testing.setInstanceId('instancia-C');
+
+  // Corrompe 1 byte do objeto criptografado quando o job tenta relê-lo para conferir o SHA-256.
+  r2Interceptor = (req, res, reqPath) => {
+    if (req.method === 'GET' && reqPath === doc.encryptedPath && req.headers.range) {
+      const obj = objects.get(reqPath);
+      if (!obj) return false;
+      const m = /^bytes=(\d+)-(\d+)$/.exec(String(req.headers.range));
+      if (!m) return false;
+      const start = Number(m[1]);
+      const end = Math.min(Number(m[2]), obj.length - 1);
+      const corrupted = Buffer.from(obj.subarray(start, end + 1));
+      corrupted[0] ^= 0xff;
+      res.writeHead(206, {
+        'Content-Length': String(corrupted.length),
+        'Content-Range': `bytes ${start}-${end}/${obj.length}`,
+      });
+      res.end(corrupted);
+      return true;
+    }
+    return false;
+  };
+
+  try {
+    await startReencryptJob({
+      unitId,
+      schemes: ['r2-s3'],
+      concurrency: 1,
+      actor: { id: 0, name: 'Teste' },
+    });
+    await __testing.waitForActiveRun();
+
+    const state = await getReencryptJobState();
+    assert.equal(state.status, 'finished');
+    assert.equal(state.processed, 1);
+    assert.equal(state.migrated, 0);
+    assert.equal(state.failed, 1);
+    assert.equal(state.oldObjectsDeleted, 0);
+
+    const row = (
+      await db.execute(sql`SELECT storage_uri FROM document_objects WHERE id = ${doc.id}`)
+    ).rows[0] as { storage_uri: string };
+    assert.equal(row.storage_uri, doc.legacyUri, 'cadastro não pode ser alterado quando a conferência falha');
+    assert.equal(objects.has(doc.legacyPath), true, 'objeto antigo não pode ser apagado quando a conferência falha');
+    assert.equal(
+      r2Log.some((e) => e.method === 'DELETE' && e.path === doc.legacyPath),
+      false,
+      'nenhum DELETE pode ser enviado ao R2 para o objeto antigo'
+    );
+  } finally {
+    r2Interceptor = null;
+    __testing.resetInstanceId();
+  }
 });

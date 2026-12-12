@@ -110,7 +110,8 @@ const WATCH_INTERVAL_MS = 30_000;
 const MAX_CRASHES = 5;
 const MAX_RECENT_ERRORS = 50;
 
-const INSTANCE_ID = `${os.hostname()}:${process.pid}:${crypto.randomUUID().slice(0, 8)}`;
+const DEFAULT_INSTANCE_ID = `${os.hostname()}:${process.pid}:${crypto.randomUUID().slice(0, 8)}`;
+let instanceId = DEFAULT_INSTANCE_ID;
 
 function emptyJob(): PersistedJob {
   return {
@@ -191,14 +192,14 @@ function leaseIsLive(job: PersistedJob, nowMs: number): boolean {
 }
 
 /** Tenta assumir o reenvio em andamento. Só consegue se não houver outra instância viva com ele. */
-export async function claimReencryptLease(instanceId: string = INSTANCE_ID): Promise<PersistedJob | null> {
+export async function claimReencryptLease(claimerId: string = instanceId): Promise<PersistedJob | null> {
   return mutateJob((cur, nowMs) => {
     if (cur.status !== 'running') return { next: null, result: null };
-    if (cur.ownerId !== instanceId && leaseIsLive(cur, nowMs)) return { next: null, result: null };
-    const resumed = cur.ownerId !== instanceId;
+    if (cur.ownerId !== claimerId && leaseIsLive(cur, nowMs)) return { next: null, result: null };
+    const resumed = cur.ownerId !== claimerId;
     const next: PersistedJob = {
       ...cur,
-      ownerId: instanceId,
+      ownerId: claimerId,
       heartbeatAt: nowMs,
       resumeCount: cur.resumeCount + (resumed && cur.processed > 0 ? 1 : 0),
       lastResumedAt: resumed && cur.processed > 0 ? new Date(nowMs).toISOString() : cur.lastResumedAt,
@@ -212,6 +213,7 @@ export async function claimReencryptLease(instanceId: string = INSTANCE_ID): Pro
 // ---------------------------------------------------------------------------
 
 interface LocalRun {
+  ownerId: string;
   job: PersistedJob;
   /** Parar por pedido do usuário (vem do banco) ou porque a concessão foi perdida. */
   stop: boolean;
@@ -220,6 +222,7 @@ interface LocalRun {
 }
 
 let local: LocalRun | null = null;
+let activeRunPromise: Promise<void> | null = null;
 /** Trava síncrona: impede duas execuções na mesma instância (duplo clique / vigia + botão). */
 let localBusy = false;
 let watcher: NodeJS.Timeout | null = null;
@@ -255,7 +258,7 @@ function toPublicState(job: PersistedJob, nowMs: number): ReencryptJobState {
 /** Estado atual lido do banco (vale para qualquer instância); usa os contadores ao vivo se esta instância é a dona. */
 export async function getReencryptJobState(): Promise<ReencryptJobState> {
   const { job, nowMs } = await readJob();
-  if (local && job.status === 'running' && job.ownerId === INSTANCE_ID) {
+  if (local && job.status === 'running' && job.ownerId === instanceId) {
     return toPublicState({ ...local.job, stopRequested: job.stopRequested || local.job.stopRequested, heartbeatAt: job.heartbeatAt }, nowMs);
   }
   return toPublicState(job, nowMs);
@@ -327,7 +330,7 @@ export async function startReencryptJob(options: {
         limit,
         concurrency,
         total: limit ? Math.min(limit, count) : count,
-        ownerId: INSTANCE_ID,
+        ownerId: instanceId,
         heartbeatAt: nowMs,
       };
       return { next, result: next };
@@ -349,7 +352,7 @@ export async function resumeReencryptJobIfOrphaned(): Promise<boolean> {
   try {
     const { job: peek, nowMs } = await readJob();
     if (peek.status !== 'running' || leaseIsLive(peek, nowMs)) return false;
-    const job = await claimReencryptLease();
+    const job = await claimReencryptLease(instanceId);
     if (!job) return false;
     let cfg: CloudflareR2Config;
     try {
@@ -357,7 +360,7 @@ export async function resumeReencryptJobIfOrphaned(): Promise<boolean> {
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       await mutateJob((cur, now) => {
-        if (cur.ownerId !== INSTANCE_ID) return { next: null, result: null };
+        if (cur.ownerId !== instanceId) return { next: null, result: null };
         return {
           next: { ...cur, status: 'stopped', ownerId: null, finishedAt: new Date(now).toISOString(), lastError: `Retomada automática cancelada: ${msg}` },
           result: null,
@@ -394,12 +397,18 @@ export function startReencryptResumeWatcher(): void {
 // ---------------------------------------------------------------------------
 
 function launchRun(cfg: CloudflareR2Config, job: PersistedJob) {
-  const run: LocalRun = { job: { ...job, recentErrors: [...job.recentErrors] }, stop: false, leaseLost: false, dirty: false };
+  const run: LocalRun = {
+    ownerId: job.ownerId || instanceId,
+    job: { ...job, recentErrors: [...job.recentErrors] },
+    stop: false,
+    leaseLost: false,
+    dirty: false,
+  };
   local = run;
   const heartbeat = setInterval(() => void flush(run), HEARTBEAT_MS);
   heartbeat.unref();
 
-  void runJob(cfg, run)
+  const p = runJob(cfg, run)
     .then(() => finish(run, null))
     .catch((err) => finish(run, err))
     .catch((err) => {
@@ -408,8 +417,10 @@ function launchRun(cfg: CloudflareR2Config, job: PersistedJob) {
     .finally(() => {
       clearInterval(heartbeat);
       if (local === run) local = null;
+      if (activeRunPromise === p) activeRunPromise = null;
       localBusy = false;
     });
+  activeRunPromise = p;
 }
 
 /** Grava o progresso e renova a concessão; lê pedido de interrupção feito por qualquer instância. */
@@ -421,12 +432,12 @@ async function flush(run: LocalRun): Promise<void> {
     try {
       const snapshot = { ...run.job, recentErrors: [...run.job.recentErrors] };
       const outcome = await mutateJob((cur, nowMs) => {
-        if (cur.status !== 'running' || cur.ownerId !== INSTANCE_ID) return { next: null, result: 'lost' as const };
+        if (cur.status !== 'running' || cur.ownerId !== run.ownerId) return { next: null, result: 'lost' as const };
         const next: PersistedJob = {
           ...snapshot,
           status: 'running',
           stopRequested: cur.stopRequested || snapshot.stopRequested,
-          ownerId: INSTANCE_ID,
+          ownerId: run.ownerId,
           heartbeatAt: nowMs,
           resumeCount: cur.resumeCount,
           lastResumedAt: cur.lastResumedAt,
@@ -457,7 +468,7 @@ async function finish(run: LocalRun, err: unknown) {
   const errMsg = err ? (err instanceof Error ? err.message : String(err)) : null;
   const snapshot = { ...run.job, recentErrors: [...run.job.recentErrors] };
   const final = await mutateJob((cur, nowMs) => {
-    if (cur.status !== 'running' || cur.ownerId !== INSTANCE_ID) return { next: null, result: null };
+    if (cur.status !== 'running' || cur.ownerId !== run.ownerId) return { next: null, result: null };
     const stopRequested = cur.stopRequested || snapshot.stopRequested;
     if (errMsg && !stopRequested) {
       // Erro inesperado (ex.: banco caiu): solta a concessão para o vigia tentar de novo,
@@ -617,7 +628,15 @@ async function runJob(cfg: CloudflareR2Config, run: LocalRun) {
 // Apenas para testes
 // ---------------------------------------------------------------------------
 export const __testing = {
-  instanceId: INSTANCE_ID,
+  get instanceId() {
+    return instanceId;
+  },
+  setInstanceId(id: string) {
+    instanceId = id;
+  },
+  resetInstanceId() {
+    instanceId = DEFAULT_INSTANCE_ID;
+  },
   LEASE_MS,
   setStateKey(key: string) {
     stateKey = key;
@@ -627,4 +646,17 @@ export const __testing = {
   },
   readJob,
   mutateJob,
+  async flushActiveRun() {
+    if (local) await flush(local);
+  },
+  killActiveRun(): Promise<void> | null {
+    if (local) {
+      local.leaseLost = true;
+      local.stop = true;
+    }
+    return activeRunPromise;
+  },
+  waitForActiveRun(): Promise<void> | null {
+    return activeRunPromise;
+  },
 };
