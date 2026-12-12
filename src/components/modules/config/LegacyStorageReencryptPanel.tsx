@@ -8,7 +8,8 @@ type SourceKey =
   | 'company_legal_process_attachments'
   | 'whatsapp_messages'
   | 'whatsapp_call_logs'
-  | 'backup_executions';
+  | 'backup_executions'
+  | 'coordinator_task_attachments';
 
 interface ReportRow {
   unitId: number | null;
@@ -82,6 +83,7 @@ const SOURCE_LABEL: Record<SourceKey, string> = {
   whatsapp_messages: 'Mídia do WhatsApp',
   whatsapp_call_logs: 'Gravação de chamada',
   backup_executions: 'Backup do banco',
+  coordinator_task_attachments: 'Anexo de tarefa',
 };
 
 const SCHEME_LABEL: Record<ReportRow['scheme'], string> = {

@@ -34,6 +34,20 @@ import {
 
 export type LegacyScheme = 'r2-s3' | 'bucket';
 
+interface LegacySourceConfig {
+  readonly key: string;
+  readonly label: string;
+  readonly table: string;
+  readonly uriCol: string;
+  readonly shaCol: string;
+  readonly sizeExpr: string;
+  readonly sizeTrusted: boolean;
+  readonly join: string;
+  readonly unitExpr: string;
+  readonly extraWhere?: string;
+  readonly optionalShaCol?: boolean;
+}
+
 /**
  * Tabelas que guardam arquivos com storage_uri próprio. A ordem é a ordem em que o reenvio as percorre
  * (o estado salvo guarda o índice da fonte, então só acrescente novas fontes no FIM da lista).
@@ -107,15 +121,29 @@ export const LEGACY_SOURCES = [
     join: '',
     unitExpr: 'NULL::integer',
   },
-] as const;
+  {
+    key: 'coordinator_task_attachments',
+    label: 'Anexos de tarefas',
+    table: 'coordinator_task_attachments',
+    uriCol: 'external_url',
+    shaCol: 'sha256_hash',
+    sizeExpr: 't.size_bytes',
+    sizeTrusted: false,
+    join: 'LEFT JOIN coordinator_tasks ct ON ct.id = t.task_id',
+    unitExpr: 'ct.unit_id',
+    extraWhere: "t.source <> 'external_link'",
+    optionalShaCol: true,
+  },
+] as const satisfies readonly LegacySourceConfig[];
 
 export type LegacySourceKey = (typeof LEGACY_SOURCES)[number]['key'];
-type LegacySourceDef = (typeof LEGACY_SOURCES)[number];
+type LegacySourceDef = LegacySourceConfig & { readonly key: LegacySourceKey };
 
 function schemeWhere(src: LegacySourceDef, schemes: LegacyScheme[]) {
   const col = `t.${src.uriCol}`;
   const conds = schemes.map((s) => sql`${sql.raw(col)} LIKE ${`${s}://%`}`);
-  return sql`(${sql.join(conds, sql` OR `)})`;
+  const schemeFilter = sql`(${sql.join(conds, sql` OR `)})`;
+  return src.extraWhere ? sql`(${schemeFilter} AND ${sql.raw(src.extraWhere)})` : schemeFilter;
 }
 
 function legacySourceWhere(src: LegacySourceDef, schemes: LegacyScheme[], unitId: number | null) {
@@ -147,17 +175,28 @@ export async function listLegacyObjects(
   src: LegacySourceDef,
   opts: { schemes: LegacyScheme[]; unitId: number | null; afterId: number; limit: number }
 ): Promise<LegacyObjectRow[]> {
+  const hasShaCol =
+    !src.optionalShaCol ||
+    (src.key === 'coordinator_task_attachments' ? await ensureCoordinatorTaskAttachmentsSha256(db) : true);
+  const shaSelect = hasShaCol ? sql`t.${sql.raw(src.shaCol)}` : sql`''::text`;
+  // Sem sha256_hash, anexos sem document_object_id não podem virar r2-enc-v1:// (a chave HMAC não guarda o hash).
+  const safeClientlessGuard =
+    src.key === 'coordinator_task_attachments' && !hasShaCol ? sql` AND t.document_object_id IS NOT NULL` : sql``;
   const r = await db.execute(sql`
-    SELECT t.id AS id, t.${sql.raw(src.shaCol)} AS sha, t.${sql.raw(src.uriCol)} AS uri, ${sql.raw(src.sizeExpr)} AS size
+    SELECT t.id AS id, ${shaSelect} AS sha, t.${sql.raw(src.uriCol)} AS uri, ${sql.raw(src.sizeExpr)} AS size
       FROM ${sql.raw(src.table)} t ${sql.raw(src.join)}
-     WHERE ${legacySourceWhere(src, opts.schemes, opts.unitId)} AND t.id > ${opts.afterId}
+     WHERE ${legacySourceWhere(src, opts.schemes, opts.unitId)}${safeClientlessGuard} AND t.id > ${opts.afterId}
      ORDER BY t.id
      LIMIT ${opts.limit}`);
   return (r.rows as Array<Record<string, unknown>>).map((row) => {
     const uri = String(row.uri || '');
     const rawSha = String(row.sha || '').toLowerCase();
-    // Registros sem hash: arquivos locais têm o SHA-256 no próprio caminho.
-    const sha = /^[a-f0-9]{64}$/.test(rawSha) ? rawSha : uri.startsWith('bucket://') ? sha256FromBucketUri(uri) || rawSha : rawSha;
+    // Registros sem hash (ou bancos onde sha256_hash ainda não existe): recupera do caminho quando disponível.
+    const sha = /^[a-f0-9]{64}$/.test(rawSha)
+      ? rawSha
+      : uri.startsWith('bucket://') || uri.startsWith('r2-s3://')
+        ? sha256FromBucketUri(uri) || rawSha
+        : rawSha;
     const size = row.size == null ? null : Number(row.size);
     return {
       id: Number(row.id),
@@ -245,10 +284,12 @@ export function sealChunkEncrypted(plain: Buffer, sha256Hash: string): Buffer {
 }
 
 let coordinatorTaskAttachmentsHasSha256Cache: boolean | null = null;
+let forceNoTaskAttSha256ForTest = false;
 
 async function coordinatorTaskAttachmentsHasSha256(
   executor: Pick<typeof db, 'execute'>
 ): Promise<boolean> {
+  if (forceNoTaskAttSha256ForTest) return false;
   if (coordinatorTaskAttachmentsHasSha256Cache === true) return true;
   const r = await executor.execute(sql`
     SELECT 1 FROM information_schema.columns
@@ -261,6 +302,33 @@ async function coordinatorTaskAttachmentsHasSha256(
   return exists;
 }
 
+/**
+ * Garante que coordinator_task_attachments.sha256_hash exista antes de migrar anexos de tarefa
+ * para r2-enc-v1:// (chaves opacas não trazem o SHA-256 na URI). Se o papel do banco não puder
+ * executar ALTER TABLE, devolve false sem derrubar o reenvio das demais tabelas.
+ */
+async function ensureCoordinatorTaskAttachmentsSha256(
+  executor: Pick<typeof db, 'execute'>
+): Promise<boolean> {
+  if (await coordinatorTaskAttachmentsHasSha256(executor)) return true;
+  if (forceNoTaskAttSha256ForTest) return false;
+  try {
+    await executor.execute(sql`
+      ALTER TABLE coordinator_task_attachments
+        ADD COLUMN IF NOT EXISTS sha256_hash text NOT NULL DEFAULT ''`);
+    coordinatorTaskAttachmentsHasSha256Cache = true;
+    return true;
+  } catch {
+    return coordinatorTaskAttachmentsHasSha256(executor);
+  }
+}
+
+export const __reencryptTesting = {
+  setForceNoTaskAttSha256(v: boolean) {
+    forceNoTaskAttSha256ForTest = v;
+  },
+};
+
 /** Conta referências que ainda apontam para o objeto antigo em qualquer tabela com arquivo. */
 async function countRemainingReferences(oldUri: string): Promise<number> {
   const r = await db.execute(sql`
@@ -272,7 +340,7 @@ async function countRemainingReferences(oldUri: string): Promise<number> {
          + (SELECT COUNT(*) FROM whatsapp_call_logs WHERE recording_storage_uri = ${oldUri})
          + (SELECT COUNT(*) FROM backup_executions WHERE local_vault_uri = ${oldUri})
          -- Atualizados junto em repointReferences; impedem apagar o antigo se algum registro não for convertido.
-         + (SELECT COUNT(*) FROM coordinator_task_attachments WHERE external_url = ${oldUri})
+         + (SELECT COUNT(*) FROM coordinator_task_attachments WHERE external_url = ${oldUri} AND source <> 'external_link')
          + (SELECT COUNT(*) FROM collection_notes
              WHERE jsonb_typeof(attachments_json) = 'array'
                AND attachments_json @> ${JSON.stringify([{ storageUri: oldUri }])}::jsonb) AS n`);
@@ -289,6 +357,8 @@ export type ReencryptOutcome =
  * (e, por ainda referenciarem o objeto antigo, impedem que ele seja apagado).
  */
 async function repointReferences(oldUri: string, newUri: string, sha: string): Promise<number> {
+  // Garante a coluna sha256_hash fora da transação (falha de permissão DDL não aborta o UPDATE).
+  const hasTaskAttSha = await ensureCoordinatorTaskAttachmentsSha256(db);
   return db.transaction(async (tx) => {
     let total = 0;
     const docs = await tx
@@ -302,7 +372,7 @@ async function repointReferences(oldUri: string, newUri: string, sha: string): P
       .set({ storageUri: newUri, encryptionKeyVersion: R2_MIGRATION_KEY_VERSION, updatedAt: new Date() })
       .where(eq(vaultMigrationItems.storageUri, oldUri));
     for (const src of LEGACY_SOURCES) {
-      if (src.key === 'document_objects') continue;
+      if (src.key === 'document_objects' || src.key === 'coordinator_task_attachments') continue;
       const r = await tx.execute(sql`
         UPDATE ${sql.raw(src.table)}
            SET ${sql.raw(src.uriCol)} = ${newUri},
@@ -312,19 +382,23 @@ async function repointReferences(oldUri: string, newUri: string, sha: string): P
         RETURNING id`);
       total += r.rows.length;
     }
-    const hasTaskAttSha = await coordinatorTaskAttachmentsHasSha256(tx);
+    // Defesa em profundidade: se sha256_hash não existir, nunca sobrescreve anexos sem document_object_id
+    // (sem hash salvo em lugar nenhum, o objeto r2-enc-v1:// ficaria irrecuperável).
     const taskAtts = hasTaskAttSha
       ? await tx.execute(sql`
           UPDATE coordinator_task_attachments
              SET external_url = ${newUri},
                  sha256_hash = ${sha}
            WHERE external_url = ${oldUri}
+             AND source <> 'external_link'
              AND (sha256_hash IS NULL OR sha256_hash = '' OR lower(sha256_hash) = ${sha})
           RETURNING id`)
       : await tx.execute(sql`
           UPDATE coordinator_task_attachments
              SET external_url = ${newUri}
            WHERE external_url = ${oldUri}
+             AND source <> 'external_link'
+             AND document_object_id IS NOT NULL
           RETURNING id`);
     total += taskAtts.rows.length;
     const noteAtts = await tx.execute(sql`

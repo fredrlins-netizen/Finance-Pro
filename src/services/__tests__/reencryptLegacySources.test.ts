@@ -80,6 +80,7 @@ const { db, pool } = await import('../../db/index.ts');
 const { getActiveR2ConfigForMigration, getBucketObjectBuffer, putBucketObject } = await import('../bucketStorage.ts');
 const { createBucketBackupSource } = await import('../databaseBackup.ts');
 const {
+  __reencryptTesting,
   buildLegacyStorageReport,
   countLegacyObjects,
   LEGACY_SOURCES,
@@ -119,6 +120,8 @@ const BK_R2_SHARED = legacy('backup_shared.fpbackup.json', Buffer.from(JSON.stri
 const TASK_NOTE_R2 = legacy('comprovante_nota_tarefa.pdf', crypto.randomBytes(12_000));
 const TASK_DIV_R2 = legacy('divergente_tarefa.pdf', crypto.randomBytes(8_000));
 const TASK_NOTE_LOCAL = crypto.randomBytes(6_000);
+const CLIENTLESS_TASK_R2 = legacy('anexo_sem_cliente.pdf', crypto.randomBytes(11_000));
+const CLIENTLESS_TASK_LOCAL = crypto.randomBytes(7_000);
 
 let unitId = 0;
 const ids: Record<string, number> = {};
@@ -126,6 +129,7 @@ let localBackupFilePath: string | null = null;
 let localBackupSha = '';
 let localBackupUri = '';
 let localTaskNoteFilePath: string | null = null;
+let localClientlessTaskFilePath: string | null = null;
 
 before(async () => {
   __testing.setStateKey(KEY);
@@ -219,6 +223,10 @@ after(async () => {
     for (const id of bkIds) {
       await tx.execute(sql`DELETE FROM backup_executions WHERE id = ${id}`);
     }
+    if (ids.clientlessTask) {
+      await tx.execute(sql`DELETE FROM coordinator_task_attachments WHERE task_id = ${ids.clientlessTask}`);
+      await tx.execute(sql`DELETE FROM coordinator_tasks WHERE id = ${ids.clientlessTask}`);
+    }
     if (ids.task) {
       await tx.execute(sql`DELETE FROM coordinator_task_attachments WHERE task_id = ${ids.task}`);
       await tx.execute(sql`DELETE FROM coordinator_tasks WHERE id = ${ids.task}`);
@@ -252,6 +260,9 @@ after(async () => {
   }
   if (localTaskNoteFilePath) {
     await fs.promises.unlink(localTaskNoteFilePath).catch(() => {});
+  }
+  if (localClientlessTaskFilePath) {
+    await fs.promises.unlink(localClientlessTaskFilePath).catch(() => {});
   }
   __testing.resetStateKey();
   await pool.end().catch(() => {});
@@ -327,9 +338,10 @@ test('reenvio converte todas as tabelas e só apaga o objeto antigo sem referên
   );
 });
 
-test('backups do banco (bucket:// e r2-s3://) ficam no fim de LEGACY_SOURCES, são reenviados para r2-enc-v1:// e continuam legíveis', async () => {
-  assert.equal(LEGACY_SOURCES[LEGACY_SOURCES.length - 1].key, 'backup_executions');
-  const backupSrc = LEGACY_SOURCES[LEGACY_SOURCES.length - 1];
+test('backups do banco (bucket:// e r2-s3://) mantêm posição no cursor de LEGACY_SOURCES, são reenviados para r2-enc-v1:// e continuam legíveis', async () => {
+  const backupIdx = LEGACY_SOURCES.findIndex((s) => s.key === 'backup_executions');
+  assert.equal(backupIdx, 5);
+  const backupSrc = LEGACY_SOURCES[backupIdx];
 
   // Backups são globais (unitId null): não entram ao filtrar por unidade específica.
   assert.equal(await countLegacyObjects(backupSrc, ['r2-s3', 'bucket'], unitId), 0);
@@ -583,4 +595,176 @@ test('repointReferences atualiza coordinator_task_attachments.external_url e col
   const updatedLocalNoteAtts = rowLocal.note_atts as Array<Record<string, unknown>>;
   assert.equal(updatedLocalNoteAtts[0].storageUri, newLocalUri);
   assert.deepEqual(await getBucketObjectBuffer(localSha, newLocalUri), TASK_NOTE_LOCAL);
+});
+
+test('anexos de tarefas sem cliente (r2-s3:// e bucket://) entram no fim de LEGACY_SOURCES, são reenviados para r2-enc-v1:// e ignoram external_link', async () => {
+  assert.equal(LEGACY_SOURCES[LEGACY_SOURCES.length - 1].key, 'coordinator_task_attachments');
+  const taskAttSrc = LEGACY_SOURCES[LEGACY_SOURCES.length - 1];
+
+  // Grava um anexo local (bucket://) sem R2 ativo para validar reenvio sem document_object_id e sem sha256_hash salvo.
+  let localSha = '';
+  let localUri = '';
+  const savedEndpoint = process.env.R2_ENDPOINT;
+  delete process.env.R2_ENDPOINT;
+  try {
+    const storedLocal = await putBucketObject(CLIENTLESS_TASK_LOCAL, {
+      folderPath: `bucketdainvicta/U${unitId}/COORDENACAO/TAREFAS`,
+      mimeType: 'application/pdf',
+      originalName: `${TAG}_sem_cliente_local.pdf`,
+    });
+    assert.ok(storedLocal.storageUri.startsWith('bucket://'), storedLocal.storageUri);
+    localSha = storedLocal.sha256Hash;
+    localUri = storedLocal.storageUri;
+    localClientlessTaskFilePath = path.resolve(
+      process.cwd(),
+      'vault_storage',
+      'bucketdainvicta',
+      'objects',
+      localSha.slice(0, 2),
+      `${localSha}.enc`
+    );
+  } finally {
+    process.env.R2_ENDPOINT = savedEndpoint;
+  }
+
+  const fakeExternalUrl = `r2-s3://${BUCKET}/legado/${TAG}/link_externo_ignorado.pdf`;
+  await quiet(async (tx) => {
+    ids.clientlessTask = Number(((await tx.execute(sql`
+      INSERT INTO coordinator_tasks (owner_user_id, unit_id, client_id, title)
+      VALUES (${ids.user}, ${unitId}, NULL, ${`Tarefa sem cliente ${TAG}`}) RETURNING id`)).rows[0] as { id: number }).id);
+
+    ids.clientlessAttR2 = Number(((await tx.execute(sql`
+      INSERT INTO coordinator_task_attachments (task_id, document_object_id, source, file_name, mime_type, size_bytes, sha256_hash, external_url)
+      VALUES (${ids.clientlessTask}, NULL, 'local_bucket', 'sem_cliente_r2.pdf', 'application/pdf', ${CLIENTLESS_TASK_R2.plain.length}, ${CLIENTLESS_TASK_R2.sha256}, ${CLIENTLESS_TASK_R2.uri})
+      RETURNING id`)).rows[0] as { id: number }).id);
+
+    ids.clientlessAttLocal = Number(((await tx.execute(sql`
+      INSERT INTO coordinator_task_attachments (task_id, document_object_id, source, file_name, mime_type, size_bytes, sha256_hash, external_url)
+      VALUES (${ids.clientlessTask}, NULL, 'local_bucket', 'sem_cliente_local.pdf', 'application/pdf', ${CLIENTLESS_TASK_LOCAL.length}, '', ${localUri})
+      RETURNING id`)).rows[0] as { id: number }).id);
+
+    ids.clientlessAttExternal = Number(((await tx.execute(sql`
+      INSERT INTO coordinator_task_attachments (task_id, document_object_id, source, file_name, mime_type, size_bytes, sha256_hash, external_url)
+      VALUES (${ids.clientlessTask}, NULL, 'external_link', 'link.pdf', 'application/pdf', 0, '', ${fakeExternalUrl})
+      RETURNING id`)).rows[0] as { id: number }).id);
+  });
+
+  // Relatório e listagem incluem r2-s3:// e bucket:// da tarefa sem cliente e ignoram external_link.
+  const reportBefore = await buildLegacyStorageReport();
+  const mine = reportBefore.rows.filter((r) => r.unitId === unitId && r.source === 'coordinator_task_attachments');
+  assert.equal(mine.find((r) => r.scheme === 'bucket')?.documents, 1);
+  // r2-s3 inclui o anexo da tarefa sem cliente + ids.taskAttDiv (divergente do teste anterior), mas NÃO o external_link.
+  assert.equal(mine.find((r) => r.scheme === 'r2-s3')?.documents, 2);
+  assert.ok(reportBefore.bySource.coordinator_task_attachments.documents >= 3);
+
+  const listed = await listLegacyObjects(taskAttSrc, {
+    schemes: ['r2-s3', 'bucket'],
+    unitId,
+    afterId: 0,
+    limit: 50,
+  });
+  const listedIds = new Set(listed.map((r) => r.id));
+  assert.equal(listedIds.has(ids.clientlessAttR2), true);
+  assert.equal(listedIds.has(ids.clientlessAttLocal), true);
+  assert.equal(listedIds.has(ids.clientlessAttExternal), false, 'source = external_link nunca deve ser listado');
+  assert.equal(listed.find((r) => r.id === ids.clientlessAttLocal)?.sha256Hash, localSha);
+
+  // Roda o job completo de reenvio para a unidade (r2-s3 + bucket):
+  // migra ambos os anexos sem cliente, mantém external_link intocado e falha apenas nos 2 divergentes anteriores.
+  const started = await startReencryptJob({ unitId, schemes: ['r2-s3', 'bucket'], actor: { id: 0, name: 'Teste' } });
+  let state = started;
+  for (let i = 0; i < 200 && state.running; i++) {
+    await new Promise((r) => setTimeout(r, 100));
+    state = await getReencryptJobState();
+  }
+  assert.equal(state.status, 'finished', JSON.stringify(state));
+  assert.equal(state.migrated, 2);
+  assert.equal(state.failed, 2);
+
+  const rows = await one(sql`
+    SELECT (SELECT external_url FROM coordinator_task_attachments WHERE id = ${ids.clientlessAttR2}) AS r2_uri,
+           (SELECT sha256_hash FROM coordinator_task_attachments WHERE id = ${ids.clientlessAttR2}) AS r2_sha,
+           (SELECT external_url FROM coordinator_task_attachments WHERE id = ${ids.clientlessAttLocal}) AS local_uri,
+           (SELECT sha256_hash FROM coordinator_task_attachments WHERE id = ${ids.clientlessAttLocal}) AS local_sha,
+           (SELECT external_url FROM coordinator_task_attachments WHERE id = ${ids.clientlessAttExternal}) AS ext_uri`);
+
+  const newR2Uri = String(rows.r2_uri);
+  const newLocalUri = String(rows.local_uri);
+  assert.ok(newR2Uri.startsWith('r2-enc-v1://'), newR2Uri);
+  assert.equal(rows.r2_sha, CLIENTLESS_TASK_R2.sha256);
+  assert.equal(objects.has(CLIENTLESS_TASK_R2.path), false, 'objeto r2-s3:// antigo sem referências deve ser apagado');
+  assert.deepEqual(await getBucketObjectBuffer(CLIENTLESS_TASK_R2.sha256, newR2Uri), CLIENTLESS_TASK_R2.plain);
+
+  assert.ok(newLocalUri.startsWith('r2-enc-v1://'), newLocalUri);
+  assert.equal(rows.local_sha, localSha);
+  assert.ok(localClientlessTaskFilePath && fs.existsSync(localClientlessTaskFilePath), 'arquivo local bucket:// nunca pode ser apagado');
+  assert.deepEqual(await getBucketObjectBuffer(localSha, newLocalUri), CLIENTLESS_TASK_LOCAL);
+
+  assert.equal(rows.ext_uri, fakeExternalUrl, 'link externo deve permanecer inalterado');
+});
+
+test('sem coluna sha256_hash disponível, anexo de tarefa sem cliente não é sobrescrito nem tem o objeto r2-s3:// apagado', async () => {
+  const cfg = await getActiveR2ConfigForMigration();
+  assert.ok(cfg, 'R2 simulado deveria estar ativo');
+  const taskAttSrc = LEGACY_SOURCES[LEGACY_SOURCES.length - 1];
+  const guarded = legacy('sem_cliente_guarda.pdf', crypto.randomBytes(5_500));
+
+  let guardedAttId = 0;
+  await quiet(async (tx) => {
+    guardedAttId = Number(((await tx.execute(sql`
+      INSERT INTO coordinator_task_attachments (task_id, document_object_id, source, file_name, mime_type, size_bytes, sha256_hash, external_url)
+      VALUES (${ids.clientlessTask}, NULL, 'local_bucket', 'guarda.pdf', 'application/pdf', ${guarded.plain.length}, '', ${guarded.uri})
+      RETURNING id`)).rows[0] as { id: number }).id);
+  });
+
+  __reencryptTesting.setForceNoTaskAttSha256(true);
+  try {
+    // listLegacyObjects não lista anexo sem document_object_id quando sha256_hash não existe.
+    const listedNoCol = await listLegacyObjects(taskAttSrc, {
+      schemes: ['r2-s3', 'bucket'],
+      unitId,
+      afterId: 0,
+      limit: 50,
+    });
+    assert.equal(
+      listedNoCol.some((r) => r.id === guardedAttId),
+      false,
+      'anexo sem cliente não pode ser listado quando sha256_hash não existe'
+    );
+
+    // Defesa em profundidade: mesmo chamando reencryptLegacyObject direto, não sobrescreve external_url nem apaga o antigo no R2.
+    const resNoCol = await reencryptLegacyObject(cfg, {
+      sha256Hash: guarded.sha256,
+      storageUri: guarded.uri,
+      sizeBytes: guarded.plain.length,
+    });
+    assert.equal(resNoCol.status, 'migrated');
+    assert.equal(resNoCol.recordsUpdated, 0);
+    assert.equal(resNoCol.oldObjectDeleted, false);
+    assert.equal(objects.has(guarded.path), true, 'objeto antigo r2-s3:// não pode ser apagado sem repontar o anexo');
+
+    const unchanged = await one(sql`
+      SELECT external_url AS uri, sha256_hash AS sha FROM coordinator_task_attachments WHERE id = ${guardedAttId}`);
+    assert.equal(unchanged.uri, guarded.uri);
+    assert.equal(unchanged.sha, '');
+  } finally {
+    __reencryptTesting.setForceNoTaskAttSha256(false);
+  }
+
+  // Com a coluna disponível, o mesmo anexo é migrado, persiste sha256_hash e continua legível em r2-enc-v1://.
+  const resWithCol = await reencryptLegacyObject(cfg, {
+    sha256Hash: guarded.sha256,
+    storageUri: guarded.uri,
+    sizeBytes: guarded.plain.length,
+  });
+  assert.equal(resWithCol.status, 'migrated');
+  assert.equal(resWithCol.recordsUpdated, 1);
+  assert.equal(resWithCol.oldObjectDeleted, true);
+  assert.equal(objects.has(guarded.path), false);
+
+  const migrated = await one(sql`
+    SELECT external_url AS uri, sha256_hash AS sha FROM coordinator_task_attachments WHERE id = ${guardedAttId}`);
+  assert.ok(String(migrated.uri).startsWith('r2-enc-v1://'), String(migrated.uri));
+  assert.equal(migrated.sha, guarded.sha256);
+  assert.deepEqual(await getBucketObjectBuffer(String(migrated.sha), String(migrated.uri)), guarded.plain);
 });
