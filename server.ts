@@ -2,6 +2,7 @@ import 'dotenv/config';
 import express from 'express';
 import http from 'node:http';
 import net from 'node:net';
+import os from 'node:os';
 import path from 'node:path';
 import fs from 'node:fs';
 import { spawn, type ChildProcess } from 'node:child_process';
@@ -216,16 +217,27 @@ import {
   getBucketRuntimeStats,
   isChunkEncryptedStorageUri,
   putBucketObject,
+  putBucketObjectFromFile,
   sanitizeFileName,
   tryProvisionCloudBucket,
   validateUploadFile,
 } from './src/services/bucketStorage.ts';
+import { R2_MIGRATION_KEY_VERSION } from './src/services/r2MigrationSecurity.ts';
 import { streamChunkEncryptedObject } from './src/services/bucketObjectStream.ts';
 import { and, asc, count, desc, eq, inArray, isNull, or, sql } from 'drizzle-orm';
 
 const upload = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: 25 * 1024 * 1024 },
+});
+
+const STREAMING_DOC_MAX_BYTES = 100 * 1024 * 1024; // 100 MB (alinhado ao upload em streaming)
+const streamingDocUpload = multer({
+  storage: multer.diskStorage({
+    destination: (_req, _file, cb) => cb(null, os.tmpdir()),
+    filename: (_req, _file, cb) => cb(null, `fp-doc-upload-${crypto.randomUUID()}`),
+  }),
+  limits: { fileSize: STREAMING_DOC_MAX_BYTES },
 });
 
 const CAPTCHA_SECRET =
@@ -4552,8 +4564,9 @@ async function startServer() {
     }
   });
 
-  // Upload document to bucketdainvicta (AES-256-GCM encrypted CAS object bucket + SHA-256 deduplication; zero binary bloat in DB)
-  app.post('/api/documents/upload', requireAuth, upload.single('file'), async (req: AuthRequest, res) => {
+  // Upload document to bucketdainvicta (AES-256-GCM chunked streaming upload; zero binary bloat in DB or RAM)
+  app.post('/api/documents/upload', requireAuth, streamingDocUpload.single('file'), async (req: AuthRequest, res) => {
+    const tempFilePath = req.file?.path || '';
     try {
       const { clientId, admissionId, docCategory, unitFolderPath } = req.body as {
         clientId: string;
@@ -4562,7 +4575,7 @@ async function startServer() {
         unitFolderPath?: string;
       };
       const file = req.file;
-      if (!file) return res.status(400).json({ error: 'Nenhum arquivo enviado.' });
+      if (!file || !tempFilePath) return res.status(400).json({ error: 'Nenhum arquivo enviado.' });
       const parsedClientId = parsePositiveIntId(clientId);
       if (!parsedClientId) return res.status(400).json({ error: 'clientId obrigatório e inválido para indexação no bucket.' });
 
@@ -4589,7 +4602,7 @@ async function startServer() {
         }
       }
 
-      const validationErr = validateUploadFile(file.originalname, file.mimetype, file.size);
+      const validationErr = validateUploadFile(file.originalname, file.mimetype, file.size, STREAMING_DOC_MAX_BYTES);
       if (validationErr) return res.status(400).json({ error: validationErr });
 
       const targetUnitId = clientRow.unitId || req.activeUnitId || 1;
@@ -4620,7 +4633,7 @@ async function startServer() {
       const safeFileName = sanitizeFileName(file.originalname);
       const folderPath = `bucketdainvicta/U${targetUnitId}/C${clientId}${admissionId ? `/ADM-${admissionId}` : '/GERAL'}`;
 
-      const stored = await putBucketObject(file.buffer, {
+      const stored = await putBucketObjectFromFile(tempFilePath, {
         folderPath,
         mimeType: file.mimetype,
         originalName: safeFileName,
@@ -4641,6 +4654,7 @@ async function startServer() {
           sizeBytes: stored.sizeBytes,
           sha256Hash: stored.sha256Hash,
           storageUri: stored.storageUri,
+          encryptionKeyVersion: isChunkEncryptedStorageUri(stored.storageUri) ? R2_MIGRATION_KEY_VERSION : 0,
           uploadedBy: req.authUser!.name,
           unitId: targetUnitId,
           versionNumber: 1,
@@ -4668,6 +4682,10 @@ async function startServer() {
     } catch (error) {
       console.error('Upload document error:', error);
       res.status(500).json({ error: 'Erro ao armazenar documento no bucket.' });
+    } finally {
+      if (tempFilePath) {
+        await fs.promises.unlink(tempFilePath).catch(() => {});
+      }
     }
   });
 
@@ -4965,12 +4983,13 @@ async function startServer() {
     }
   });
 
-  app.post('/api/documents/:id/replace', requireAuth, upload.single('file'), async (req: AuthRequest, res) => {
+  app.post('/api/documents/:id/replace', requireAuth, streamingDocUpload.single('file'), async (req: AuthRequest, res) => {
+    const tempFilePath = req.file?.path || '';
     try {
       const id = parsePositiveIntId(req.params.id);
       if (!id) return res.status(400).json({ error: 'ID de documento inválido.' });
       const file = req.file;
-      if (!file) return res.status(400).json({ error: 'Nenhum arquivo enviado para substituição.' });
+      if (!file || !tempFilePath) return res.status(400).json({ error: 'Nenhum arquivo enviado para substituição.' });
 
       const rows = await db.select().from(documentObjects).where(eq(documentObjects.id, id)).limit(1);
       const doc = rows[0];
@@ -4999,11 +5018,11 @@ async function startServer() {
         return res.status(403).json({ error: 'Permissão negada: seu perfil não pode substituir este arquivo.' });
       }
 
-      const validationErr = validateUploadFile(file.originalname, file.mimetype, file.size);
+      const validationErr = validateUploadFile(file.originalname, file.mimetype, file.size, STREAMING_DOC_MAX_BYTES);
       if (validationErr) return res.status(400).json({ error: validationErr });
 
       const safeFileName = sanitizeFileName(file.originalname);
-      const stored = await putBucketObject(file.buffer, {
+      const stored = await putBucketObjectFromFile(tempFilePath, {
         folderPath: doc.folderPath,
         mimeType: file.mimetype,
         originalName: safeFileName,
@@ -5018,6 +5037,7 @@ async function startServer() {
           previousSha256: doc.sha256Hash,
           sha256Hash: stored.sha256Hash,
           storageUri: stored.storageUri,
+          encryptionKeyVersion: isChunkEncryptedStorageUri(stored.storageUri) ? R2_MIGRATION_KEY_VERSION : 0,
           versionNumber: (doc.versionNumber || 1) + 1,
           uploadedBy: req.authUser!.name,
           lastSyncedAt: new Date(),
@@ -5044,6 +5064,10 @@ async function startServer() {
       res.json({ ok: true, document: { ...updated, effectivePermissions: eff } });
     } catch (error) {
       res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao substituir arquivo.') });
+    } finally {
+      if (tempFilePath) {
+        await fs.promises.unlink(tempFilePath).catch(() => {});
+      }
     }
   });
 
@@ -8089,13 +8113,14 @@ async function startServer() {
     }
   });
 
-  app.post('/api/whatsapp/threads/:id/send-file', requireAuth, upload.single('file'), async (req: AuthRequest, res) => {
+  app.post('/api/whatsapp/threads/:id/send-file', requireAuth, streamingDocUpload.single('file'), async (req: AuthRequest, res) => {
+    const tempFilePath = req.file?.path || '';
     try {
       const threadId = parsePositiveIntId(req.params.id);
       if (!threadId) return res.status(400).json({ error: 'ID de conversa inválido.' });
       const caption = typeof req.body?.caption === 'string' ? req.body.caption.trim() : '';
       const file = req.file;
-      if (!file) {
+      if (!file || !tempFilePath) {
         return res.status(400).json({ error: 'Arquivo obrigatório (campo multipart "file").' });
       }
       const existingThreads = await db
@@ -8109,7 +8134,7 @@ async function startServer() {
         return res.status(403).json({ error: 'Sem permissão para enviar arquivos nesta conversa.' });
       }
 
-      const validationErr = validateUploadFile(file.originalname, file.mimetype, file.size);
+      const validationErr = validateUploadFile(file.originalname, file.mimetype, file.size, STREAMING_DOC_MAX_BYTES);
       if (validationErr) return res.status(400).json({ error: validationErr });
       const safeFileName = sanitizeFileName(file.originalname);
 
@@ -8119,17 +8144,22 @@ async function startServer() {
         ? 'audio'
         : 'document';
 
-      // Store attachment in encrypted bucketdainvicta (never inside PostgreSQL)
+      // Store attachment in encrypted bucketdainvicta via streaming (never inside PostgreSQL)
       const folderPath = `bucketdainvicta/U${thread.unitId}/WHATSAPP/T${thread.id}`;
-      const bucketStored = await putBucketObject(file.buffer, {
+      const bucketStored = await putBucketObjectFromFile(tempFilePath, {
         folderPath,
         mimeType: file.mimetype,
         originalName: safeFileName,
       });
 
-      const dataUri = `data:${file.mimetype || 'application/octet-stream'};base64,${file.buffer.toString('base64')}`;
+      const needsBuffer = contentType === 'audio' || thread.provider === 'gotalk' || thread.provider === 'uazapi';
+      const fileBuffer = needsBuffer ? await fs.promises.readFile(tempFilePath) : null;
+      const dataUri =
+        fileBuffer && (contentType === 'audio' || thread.provider === 'uazapi')
+          ? `data:${file.mimetype || 'application/octet-stream'};base64,${fileBuffer.toString('base64')}`
+          : '';
       let iviTranscript: string | null = null;
-      if (contentType === 'audio') {
+      if (contentType === 'audio' && dataUri) {
         const trans = await iviTranscribeAudioNote(dataUri, file.mimetype || 'audio/webm');
         iviTranscript = trans.transcript;
       }
@@ -8148,6 +8178,7 @@ async function startServer() {
             sizeBytes: bucketStored.sizeBytes,
             sha256Hash: bucketStored.sha256Hash,
             storageUri: bucketStored.storageUri,
+            encryptionKeyVersion: isChunkEncryptedStorageUri(bucketStored.storageUri) ? R2_MIGRATION_KEY_VERSION : 0,
             uploadedBy: req.authUser!.name,
             unitId: thread.unitId,
           })
@@ -8161,15 +8192,15 @@ async function startServer() {
 
       let gotalkDelivery: { dispatched: boolean; provider: string; externalMessageId?: string | null; detail?: string } | null = null;
       let uazapiDelivery: { dispatched: boolean; provider: string; externalMessageId?: string | null; detail?: string } | null = null;
-      if (thread.provider === 'gotalk') {
+      if (thread.provider === 'gotalk' && fileBuffer) {
         gotalkDelivery = await sendGotalkFile({
           phone: thread.contactPhone,
-          fileBuffer: file.buffer,
+          fileBuffer,
           fileName: safeFileName,
           mimeType: file.mimetype,
           caption: caption || undefined,
         });
-      } else if (thread.provider === 'uazapi') {
+      } else if (thread.provider === 'uazapi' && dataUri) {
         uazapiDelivery = await sendUazapiMediaWithFallback(
           {
             instanceId: thread.uazapiInstanceId,
@@ -8270,6 +8301,10 @@ async function startServer() {
     } catch (error) {
       console.error('WhatsApp send-file error:', error);
       res.status(500).json({ error: 'Erro ao enviar arquivo via WhatsApp/GoTalk.' });
+    } finally {
+      if (tempFilePath) {
+        await fs.promises.unlink(tempFilePath).catch(() => {});
+      }
     }
   });
 
