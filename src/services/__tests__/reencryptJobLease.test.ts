@@ -228,6 +228,7 @@ after(async () => {
       await tx.execute(sql`DELETE FROM audit_logs WHERE unit_id = ${unitId}`);
       await tx.execute(sql`DELETE FROM units WHERE id = ${unitId}`);
     }
+    await tx.execute(sql`DELETE FROM audit_logs WHERE user_name LIKE ${`${TAG}%`}`);
     await tx.execute(sql`DELETE FROM system_settings WHERE key = ${KEY}`);
   });
   __testing.resetInstanceId();
@@ -280,16 +281,63 @@ test('interromper com dona viva só marca o pedido', async () => {
   assert.equal(state.stopRequested, true);
 });
 
-test('interromper reenvio sem dona encerra na hora e ele não é mais retomado', async () => {
+test('interromper reenvio sem dona encerra na hora, grava audit_logs e ele não é mais retomado', async () => {
+  const { unitId } = await createTestUnitWithDocs('orphan-stop-audit', []);
   const { nowMs } = await __testing.readJob();
-  await setJob({ status: 'running', ownerId: 'instancia-A', heartbeatAt: nowMs - __testing.LEASE_MS - 1000, stopRequested: false });
+  await setJob({
+    status: 'running',
+    ownerId: 'instancia-A',
+    heartbeatAt: nowMs - __testing.LEASE_MS - 1000,
+    stopRequested: false,
+    unitId,
+    startedBy: `${TAG}-Admin-Orfao`,
+    actorId: 0,
+    schemes: ['r2-s3'],
+    total: 5,
+    processed: 2,
+    migrated: 2,
+    failed: 0,
+    oldObjectsDeleted: 2,
+    oldObjectsKept: 0,
+    bytes: 12_345,
+    resumeCount: 1,
+  });
+
+  const beforeStop = await getReencryptJobState();
+  assert.equal(beforeStop.waitingResume, true);
+
   assert.equal(await requestReencryptJobStop(), true);
   const state = await getReencryptJobState();
   assert.equal(state.status, 'stopped');
   assert.equal(state.running, false);
+  assert.equal(state.waitingResume, false);
+  assert.equal(state.heartbeatAt, null);
   assert.ok(state.finishedAt);
   assert.equal(await claimReencryptLease('instancia-B'), null);
   assert.equal(await requestReencryptJobStop(), false);
+
+  const auditRows = (
+    await db.execute(sql`
+      SELECT action, entity_type, entity_id, user_name, details
+        FROM audit_logs
+       WHERE unit_id = ${unitId}
+         AND action = 'R2_LEGACY_REENCRYPT'
+       ORDER BY id DESC`)
+  ).rows as Array<{
+    action: string;
+    entity_type: string;
+    entity_id: string;
+    user_name: string;
+    details: Record<string, unknown>;
+  }>;
+  assert.equal(auditRows.length, 1, 'deve gravar exatamente um registro em audit_logs ao encerrar reenvio órfão');
+  assert.equal(auditRows[0].entity_type, 'document_object');
+  assert.equal(auditRows[0].entity_id, `unit:${unitId}`);
+  assert.equal(auditRows[0].user_name, `${TAG}-Admin-Orfao`);
+  assert.equal(auditRows[0].details.status, 'stopped');
+  assert.equal(auditRows[0].details.stopped, true);
+  assert.equal(auditRows[0].details.processed, 2);
+  assert.equal(auditRows[0].details.migrated, 2);
 });
 
 test('queda no meio da página retoma do cursor salvo sem pular nem repetir documentos e sem apagar antes do SHA-256', async () => {

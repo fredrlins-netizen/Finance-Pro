@@ -350,16 +350,26 @@ export async function getReencryptJobState(): Promise<ReencryptJobState> {
  * o reenvio já é marcado como interrompido; senão a dona para no próximo heartbeat.
  */
 export async function requestReencryptJobStop(): Promise<boolean> {
-  const stopping = await mutateJob((cur, nowMs) => {
-    if (cur.status !== 'running') return { next: null, result: false };
+  const outcome = await mutateJob<{ stopping: boolean; stoppedImmediately: PersistedJob | null }>((cur, nowMs) => {
+    if (cur.status !== 'running') return { next: null, result: { stopping: false, stoppedImmediately: null } };
     const next: PersistedJob = { ...cur, stopRequested: true };
+    let stoppedImmediately: PersistedJob | null = null;
     if (!leaseIsLive(cur, nowMs)) {
-      Object.assign(next, { status: 'stopped', ownerId: null, finishedAt: new Date(nowMs).toISOString() });
+      Object.assign(next, {
+        status: 'stopped',
+        ownerId: null,
+        heartbeatAt: null,
+        finishedAt: new Date(nowMs).toISOString(),
+      });
+      stoppedImmediately = next;
     }
-    return { next, result: true };
+    return { next, result: { stopping: true, stoppedImmediately } };
   });
-  if (stopping && local) local.stop = true;
-  return stopping;
+  if (outcome.stopping && local) local.stop = true;
+  if (outcome.stoppedImmediately) {
+    await recordReencryptAuditLog(outcome.stoppedImmediately);
+  }
+  return outcome.stopping;
 }
 
 async function loadActiveConfigOrThrow(): Promise<CloudflareR2Config> {
