@@ -1,7 +1,13 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { decryptR2MigrationPart, r2MigrationCipherSize, R2_MIGRATION_PART_BYTES } from './r2MigrationSecurity.ts';
+import {
+  decryptR2MigrationPart,
+  encryptR2MigrationPart,
+  migrationObjectKey,
+  r2MigrationCipherSize,
+  R2_MIGRATION_PART_BYTES,
+} from './r2MigrationSecurity.ts';
 
 /** Esquema de URI para objetos enviados pela migração com criptografia por bloco (AES-256-GCM). */
 export const R2_CHUNK_ENCRYPTED_SCHEME = 'r2-enc-v1://';
@@ -302,6 +308,45 @@ export async function initiateR2MultipartUpload(
     throw new Error('Resposta Multipart Upload do R2 não retornou UploadId.');
   }
   return match[1];
+}
+
+export async function uploadR2MultipartPart(
+  cfg: CloudflareR2Config,
+  objectKey: string,
+  uploadId: string,
+  partNumber: number,
+  body: Buffer
+): Promise<{ partNumber: number; etag: string }> {
+  const pathSuffix = `/${cfg.bucketName}/${objectKey.replace(/^\/+/, '')}`;
+  const signed = signR2Request({
+    method: 'PUT',
+    endpoint: cfg.endpoint,
+    path: pathSuffix,
+    query: { partNumber: String(partNumber), uploadId },
+    body,
+    accessKeyId: cfg.accessKeyId,
+    secretAccessKey: cfg.secretAccessKey,
+    region: 'auto',
+  });
+  const reqHeaders = new Headers();
+  for (const [k, v] of Object.entries(signed.headers)) {
+    if (k !== 'host') reqHeaders.set(k, v);
+  }
+  const res = await fetch(signed.url, {
+    method: 'PUT',
+    headers: reqHeaders,
+    body: new Uint8Array(body),
+    signal: AbortSignal.timeout(120_000),
+  });
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    throw new Error(`Falha ao enviar parte #${partNumber} do Multipart Upload no R2 (HTTP ${res.status}): ${errText.slice(0, 200)}`);
+  }
+  const etag = (res.headers.get('etag') || res.headers.get('ETag') || '').trim();
+  if (!etag) {
+    throw new Error(`Parte #${partNumber} do Multipart Upload no R2 não retornou ETag.`);
+  }
+  return { partNumber, etag };
 }
 
 export async function completeR2MultipartUpload(
@@ -764,9 +809,17 @@ export function sanitizeFileName(name: string): string {
   return base.slice(0, 180) || 'arquivo.bin';
 }
 
-export function validateUploadFile(fileName: string, mimeType: string, sizeBytes: number): string | null {
+export function validateUploadFile(
+  fileName: string,
+  mimeType: string,
+  sizeBytes: number,
+  maxBytes = 25 * 1024 * 1024
+): string | null {
   if (!sizeBytes || sizeBytes <= 0) return 'O arquivo enviado está vazio.';
-  if (sizeBytes > 25 * 1024 * 1024) return 'O arquivo excede o limite máximo de 25 MB por anexo.';
+  if (sizeBytes > maxBytes) {
+    const maxMb = Math.max(1, Math.round(maxBytes / (1024 * 1024)));
+    return `O arquivo excede o limite máximo de ${maxMb} MB por anexo.`;
+  }
 
   const ext = path.extname(fileName || '').toLowerCase();
   if (BLOCKED_EXTENSIONS.has(ext)) {
@@ -1092,6 +1145,188 @@ export async function putBucketObject(
     backend: 'local_encrypted_bucket',
     deduplicated: alreadyExists,
     sizeBytes: buffer.length,
+  };
+}
+
+/** Calcula SHA-256 e tamanho de um arquivo em disco via stream (memória constante). */
+async function hashFileSha256(filePath: string): Promise<{ sha256Hash: string; sizeBytes: number }> {
+  const hasher = crypto.createHash('sha256');
+  let sizeBytes = 0;
+  const stream = fs.createReadStream(filePath, { highWaterMark: 1024 * 1024 });
+  for await (const chunk of stream) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    hasher.update(buf);
+    sizeBytes += buf.length;
+  }
+  return { sha256Hash: hasher.digest('hex'), sizeBytes };
+}
+
+/** Lê exatamente `length` bytes de um FileHandle a partir de `position`, lidando com leituras parciais. */
+async function readExactBytes(fh: fs.promises.FileHandle, position: number, length: number): Promise<Buffer> {
+  if (length <= 0) return Buffer.alloc(0);
+  const buf = Buffer.allocUnsafe(length);
+  let offset = 0;
+  while (offset < length) {
+    const { bytesRead } = await fh.read(buf, offset, length - offset, position + offset);
+    if (bytesRead <= 0) {
+      throw new Error('Fim inesperado ao ler arquivo temporário para envio.');
+    }
+    offset += bytesRead;
+  }
+  return buf;
+}
+
+/** Envia um arquivo em disco para o R2 no formato r2-enc-v1:// (bloco a bloco via Multipart quando > 8 MB). */
+async function uploadFileChunkEncryptedToR2(
+  cfg: CloudflareR2Config,
+  filePath: string,
+  sha256Hash: string,
+  sizeBytes: number
+): Promise<{ objectKey: string; deduplicated: boolean }> {
+  const objectKey = migrationObjectKey(sha256Hash);
+  const expectedCipherSize = r2MigrationCipherSize(sizeBytes);
+  const existingSize = await r2HeadObjectSize(cfg, cfg.bucketName, objectKey);
+  if (existingSize === expectedCipherSize) {
+    return { objectKey, deduplicated: true };
+  }
+
+  const partSize = R2_MIGRATION_PART_BYTES;
+  const partCount = Math.max(1, Math.ceil(sizeBytes / partSize));
+  const fh = await fs.promises.open(filePath, 'r');
+  try {
+    if (partCount === 1) {
+      const plain = await readExactBytes(fh, 0, sizeBytes);
+      const sealed = encryptR2MigrationPart(plain, sha256Hash, 1);
+      await putChunkEncryptedObject(cfg, objectKey, sealed);
+      return { objectKey, deduplicated: false };
+    }
+
+    const uploadId = await initiateR2MultipartUpload(cfg, objectKey);
+    const parts: Array<{ partNumber: number; etag: string }> = [];
+    try {
+      for (let partNumber = 1; partNumber <= partCount; partNumber++) {
+        const position = (partNumber - 1) * partSize;
+        const plainLen = Math.min(partSize, sizeBytes - position);
+        const plainChunk = await readExactBytes(fh, position, plainLen);
+        const sealedPart = encryptR2MigrationPart(plainChunk, sha256Hash, partNumber);
+        const uploaded = await uploadR2MultipartPart(cfg, objectKey, uploadId, partNumber, sealedPart);
+        parts.push(uploaded);
+      }
+      await completeR2MultipartUpload(cfg, objectKey, uploadId, parts);
+    } catch (err) {
+      await abortR2MultipartUpload(cfg, objectKey, uploadId);
+      throw err;
+    }
+    return { objectKey, deduplicated: false };
+  } finally {
+    await fh.close();
+  }
+}
+
+/** Grava um arquivo em disco no bucket local cifrado em streaming (sem carregar o arquivo inteiro na memória). */
+async function writeLocalEncryptedFileFromStream(filePath: string, sha256Hash: string): Promise<boolean> {
+  const targetPath = getLocalEncryptedPath(sha256Hash);
+  if (fs.existsSync(targetPath)) {
+    return true;
+  }
+
+  const tmpPath = `${targetPath}.tmp.${crypto.randomUUID()}`;
+  const key = deriveBucketAesKey();
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+
+  const outFh = await fs.promises.open(tmpPath, 'w');
+  let closed = false;
+  try {
+    // Cabeçalho de 28 bytes: IV (12) + espaço reservado para authTag (16), preenchido ao final.
+    const placeholderHeader = Buffer.alloc(SEALED_HEADER_BYTES);
+    iv.copy(placeholderHeader, 0);
+    await outFh.write(placeholderHeader, 0, SEALED_HEADER_BYTES, 0);
+
+    let writePos = SEALED_HEADER_BYTES;
+    const readStream = fs.createReadStream(filePath, { highWaterMark: 1024 * 1024 });
+    for await (const chunk of readStream) {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      const enc = cipher.update(buf);
+      if (enc.length > 0) {
+        await outFh.write(enc, 0, enc.length, writePos);
+        writePos += enc.length;
+      }
+    }
+
+    const tail = cipher.final();
+    if (tail.length > 0) {
+      await outFh.write(tail, 0, tail.length, writePos);
+      writePos += tail.length;
+    }
+
+    const authTag = cipher.getAuthTag();
+    await outFh.write(authTag, 0, 16, 12);
+    await outFh.close();
+    closed = true;
+    await fs.promises.rename(tmpPath, targetPath);
+    return false;
+  } catch (err) {
+    if (!closed) {
+      await outFh.close().catch(() => {});
+    }
+    await fs.promises.unlink(tmpPath).catch(() => {});
+    throw err;
+  }
+}
+
+function hasR2MigrationMasterKey(): boolean {
+  const raw = process.env.R2_MIGRATION_MASTER_KEY_V1?.trim();
+  if (!raw) return false;
+  try {
+    const key = Buffer.from(raw, 'base64');
+    return key.length === 32 && key.toString('base64').replace(/=+$/, '') === raw.replace(/=+$/, '');
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Armazena um arquivo a partir de um caminho em disco sem carregá-lo inteiro na memória.
+ * Quando o Cloudflare R2 e a chave mestra estão ativos, sobe em blocos de 8 MB cifrados com
+ * AES-256-GCM (formato r2-enc-v1://, usando Multipart Upload para múltiplos blocos), o que
+ * mantém uso de memória limitado (~8–16 MB) e autentica pedidos Range por bloco no download.
+ * Sem R2 ativo, grava no bucket local cifrado também em streaming.
+ */
+export async function putBucketObjectFromFile(
+  filePath: string,
+  _opts: { folderPath: string; mimeType: string; originalName: string }
+): Promise<BucketPutResult> {
+  const { sha256Hash, sizeBytes } = await hashFileSha256(filePath);
+
+  const r2Cfg = await resolveActiveR2Bucket();
+  if (r2Cfg && hasR2MigrationMasterKey()) {
+    try {
+      const { objectKey, deduplicated } = await uploadFileChunkEncryptedToR2(r2Cfg, filePath, sha256Hash, sizeBytes);
+      return {
+        sha256Hash,
+        storageUri: `${R2_CHUNK_ENCRYPTED_SCHEME}${r2Cfg.bucketName}/${objectKey}`,
+        backend: 'cloudflare_r2',
+        deduplicated,
+        sizeBytes,
+      };
+    } catch (err) {
+      r2BucketChecked = {
+        checkedAt: Date.now(),
+        available: false,
+        bucketName: r2Cfg.bucketName,
+        lastError: err instanceof Error ? err.message : 'Erro ao gravar objeto cifrado por bloco no Cloudflare R2.',
+      };
+    }
+  }
+
+  const alreadyExists = await writeLocalEncryptedFileFromStream(filePath, sha256Hash);
+  return {
+    sha256Hash,
+    storageUri: `bucket://bucketdainvicta/objects/${sha256Hash.slice(0, 2)}/${sha256Hash}`,
+    backend: 'local_encrypted_bucket',
+    deduplicated: alreadyExists,
+    sizeBytes,
   };
 }
 

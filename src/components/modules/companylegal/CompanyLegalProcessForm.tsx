@@ -37,7 +37,7 @@ import type {
   FormTemplateItem,
   Unit,
 } from '../../../types.ts';
-import { getAuthToken } from '../../../lib/api.ts';
+import { apiFetch, getAuthToken } from '../../../lib/api.ts';
 import {
   buildPrintableHtmlDocument,
   replaceTemplateVariables,
@@ -156,7 +156,18 @@ export const CompanyLegalProcessForm: React.FC<CompanyLegalProcessFormProps> = (
   // Anexos locais
   const [attachments, setAttachments] = useState<CompanyProcessAttachment[]>(process?.attachments || []);
   const [attTitleInput, setAttTitleInput] = useState('');
+  const [uploadingAttachment, setUploadingAttachment] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const localPreviewUrlsRef = useRef<Map<string, string>>(new Map());
+
+  useEffect(() => {
+    return () => {
+      for (const url of localPreviewUrlsRef.current.values()) {
+        URL.revokeObjectURL(url);
+      }
+      localPreviewUrlsRef.current.clear();
+    };
+  }, []);
 
   useEffect(() => {
     const onDocClick = (e: MouseEvent) => {
@@ -310,36 +321,64 @@ export const CompanyLegalProcessForm: React.FC<CompanyLegalProcessFormProps> = (
     setTplPreviewModal({ title: selectedTplObj.name, html: htmlDoc });
   };
 
-  const handleLocalFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleLocalFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    if (file.size > 5 * 1024 * 1024) {
-      setFormError('Arquivo excede o limite de 5MB.');
+    if (file.size > 100 * 1024 * 1024) {
+      setFormError('Arquivo excede o limite de 100MB.');
       e.target.value = '';
       return;
     }
-    const reader = new FileReader();
-    reader.onload = () => {
-      const dataUrl = typeof reader.result === 'string' ? reader.result : '';
-      if (!dataUrl) return;
+    setUploadingAttachment(true);
+    setFormError('');
+    try {
+      const fd = new FormData();
+      fd.append('file', file);
+      if (attTitleInput.trim()) {
+        fd.append('title', attTitleInput.trim());
+      }
+      const res = await apiFetch<{
+        data: {
+          title: string;
+          fileName: string;
+          mimeType: string;
+          sizeBytes: number;
+          sha256Hash: string;
+          storageUri: string;
+        };
+      }>('/api/company-legal/attachments/upload', {
+        method: 'POST',
+        body: fd,
+      });
+      const tempId = `att-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      const localPreviewUrl = URL.createObjectURL(file);
+      localPreviewUrlsRef.current.set(tempId, localPreviewUrl);
       const newAtt: CompanyProcessAttachment = {
-        id: `att-${Date.now()}`,
-        title: attTitleInput.trim() || file.name,
-        fileName: file.name,
-        mimeType: file.type || 'application/octet-stream',
-        sizeBytes: file.size,
-        fileData: dataUrl,
+        id: tempId,
+        title: res.data.title || attTitleInput.trim() || file.name,
+        fileName: res.data.fileName || file.name,
+        mimeType: res.data.mimeType || file.type || 'application/octet-stream',
+        sizeBytes: res.data.sizeBytes ?? file.size,
+        sha256Hash: res.data.sha256Hash,
+        storageUri: res.data.storageUri,
         createdAt: new Date().toISOString(),
       };
       setAttachments((prev) => [...prev, newAtt]);
       setAttTitleInput('');
-      setFormError('');
+    } catch (err) {
+      setFormError(err instanceof Error ? err.message : 'Erro ao enviar arquivo anexo.');
+    } finally {
+      setUploadingAttachment(false);
       if (fileInputRef.current) fileInputRef.current.value = '';
-    };
-    reader.readAsDataURL(file);
+    }
   };
 
   const handleViewAttachment = async (att: CompanyProcessAttachment) => {
+    const localPreviewUrl = localPreviewUrlsRef.current.get(String(att.id));
+    if (localPreviewUrl) {
+      setPreviewAtt({ att, blobUrl: localPreviewUrl });
+      return;
+    }
     if (att.fileData) {
       setPreviewAtt({ att, blobUrl: att.fileData });
       return;
@@ -353,7 +392,9 @@ export const CompanyLegalProcessForm: React.FC<CompanyLegalProcessFormProps> = (
       const blob = await resp.blob();
       const url = URL.createObjectURL(blob);
       setPreviewAtt((prev) => {
-        if (prev?.blobUrl && prev.blobUrl.startsWith('blob:')) URL.revokeObjectURL(prev.blobUrl);
+        if (prev?.blobUrl && prev.blobUrl.startsWith('blob:') && !Array.from(localPreviewUrlsRef.current.values()).includes(prev.blobUrl)) {
+          URL.revokeObjectURL(prev.blobUrl);
+        }
         return { att, blobUrl: url };
       });
     }
@@ -1190,10 +1231,11 @@ export const CompanyLegalProcessForm: React.FC<CompanyLegalProcessFormProps> = (
                   />
                   <button
                     type="button"
+                    disabled={uploadingAttachment}
                     onClick={() => fileInputRef.current?.click()}
-                    className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3.5 py-2 font-semibold text-white hover:bg-slate-800 dark:bg-emerald-600 dark:hover:bg-emerald-500"
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3.5 py-2 font-semibold text-white hover:bg-slate-800 disabled:opacity-60 dark:bg-emerald-600 dark:hover:bg-emerald-500"
                   >
-                    <Upload className="w-3.5 h-3.5" /> Selecionar Arquivo
+                    <Upload className="w-3.5 h-3.5" /> {uploadingAttachment ? 'Enviando...' : 'Selecionar Arquivo'}
                   </button>
                 </div>
 

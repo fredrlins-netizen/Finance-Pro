@@ -1452,6 +1452,7 @@ export const coordinatorTaskAttachments = pgTable('coordinator_task_attachments'
   fileName: text('file_name').notNull(),
   mimeType: text('mime_type').notNull().default('application/octet-stream'),
   sizeBytes: integer('size_bytes').notNull().default(0),
+  sha256Hash: text('sha256_hash').notNull().default(''),
   externalUrl: text('external_url').notNull().default(''),
   addedByName: text('added_by_name').notNull().default('Sistema'),
   createdAt: timestamp('created_at').defaultNow().notNull(),

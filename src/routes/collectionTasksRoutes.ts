@@ -1,6 +1,9 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
 import type { Express } from 'express';
 import multer from 'multer';
-import { and, asc, desc, eq, inArray } from 'drizzle-orm';
+import { and, asc, desc, eq, inArray, sql } from 'drizzle-orm';
 import { db } from '../db/index.ts';
 import {
   auditLogs,
@@ -27,11 +30,13 @@ import {
 } from '../middleware/auth.ts';
 import {
   canPreviewInline,
+  isChunkEncryptedStorageUri,
+  putBucketObjectFromFile,
   sha256FromBucketUri,
-  putBucketObject,
   sanitizeFileName,
   validateUploadFile,
 } from '../services/bucketStorage.ts';
+import { R2_MIGRATION_KEY_VERSION } from '../services/r2MigrationSecurity.ts';
 import { streamBucketObject } from '../services/bucketObjectStream.ts';
 import { runIviOrchestrator } from '../services/ivi.ts';
 import { dispatchIviSectorNotification } from '../services/internalMessaging.ts';
@@ -42,10 +47,32 @@ import {
   sanitizeErrorMessage,
 } from '../utils/validation.ts';
 
+const TASK_ATTACHMENT_MAX_BYTES = 100 * 1024 * 1024;
+
 const taskAttachmentUpload = multer({
-  storage: multer.memoryStorage(),
-  limits: { fileSize: 25 * 1024 * 1024 },
+  storage: multer.diskStorage({
+    destination: (_req, _file, cb) => cb(null, os.tmpdir()),
+    filename: (_req, _file, cb) => cb(null, `fp-task-att-${crypto.randomUUID()}`),
+  }),
+  limits: { fileSize: TASK_ATTACHMENT_MAX_BYTES },
 });
+
+let taskAttachmentColumnsEnsured: Promise<void> | null = null;
+async function ensureCoordinatorTaskAttachmentColumns(): Promise<void> {
+  if (!taskAttachmentColumnsEnsured) {
+    taskAttachmentColumnsEnsured = db
+      .execute(sql`
+        ALTER TABLE coordinator_task_attachments
+          ADD COLUMN IF NOT EXISTS sha256_hash text NOT NULL DEFAULT ''
+      `)
+      .then(() => undefined)
+      .catch((err) => {
+        taskAttachmentColumnsEnsured = null;
+        console.warn('ensureCoordinatorTaskAttachmentColumns warning:', err);
+      });
+  }
+  await taskAttachmentColumnsEnsured;
+}
 
 const CRITICALITY_WEIGHT: Record<string, number> = {
   emergencial: 5,
@@ -146,6 +173,7 @@ export function registerCollectionTasksRoutes(
   // ---------------------------------------------------------------------------
   app.get('/api/collection/coordinator/tasks', requireAuth, requireCollection, async (req: AuthRequest, res) => {
     try {
+      await ensureCoordinatorTaskAttachmentColumns();
       const userId = req.authUser!.id;
       const columns = await ensureDefaultColumnsForOwner(userId);
 
@@ -1376,7 +1404,9 @@ export function registerCollectionTasksRoutes(
     requireCollection,
     taskAttachmentUpload.single('file'),
     async (req: AuthRequest, res) => {
+      const tempFilePath = req.file?.path;
       try {
+        await ensureCoordinatorTaskAttachmentColumns();
         const taskId = parsePositiveIntId(req.params.id);
         if (!taskId) return res.status(400).json({ error: 'ID de tarefa inválido.' });
         const access = await getTaskWithAccess(taskId, req.authUser!.id);
@@ -1385,17 +1415,18 @@ export function registerCollectionTasksRoutes(
         }
 
         const file = req.file;
-        if (!file) return res.status(400).json({ error: 'Selecione um arquivo para anexar.' });
-        const validationError = validateUploadFile(file.originalname, file.mimetype, file.size);
+        if (!file || !tempFilePath) return res.status(400).json({ error: 'Selecione um arquivo para anexar.' });
+        const validationError = validateUploadFile(file.originalname, file.mimetype, file.size, TASK_ATTACHMENT_MAX_BYTES);
         if (validationError) return res.status(400).json({ error: validationError });
 
         const task = access.task;
         const unitId = task.unitId || req.activeUnitId || 1;
         const folderPath = `bucketdainvicta/U${unitId}/COORDENACAO/TAREFAS/T${task.id}`;
-        const stored = await putBucketObject(file.buffer, {
+        const safeName = sanitizeFileName(file.originalname);
+        const stored = await putBucketObjectFromFile(tempFilePath, {
           folderPath,
           mimeType: file.mimetype,
-          originalName: sanitizeFileName(file.originalname),
+          originalName: safeName,
         });
 
         let documentObjectId: number | null = null;
@@ -1406,12 +1437,13 @@ export function registerCollectionTasksRoutes(
               clientId: task.clientId,
               admissionId: null,
               folderPath,
-              fileName: sanitizeFileName(file.originalname),
+              fileName: safeName,
               docCategory: 'tarefa_coordenacao',
               mimeType: file.mimetype,
               sizeBytes: stored.sizeBytes,
               sha256Hash: stored.sha256Hash,
               storageUri: stored.storageUri,
+              encryptionKeyVersion: isChunkEncryptedStorageUri(stored.storageUri) ? R2_MIGRATION_KEY_VERSION : 0,
               uploadedBy: req.authUser!.name,
               unitId,
             })
@@ -1426,9 +1458,10 @@ export function registerCollectionTasksRoutes(
             subtaskId: req.body?.subtaskId ? parsePositiveIntId(req.body.subtaskId) : null,
             documentObjectId,
             source: 'local_bucket',
-            fileName: sanitizeFileName(file.originalname),
+            fileName: safeName,
             mimeType: file.mimetype,
             sizeBytes: stored.sizeBytes,
+            sha256Hash: stored.sha256Hash,
             externalUrl: stored.storageUri,
             addedByName: req.authUser!.name,
           })
@@ -1438,12 +1471,17 @@ export function registerCollectionTasksRoutes(
       } catch (error) {
         console.error('Upload task attachment error:', error);
         res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao armazenar anexo no bucketdainvicta.') });
+      } finally {
+        if (tempFilePath) {
+          await fs.promises.unlink(tempFilePath).catch(() => {});
+        }
       }
     }
   );
 
   app.get('/api/collection/coordinator/tasks/:id/attachments/:attId/file', requireAuth, requireCollection, async (req: AuthRequest, res) => {
     try {
+      await ensureCoordinatorTaskAttachmentColumns();
       const taskId = parsePositiveIntId(req.params.id);
       const attId = parsePositiveIntId(req.params.attId);
       if (!taskId || !attId) return res.status(400).json({ error: 'Identificador inválido.' });
@@ -1463,15 +1501,18 @@ export function registerCollectionTasksRoutes(
       if (att.source === 'external_link') {
         return res.status(400).json({ error: 'Este anexo é um link externo, não um arquivo do bucket.' });
       }
-      // O hash vem do documento vinculado ou, sem ele, do próprio nome do objeto (…/<sha256>[.enc]).
-      let sha256Hash = sha256FromBucketUri(att.externalUrl);
-      if (att.documentObjectId) {
+      // O hash vem da coluna do anexo, do documento vinculado ou (em URIs legadas) do nome do objeto.
+      let sha256Hash: string | null = att.sha256Hash || null;
+      if (!sha256Hash && att.documentObjectId) {
         const [doc] = await db
           .select({ sha256Hash: documentObjects.sha256Hash })
           .from(documentObjects)
           .where(eq(documentObjects.id, att.documentObjectId))
           .limit(1);
         if (doc?.sha256Hash) sha256Hash = doc.sha256Hash;
+      }
+      if (!sha256Hash && !isChunkEncryptedStorageUri(att.externalUrl)) {
+        sha256Hash = sha256FromBucketUri(att.externalUrl);
       }
       if (!sha256Hash) return res.status(404).json({ error: 'Objeto binário não encontrado no bucket.' });
 

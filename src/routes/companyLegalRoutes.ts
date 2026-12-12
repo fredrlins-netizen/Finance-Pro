@@ -1,4 +1,9 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import type { Express } from 'express';
+import multer from 'multer';
 import { and, asc, desc, eq, inArray, isNull, or } from 'drizzle-orm';
 import { db } from '../db/index.ts';
 import {
@@ -21,8 +26,9 @@ import {
 import { isUnitPermitted, requireAdmin, requireAuth, requireModule, type AuthRequest } from '../middleware/auth.ts';
 import {
   canPreviewInline,
+  isChunkEncryptedStorageUri,
+  putBucketObjectFromFile,
   sha256FromBucketUri,
-  putBucketObject,
   sanitizeFileName,
   validateUploadFile,
 } from '../services/bucketStorage.ts';
@@ -79,6 +85,33 @@ const PROCESS_FIELD_LABELS: Array<{ key: string; label: string }> = [
   { key: 'notesHeader', label: 'Cabeçalho das Notas' },
   { key: 'notesFooter', label: 'Rodapé das Notas' },
 ];
+
+const LEGAL_ATTACHMENT_MAX_BYTES = 100 * 1024 * 1024;
+
+const legalAttachmentUpload = multer({
+  storage: multer.diskStorage({
+    destination: (_req, _file, cb) => cb(null, os.tmpdir()),
+    filename: (_req, _file, cb) => cb(null, `fp-legal-att-${crypto.randomUUID()}`),
+  }),
+  limits: { fileSize: LEGAL_ATTACHMENT_MAX_BYTES },
+});
+
+function isAllowedAttachmentStorageUri(uri: string): boolean {
+  return /^(r2-enc-v1|r2|r2-s3|bucket):\/\//i.test(uri);
+}
+
+async function storeBase64AttachmentViaTempFile(
+  buffer: Buffer,
+  opts: { folderPath: string; mimeType: string; originalName: string }
+) {
+  const tmpPath = path.join(os.tmpdir(), `fp-legal-b64-${crypto.randomUUID()}`);
+  try {
+    await fs.promises.writeFile(tmpPath, buffer);
+    return await putBucketObjectFromFile(tmpPath, opts);
+  } finally {
+    await fs.promises.unlink(tmpPath).catch(() => {});
+  }
+}
 
 function parseDataUrlBase64(dataUrl: string): { mimeType: string; buffer: Buffer } | null {
   const raw = String(dataUrl || '').trim();
@@ -527,7 +560,7 @@ export function registerCompanyLegalRoutes(app: Express, deps: CompanyLegalRoute
           if (validationErr) {
             return res.status(400).json({ error: validationErr });
           }
-          const stored = await putBucketObject(parsed.buffer, {
+          const stored = await storeBase64AttachmentViaTempFile(parsed.buffer, {
             folderPath: 'acompanhamento-juridico',
             mimeType: parsed.mimeType,
             originalName: safeName,
@@ -541,13 +574,18 @@ export function registerCompanyLegalRoutes(app: Express, deps: CompanyLegalRoute
             storageUri: stored.storageUri,
           });
         } else if (att.sha256Hash && att.storageUri) {
+          const cleanHash = String(att.sha256Hash).trim().toLowerCase();
+          const cleanUri = String(att.storageUri).trim();
+          if (!/^[a-f0-9]{64}$/.test(cleanHash) || !isAllowedAttachmentStorageUri(cleanUri)) {
+            return res.status(400).json({ error: `Referência de anexo "${safeName}" inválida.` });
+          }
           preparedAttachments.push({
             title: String(att.title || safeName).trim() || safeName,
             fileName: safeName,
             mimeType: String(att.mimeType || 'application/octet-stream'),
             sizeBytes: Number(att.sizeBytes || 0),
-            sha256Hash: String(att.sha256Hash),
-            storageUri: String(att.storageUri),
+            sha256Hash: cleanHash,
+            storageUri: cleanUri,
           });
         }
       }
@@ -798,7 +836,7 @@ export function registerCompanyLegalRoutes(app: Express, deps: CompanyLegalRoute
             if (validationErr) {
               return res.status(400).json({ error: validationErr });
             }
-            const stored = await putBucketObject(parsed.buffer, {
+            const stored = await storeBase64AttachmentViaTempFile(parsed.buffer, {
               folderPath: 'acompanhamento-juridico',
               mimeType: parsed.mimeType,
               originalName: safeName,
@@ -812,13 +850,18 @@ export function registerCompanyLegalRoutes(app: Express, deps: CompanyLegalRoute
               storageUri: stored.storageUri,
             });
           } else if (att.sha256Hash && att.storageUri) {
+            const cleanHash = String(att.sha256Hash).trim().toLowerCase();
+            const cleanUri = String(att.storageUri).trim();
+            if (!/^[a-f0-9]{64}$/.test(cleanHash) || !isAllowedAttachmentStorageUri(cleanUri)) {
+              return res.status(400).json({ error: `Referência de anexo "${safeName}" inválida.` });
+            }
             preparedAttachments.push({
               title: String(att.title || safeName).trim() || safeName,
               fileName: safeName,
               mimeType: String(att.mimeType || 'application/octet-stream'),
               sizeBytes: Number(att.sizeBytes || 0),
-              sha256Hash: String(att.sha256Hash),
-              storageUri: String(att.storageUri),
+              sha256Hash: cleanHash,
+              storageUri: cleanUri,
             });
           }
         }
@@ -1261,6 +1304,56 @@ export function registerCompanyLegalRoutes(app: Express, deps: CompanyLegalRoute
     }
   });
 
+  // 9a. Multipart streaming attachment upload (disk temp -> chunk-encrypted R2 r2-enc-v1://)
+  app.post(
+    '/api/company-legal/attachments/upload',
+    requireAuth,
+    legalAttachmentUpload.single('file'),
+    async (req: AuthRequest, res) => {
+      const tempFilePath = req.file?.path;
+      try {
+        if (!canAccessAnyLegalModule(req)) {
+          return res.status(403).json({ error: 'Acesso negado.' });
+        }
+        const file = req.file;
+        if (!file || !tempFilePath) {
+          return res.status(400).json({ error: 'Selecione um arquivo para anexar.' });
+        }
+        const safeName = sanitizeFileName(file.originalname || 'documento.bin');
+        const mimeType = file.mimetype || 'application/octet-stream';
+        const validationErr = validateUploadFile(safeName, mimeType, file.size, LEGAL_ATTACHMENT_MAX_BYTES);
+        if (validationErr) {
+          return res.status(400).json({ error: validationErr });
+        }
+
+        const stored = await putBucketObjectFromFile(tempFilePath, {
+          folderPath: 'acompanhamento-juridico',
+          mimeType,
+          originalName: safeName,
+        });
+
+        const title = String(req.body?.title || safeName).trim() || safeName;
+        return res.status(201).json({
+          data: {
+            title,
+            fileName: safeName,
+            mimeType,
+            sizeBytes: stored.sizeBytes,
+            sha256Hash: stored.sha256Hash,
+            storageUri: stored.storageUri,
+          },
+        });
+      } catch (error) {
+        console.error('POST /api/company-legal/attachments/upload error:', error);
+        return res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao enviar anexo do processo.') });
+      } finally {
+        if (tempFilePath) {
+          await fs.promises.unlink(tempFilePath).catch(() => {});
+        }
+      }
+    }
+  );
+
   // 9. Attachment binary preview / download from bucketdainvicta
   app.get('/api/company-legal/attachments/:id/content', requireAuth, async (req: AuthRequest, res) => {
     try {
@@ -1288,7 +1381,8 @@ export function registerCompanyLegalRoutes(app: Express, deps: CompanyLegalRoute
         return res.status(403).json({ error: 'Sem permissão para acessar este anexo.' });
       }
 
-      const sha256Hash = att.sha256Hash || sha256FromBucketUri(att.storageUri) || '';
+      const sha256Hash =
+        att.sha256Hash || (isChunkEncryptedStorageUri(att.storageUri) ? '' : sha256FromBucketUri(att.storageUri) || '');
       const safeName = sanitizeFileName(att.fileName);
       const disposition = req.query.preview === '1' && canPreviewInline(att.mimeType) ? 'inline' : 'attachment';
       // Streaming com Range: memória constante e o navegador pede só o trecho do PDF/vídeo que exibe.
