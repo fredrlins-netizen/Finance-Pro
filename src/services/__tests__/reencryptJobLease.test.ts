@@ -110,6 +110,7 @@ const { sql } = await import('drizzle-orm');
 const { db, pool } = await import('../../db/index.ts');
 const { getBucketObjectBuffer } = await import('../bucketStorage.ts');
 const { migrationObjectKey } = await import('../r2MigrationSecurity.ts');
+const { LEGACY_SOURCES } = await import('../r2LegacyReencrypt.ts');
 const {
   __testing,
   claimReencryptLease,
@@ -202,6 +203,16 @@ after(async () => {
   r2Interceptor = null;
   await quiet(async (tx) => {
     for (const unitId of createdUnitIds) {
+      await tx.execute(sql`
+        DELETE FROM company_legal_process_attachments
+         WHERE process_id IN (SELECT id FROM company_legal_processes WHERE unit_id = ${unitId})`);
+      await tx.execute(sql`DELETE FROM company_legal_processes WHERE unit_id = ${unitId}`);
+      await tx.execute(sql`
+        DELETE FROM whatsapp_messages
+         WHERE thread_id IN (SELECT id FROM whatsapp_threads WHERE unit_id = ${unitId})`);
+      await tx.execute(sql`DELETE FROM whatsapp_call_logs WHERE unit_id = ${unitId}`);
+      await tx.execute(sql`DELETE FROM communication_archives WHERE unit_id = ${unitId}`);
+      await tx.execute(sql`DELETE FROM whatsapp_threads WHERE unit_id = ${unitId}`);
       await tx.execute(sql`DELETE FROM document_objects WHERE unit_id = ${unitId}`);
       await tx.execute(sql`DELETE FROM audit_logs WHERE unit_id = ${unitId}`);
       await tx.execute(sql`DELETE FROM units WHERE id = ${unitId}`);
@@ -742,6 +753,501 @@ test('queda com objetos compartilhados na mesma página não infla processed nem
     assert.equal(rows[4].id, d5.id);
     assert.equal(rows[4].storage_uri, d5.legacyUri, 'd5 não deveria ter sido migrado porque ultrapassa limit=4');
     assert.equal(objects.has(d5.legacyPath), true, 'objeto antigo de d5 deve permanecer no R2');
+  } finally {
+    r2Interceptor = null;
+    for (const res of heldResponses.splice(0)) res.destroy();
+    __testing.resetInstanceId();
+  }
+});
+
+test('queda após concluir document_objects (dentro de communication_archives) preserva sourceIndex e retoma sem reprocessar a primeira fonte nem pular anexos', async () => {
+  r2Log.length = 0;
+  const code = `${TAG}-e2e-multi-source`;
+  let unitId = 0;
+  let processId = 0;
+  let threadId = 0;
+
+  const makeLegacyObj = (name: string, size: number) => {
+    const plain = crypto.randomBytes(size);
+    const hash = sha(plain);
+    const legacyPath = `/${BUCKET}/legado/${code}/${name}`;
+    const legacyUri = `r2-s3://${BUCKET}/legado/${code}/${name}`;
+    const encryptedPath = `/${BUCKET}/${migrationObjectKey(hash)}`;
+    objects.set(legacyPath, plain);
+    return { name, plain, sha256: hash, legacyUri, legacyPath, encryptedPath };
+  };
+
+  const docItems: TestDoc[] = [];
+  const archiveItems: TestDoc[] = [];
+  const legalItems: TestDoc[] = [];
+  const whatsappItems: TestDoc[] = [];
+
+  await quiet(async (tx) => {
+    const u = await tx.execute(sql`
+      INSERT INTO units (code, name, city, state)
+      VALUES (${code}, ${code}, 'Teste', 'SP')
+      RETURNING id`);
+    unitId = Number((u.rows[0] as { id: number }).id);
+    createdUnitIds.push(unitId);
+
+    const p = await tx.execute(sql`
+      INSERT INTO company_legal_processes (process_number, unit_id)
+      VALUES (${code}, ${unitId})
+      RETURNING id`);
+    processId = Number((p.rows[0] as { id: number }).id);
+
+    const th = await tx.execute(sql`
+      INSERT INTO whatsapp_threads (unit_id, contact_name, contact_phone)
+      VALUES (${unitId}, 'Contato Retomada', '5511999990001')
+      RETURNING id`);
+    threadId = Number((th.rows[0] as { id: number }).id);
+
+    for (const [idx, size] of [9_200, 11_400].entries()) {
+      const obj = makeLegacyObj(`doc-${idx + 1}.pdf`, size);
+      const ins = await tx.execute(sql`
+        INSERT INTO document_objects
+          (scope, folder_path, file_name, doc_category, mime_type, size_bytes, sha256_hash, storage_uri, unit_id)
+        VALUES
+          ('unit', '/teste', ${obj.name}, 'arquivo_unidade', 'application/pdf', ${obj.plain.length}, ${obj.sha256}, ${obj.legacyUri}, ${unitId})
+        RETURNING id`);
+      docItems.push({ id: Number((ins.rows[0] as { id: number }).id), ...obj });
+    }
+
+    for (const [idx, size] of [13_100, 15_600, 8_700].entries()) {
+      const obj = makeLegacyObj(`archive-${idx + 1}.pdf`, size);
+      const ins = await tx.execute(sql`
+        INSERT INTO communication_archives
+          (unit_id, file_name, mime_type, size_bytes, sha256_hash, storage_uri)
+        VALUES
+          (${unitId}, ${obj.name}, 'application/pdf', ${obj.plain.length}, ${obj.sha256}, ${obj.legacyUri})
+        RETURNING id`);
+      archiveItems.push({ id: Number((ins.rows[0] as { id: number }).id), ...obj });
+    }
+
+    for (const [idx, size] of [10_300, 12_800].entries()) {
+      const obj = makeLegacyObj(`legal-${idx + 1}.pdf`, size);
+      const ins = await tx.execute(sql`
+        INSERT INTO company_legal_process_attachments
+          (process_id, file_name, size_bytes, sha256_hash, storage_uri)
+        VALUES
+          (${processId}, ${obj.name}, ${obj.plain.length}, ${obj.sha256}, ${obj.legacyUri})
+        RETURNING id`);
+      legalItems.push({ id: Number((ins.rows[0] as { id: number }).id), ...obj });
+    }
+
+    for (const [idx, size] of [7_400, 14_500].entries()) {
+      const obj = makeLegacyObj(`wa-${idx + 1}.ogg`, size);
+      const ins = await tx.execute(sql`
+        INSERT INTO whatsapp_messages
+          (thread_id, body, sender_name, content_type, media_sha256, media_storage_uri)
+        VALUES
+          (${threadId}, '', 'Teste', 'audio', ${obj.sha256}, ${obj.legacyUri})
+        RETURNING id`);
+      whatsappItems.push({ id: Number((ins.rows[0] as { id: number }).id), ...obj });
+    }
+  });
+
+  const allItems = [...docItems, ...archiveItems, ...legalItems, ...whatsappItems];
+  const expectedTotalBytes = allItems.reduce((acc, item) => acc + item.plain.length, 0);
+  const commSourceIndex = LEGACY_SOURCES.findIndex((s) => s.key === 'communication_archives');
+  assert.ok(commSourceIndex > 0, 'communication_archives deve vir depois de document_objects');
+
+  const [arch1, arch2, arch3] = archiveItems;
+
+  await setJob({ status: 'idle', ownerId: null, heartbeatAt: null, stopRequested: false });
+  __testing.setInstanceId('instancia-MULTI-A');
+
+  // Concorrência 2:
+  // - document_objects (doc1, doc2) conclui por inteiro e avança sourceIndex para communication_archives;
+  // - arch1 conclui normalmente;
+  // - arch2 fica retido no GET de conferência SHA-256 (PUT feito, legado ainda intacto);
+  // - arch3 fica retido no GET legado.
+  const heldResponses: http.ServerResponse[] = [];
+  let arch2HeldAtVerify = false;
+  let arch3HeldAtLegacyGet = false;
+  r2Interceptor = (req, res, reqPath) => {
+    if (req.method === 'GET' && reqPath === arch2.encryptedPath) {
+      arch2HeldAtVerify = true;
+      heldResponses.push(res);
+      return true;
+    }
+    if (req.method === 'GET' && reqPath === arch3.legacyPath) {
+      arch3HeldAtLegacyGet = true;
+      heldResponses.push(res);
+      return true;
+    }
+    return false;
+  };
+
+  try {
+    const started = await startReencryptJob({
+      unitId,
+      schemes: ['r2-s3'],
+      concurrency: 2,
+      actor: { id: 0, name: 'Teste' },
+    });
+    assert.equal(started.total, 9);
+
+    await waitFor(
+      () =>
+        arch2HeldAtVerify &&
+        arch3HeldAtLegacyGet &&
+        docItems.every((d) => !objects.has(d.legacyPath)) &&
+        !objects.has(arch1.legacyPath),
+      10_000,
+      'document_objects e arch1 concluírem enquanto arch2 e arch3 ficam retidos'
+    );
+
+    await waitFor(
+      async () => {
+        const s = await getReencryptJobState();
+        return s.processed === 3 && s.migrated === 3 && s.oldObjectsDeleted === 3;
+      },
+      5_000,
+      'contadores em memória refletirem os 2 documentos + arch1'
+    );
+
+    await __testing.flushActiveRun();
+
+    const mid = (await __testing.readJob()).job;
+    assert.equal(mid.status, 'running');
+    assert.equal(mid.ownerId, 'instancia-MULTI-A');
+    assert.equal(mid.sourceIndex, commSourceIndex, 'sourceIndex deve apontar para communication_archives');
+    assert.equal(mid.cursor, arch1.id, 'cursor deve parar em arch1 enquanto arch2 está em andamento');
+    assert.equal(mid.processed, 3);
+    assert.equal(mid.migrated, 3);
+    assert.equal(mid.oldObjectsDeleted, 3);
+    assert.equal(objects.has(arch2.encryptedPath), true);
+    assert.equal(objects.has(arch2.legacyPath), true, 'objeto antigo de arch2 não pode ser apagado antes do SHA-256');
+    assert.equal(objects.has(arch3.legacyPath), true);
+
+    // Derruba a instância A abruptamente e descarta as conexões pendentes.
+    const dying = __testing.killActiveRun();
+    r2Interceptor = null;
+    for (const res of heldResponses.splice(0)) res.destroy();
+    await dying;
+
+    const afterCrash = (await __testing.readJob()).job;
+    assert.equal(afterCrash.status, 'running');
+    assert.equal(afterCrash.ownerId, 'instancia-MULTI-A');
+    assert.equal(afterCrash.sourceIndex, commSourceIndex);
+    assert.equal(afterCrash.cursor, arch1.id);
+    assert.equal(afterCrash.processed, 3);
+
+    // Instância B assume após o vencimento do heartbeat.
+    // Intercepta brevemente arch2 na retomada para comprovar que sourceIndex e cursor foram preservados
+    // sem voltar para sourceIndex=0 nem zerar o cursor.
+    __testing.setInstanceId('instancia-MULTI-B');
+    const { nowMs } = await __testing.readJob();
+    await setJob({ heartbeatAt: nowMs - __testing.LEASE_MS - 1000 });
+
+    const logCountBeforeResume = r2Log.length;
+    let arch2PausedOnResume = false;
+    const resumeGate: { release: (() => void) | null } = { release: null };
+    r2Interceptor = (req, res, reqPath) => {
+      if (!arch2PausedOnResume && req.method === 'GET' && reqPath === arch2.encryptedPath) {
+        arch2PausedOnResume = true;
+        resumeGate.release = () => {
+          const obj = objects.get(reqPath);
+          if (!obj) {
+            res.statusCode = 404;
+            res.end();
+            return;
+          }
+          const m = /^bytes=(\d+)-(\d+)$/.exec(String(req.headers.range || ''));
+          if (m) {
+            const start = Number(m[1]);
+            const end = Math.min(Number(m[2]), obj.length - 1);
+            const body = obj.subarray(start, end + 1);
+            res.writeHead(206, {
+              'Content-Length': String(body.length),
+              'Content-Range': `bytes ${start}-${end}/${obj.length}`,
+            });
+            res.end(body);
+            return;
+          }
+          res.writeHead(200, { 'Content-Length': String(obj.length) });
+          res.end(obj);
+        };
+        return true;
+      }
+      return false;
+    };
+
+    assert.equal(await resumeReencryptJobIfOrphaned(), true);
+    await waitFor(() => arch2PausedOnResume, 5_000, 'instância B retomar diretamente em arch2');
+
+    const resumedJob = (await __testing.readJob()).job;
+    assert.equal(resumedJob.ownerId, 'instancia-MULTI-B');
+    assert.equal(resumedJob.sourceIndex, commSourceIndex, 'retomada não pode voltar sourceIndex para 0');
+    assert.equal(resumedJob.cursor, arch1.id, 'retomada deve preservar o cursor dentro de communication_archives');
+    assert.equal(resumedJob.resumeCount, 1);
+
+    r2Interceptor = null;
+    resumeGate.release?.();
+    await __testing.waitForActiveRun();
+
+    const jobLog = [...r2Log];
+    const resumeLog = jobLog.slice(logCountBeforeResume);
+
+    const finalState = await getReencryptJobState();
+    assert.equal(finalState.status, 'finished', JSON.stringify(finalState));
+    assert.equal(finalState.running, false);
+    assert.equal(finalState.resumeCount, 1);
+    assert.equal(finalState.total, 9);
+    assert.equal(finalState.processed, 9);
+    assert.equal(finalState.migrated, 9);
+    assert.equal(finalState.failed, 0);
+    assert.equal(finalState.oldObjectsDeleted, 9);
+    assert.equal(finalState.oldObjectsKept, 0);
+    assert.equal(finalState.bytes, expectedTotalBytes);
+
+    const finalPersisted = (await __testing.readJob()).job;
+    assert.equal(finalPersisted.sourceIndex, LEGACY_SOURCES.length);
+
+    // Confere todas as 4 tabelas no banco e descriptografia byte a byte.
+    const docRows = (
+      await db.execute(sql`
+        SELECT id, storage_uri, encryption_key_version
+          FROM document_objects
+         WHERE unit_id = ${unitId}
+         ORDER BY id`)
+    ).rows as Array<{ id: number; storage_uri: string; encryption_key_version: number }>;
+    assert.equal(docRows.length, docItems.length);
+    for (let i = 0; i < docItems.length; i++) {
+      assert.equal(docRows[i].id, docItems[i].id);
+      assert.ok(docRows[i].storage_uri.startsWith('r2-enc-v1://'));
+      assert.equal(docRows[i].encryption_key_version, 1);
+      assert.equal(objects.has(docItems[i].legacyPath), false);
+      const decrypted = await getBucketObjectBuffer(docItems[i].sha256, docRows[i].storage_uri);
+      assert.ok(decrypted && decrypted.equals(docItems[i].plain), `conteúdo de ${docItems[i].name} diverge`);
+    }
+
+    const archiveRows = (
+      await db.execute(sql`
+        SELECT id, storage_uri
+          FROM communication_archives
+         WHERE unit_id = ${unitId}
+         ORDER BY id`)
+    ).rows as Array<{ id: number; storage_uri: string }>;
+    assert.equal(archiveRows.length, archiveItems.length);
+    for (let i = 0; i < archiveItems.length; i++) {
+      assert.equal(archiveRows[i].id, archiveItems[i].id);
+      assert.ok(archiveRows[i].storage_uri.startsWith('r2-enc-v1://'));
+      assert.equal(objects.has(archiveItems[i].legacyPath), false);
+      const decrypted = await getBucketObjectBuffer(archiveItems[i].sha256, archiveRows[i].storage_uri);
+      assert.ok(decrypted && decrypted.equals(archiveItems[i].plain), `conteúdo de ${archiveItems[i].name} diverge`);
+    }
+
+    const legalRows = (
+      await db.execute(sql`
+        SELECT id, storage_uri
+          FROM company_legal_process_attachments
+         WHERE process_id = ${processId}
+         ORDER BY id`)
+    ).rows as Array<{ id: number; storage_uri: string }>;
+    assert.equal(legalRows.length, legalItems.length);
+    for (let i = 0; i < legalItems.length; i++) {
+      assert.equal(legalRows[i].id, legalItems[i].id);
+      assert.ok(legalRows[i].storage_uri.startsWith('r2-enc-v1://'));
+      assert.equal(objects.has(legalItems[i].legacyPath), false);
+      const decrypted = await getBucketObjectBuffer(legalItems[i].sha256, legalRows[i].storage_uri);
+      assert.ok(decrypted && decrypted.equals(legalItems[i].plain), `conteúdo de ${legalItems[i].name} diverge`);
+    }
+
+    const waRows = (
+      await db.execute(sql`
+        SELECT id, media_storage_uri, media_sha256
+          FROM whatsapp_messages
+         WHERE thread_id = ${threadId}
+         ORDER BY id`)
+    ).rows as Array<{ id: number; media_storage_uri: string; media_sha256: string }>;
+    assert.equal(waRows.length, whatsappItems.length);
+    for (let i = 0; i < whatsappItems.length; i++) {
+      assert.equal(waRows[i].id, whatsappItems[i].id);
+      assert.ok(waRows[i].media_storage_uri.startsWith('r2-enc-v1://'));
+      assert.equal(waRows[i].media_sha256, whatsappItems[i].sha256);
+      assert.equal(objects.has(whatsappItems[i].legacyPath), false);
+      const decrypted = await getBucketObjectBuffer(whatsappItems[i].sha256, waRows[i].media_storage_uri);
+      assert.ok(decrypted && decrypted.equals(whatsappItems[i].plain), `conteúdo de ${whatsappItems[i].name} diverge`);
+    }
+
+    // Primeira fonte (document_objects) e arch1 já concluído nunca foram reprocessados na retomada.
+    for (const doneItem of [...docItems, arch1]) {
+      assert.equal(
+        resumeLog.some((e) => e.path === doneItem.legacyPath || e.path === doneItem.encryptedPath),
+        false,
+        `${doneItem.name} não deveria ser tocado na retomada`
+      );
+      const legacyGets = jobLog.filter((e) => e.method === 'GET' && e.path === doneItem.legacyPath);
+      const encPuts = jobLog.filter((e) => e.method === 'PUT' && e.path === doneItem.encryptedPath);
+      assert.equal(legacyGets.length, 1, `${doneItem.name} deveria ter apenas 1 GET legado`);
+      assert.equal(encPuts.length, 1, `${doneItem.name} deveria ter apenas 1 PUT criptografado`);
+    }
+
+    // arch2 reaproveitou o objeto criptografado enviado antes da queda (1 único PUT).
+    const arch2Puts = jobLog.filter((e) => e.method === 'PUT' && e.path === arch2.encryptedPath);
+    assert.equal(arch2Puts.length, 1, 'arch2 deveria reaproveitar o objeto criptografado já enviado antes da queda');
+  } finally {
+    r2Interceptor = null;
+    for (const res of heldResponses.splice(0)) res.destroy();
+    __testing.resetInstanceId();
+  }
+});
+
+test('queda dentro de whatsapp_messages (após pular fontes vazias) retoma preservando sourceIndex sem revisitar tabelas anteriores', async () => {
+  r2Log.length = 0;
+  const code = `${TAG}-e2e-skip-empty-sources`;
+  let unitId = 0;
+  let threadId = 0;
+
+  const makeLegacyObj = (name: string, size: number) => {
+    const plain = crypto.randomBytes(size);
+    const hash = sha(plain);
+    const legacyPath = `/${BUCKET}/legado/${code}/${name}`;
+    const legacyUri = `r2-s3://${BUCKET}/legado/${code}/${name}`;
+    const encryptedPath = `/${BUCKET}/${migrationObjectKey(hash)}`;
+    objects.set(legacyPath, plain);
+    return { name, plain, sha256: hash, legacyUri, legacyPath, encryptedPath };
+  };
+
+  const docItems: TestDoc[] = [];
+  const whatsappItems: TestDoc[] = [];
+
+  await quiet(async (tx) => {
+    const u = await tx.execute(sql`
+      INSERT INTO units (code, name, city, state)
+      VALUES (${code}, ${code}, 'Teste', 'SP')
+      RETURNING id`);
+    unitId = Number((u.rows[0] as { id: number }).id);
+    createdUnitIds.push(unitId);
+
+    const th = await tx.execute(sql`
+      INSERT INTO whatsapp_threads (unit_id, contact_name, contact_phone)
+      VALUES (${unitId}, 'Contato WA', '5511999990002')
+      RETURNING id`);
+    threadId = Number((th.rows[0] as { id: number }).id);
+
+    const docObj = makeLegacyObj('doc-only.pdf', 8_800);
+    const docIns = await tx.execute(sql`
+      INSERT INTO document_objects
+        (scope, folder_path, file_name, doc_category, mime_type, size_bytes, sha256_hash, storage_uri, unit_id)
+      VALUES
+        ('unit', '/teste', ${docObj.name}, 'arquivo_unidade', 'application/pdf', ${docObj.plain.length}, ${docObj.sha256}, ${docObj.legacyUri}, ${unitId})
+      RETURNING id`);
+    docItems.push({ id: Number((docIns.rows[0] as { id: number }).id), ...docObj });
+
+    for (const [idx, size] of [6_400, 9_100, 7_700].entries()) {
+      const obj = makeLegacyObj(`media-${idx + 1}.ogg`, size);
+      const ins = await tx.execute(sql`
+        INSERT INTO whatsapp_messages
+          (thread_id, body, sender_name, content_type, media_sha256, media_storage_uri)
+        VALUES
+          (${threadId}, '', 'Teste', 'audio', ${obj.sha256}, ${obj.legacyUri})
+        RETURNING id`);
+      whatsappItems.push({ id: Number((ins.rows[0] as { id: number }).id), ...obj });
+    }
+  });
+
+  const waSourceIndex = LEGACY_SOURCES.findIndex((s) => s.key === 'whatsapp_messages');
+  assert.ok(waSourceIndex >= 3, 'whatsapp_messages deve vir após fontes intermediárias');
+  const [doc1] = docItems;
+  const [wa1, wa2] = whatsappItems;
+  const expectedTotalBytes = [...docItems, ...whatsappItems].reduce((acc, item) => acc + item.plain.length, 0);
+
+  await setJob({ status: 'idle', ownerId: null, heartbeatAt: null, stopRequested: false });
+  __testing.setInstanceId('instancia-WA-A');
+
+  const heldResponses: http.ServerResponse[] = [];
+  let wa2Held = false;
+  r2Interceptor = (req, res, reqPath) => {
+    if (req.method === 'GET' && reqPath === wa2.legacyPath) {
+      wa2Held = true;
+      heldResponses.push(res);
+      return true;
+    }
+    return false;
+  };
+
+  try {
+    const started = await startReencryptJob({
+      unitId,
+      schemes: ['r2-s3'],
+      concurrency: 1,
+      actor: { id: 0, name: 'Teste' },
+    });
+    assert.equal(started.total, 4);
+
+    await waitFor(
+      async () => {
+        const s = await getReencryptJobState();
+        return wa2Held && s.processed === 2 && s.migrated === 2;
+      },
+      10_000,
+      'doc1 e wa1 concluírem e wa2 ficar retido'
+    );
+
+    await __testing.flushActiveRun();
+
+    const mid = (await __testing.readJob()).job;
+    assert.equal(mid.sourceIndex, waSourceIndex, 'sourceIndex deve estar em whatsapp_messages');
+    assert.equal(mid.cursor, wa1.id);
+    assert.equal(mid.processed, 2);
+
+    const dying = __testing.killActiveRun();
+    r2Interceptor = null;
+    for (const res of heldResponses.splice(0)) res.destroy();
+    await dying;
+
+    __testing.setInstanceId('instancia-WA-B');
+    const { nowMs } = await __testing.readJob();
+    await setJob({ heartbeatAt: nowMs - __testing.LEASE_MS - 1000 });
+
+    const logCountBeforeResume = r2Log.length;
+    assert.equal(await resumeReencryptJobIfOrphaned(), true);
+    await __testing.waitForActiveRun();
+
+    const resumeLog = r2Log.slice(logCountBeforeResume);
+    assert.equal(
+      resumeLog.some((e) => e.path === doc1.legacyPath || e.path === doc1.encryptedPath),
+      false,
+      'document_objects não deveria ser reprocessado na retomada'
+    );
+    assert.equal(
+      resumeLog.some((e) => e.path === wa1.legacyPath || e.path === wa1.encryptedPath),
+      false,
+      'wa1 já concluído não deveria ser reprocessado na retomada'
+    );
+
+    const finalState = await getReencryptJobState();
+    assert.equal(finalState.status, 'finished', JSON.stringify(finalState));
+    assert.equal(finalState.resumeCount, 1);
+    assert.equal(finalState.total, 4);
+    assert.equal(finalState.processed, 4);
+    assert.equal(finalState.migrated, 4);
+    assert.equal(finalState.failed, 0);
+    assert.equal(finalState.oldObjectsDeleted, 4);
+    assert.equal(finalState.bytes, expectedTotalBytes);
+
+    const docRow = (
+      await db.execute(sql`SELECT storage_uri FROM document_objects WHERE id = ${doc1.id}`)
+    ).rows[0] as { storage_uri: string };
+    assert.ok(docRow.storage_uri.startsWith('r2-enc-v1://'));
+
+    const waRows = (
+      await db.execute(sql`
+        SELECT id, media_storage_uri
+          FROM whatsapp_messages
+         WHERE thread_id = ${threadId}
+         ORDER BY id`)
+    ).rows as Array<{ id: number; media_storage_uri: string }>;
+    assert.equal(waRows.length, whatsappItems.length);
+    for (let i = 0; i < whatsappItems.length; i++) {
+      assert.ok(waRows[i].media_storage_uri.startsWith('r2-enc-v1://'));
+      assert.equal(objects.has(whatsappItems[i].legacyPath), false);
+      const decrypted = await getBucketObjectBuffer(whatsappItems[i].sha256, waRows[i].media_storage_uri);
+      assert.ok(decrypted && decrypted.equals(whatsappItems[i].plain));
+    }
   } finally {
     r2Interceptor = null;
     for (const res of heldResponses.splice(0)) res.destroy();
