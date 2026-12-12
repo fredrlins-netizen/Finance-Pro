@@ -1,1 +1,1 @@
-- [R2 storage and production disk](r2-storage.md) — missing R2 account ID = silent local fallback; prod disk is ephemeral; local URIs get re-sent on a new session.
+- [R2 storage and production disk](r2-storage.md) — missing R2 account ID = silent local fallback; prod disk ephemeral; streaming/Range integrity tradeoff.

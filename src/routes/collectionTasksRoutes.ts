@@ -27,11 +27,12 @@ import {
 } from '../middleware/auth.ts';
 import {
   canPreviewInline,
-  getBucketObjectBuffer,
+  sha256FromBucketUri,
   putBucketObject,
   sanitizeFileName,
   validateUploadFile,
 } from '../services/bucketStorage.ts';
+import { streamBucketObject } from '../services/bucketObjectStream.ts';
 import { runIviOrchestrator } from '../services/ivi.ts';
 import { dispatchIviSectorNotification } from '../services/internalMessaging.ts';
 import {
@@ -1459,16 +1460,33 @@ export function registerCollectionTasksRoutes(
         return res.status(404).json({ error: 'Anexo não localizado.' });
       }
 
-      const buf = await getBucketObjectBuffer(att.externalUrl);
-      if (!buf) return res.status(404).json({ error: 'Objeto binário não encontrado no bucket.' });
+      if (att.source === 'external_link') {
+        return res.status(400).json({ error: 'Este anexo é um link externo, não um arquivo do bucket.' });
+      }
+      // O hash vem do documento vinculado ou, sem ele, do próprio nome do objeto (…/<sha256>[.enc]).
+      let sha256Hash = sha256FromBucketUri(att.externalUrl);
+      if (att.documentObjectId) {
+        const [doc] = await db
+          .select({ sha256Hash: documentObjects.sha256Hash })
+          .from(documentObjects)
+          .where(eq(documentObjects.id, att.documentObjectId))
+          .limit(1);
+        if (doc?.sha256Hash) sha256Hash = doc.sha256Hash;
+      }
+      if (!sha256Hash) return res.status(404).json({ error: 'Objeto binário não encontrado no bucket.' });
 
       const inline = canPreviewInline(att.mimeType);
-      res.setHeader('Content-Type', att.mimeType || 'application/octet-stream');
-      res.setHeader(
-        'Content-Disposition',
-        `${inline ? 'inline' : 'attachment'}; filename="${encodeURIComponent(att.fileName)}"`
-      );
-      res.send(buf);
+      const found = await streamBucketObject(req, res, {
+        sha256Hash,
+        storageUri: att.externalUrl,
+        headers: {
+          'Content-Type': att.mimeType || 'application/octet-stream',
+          'X-Content-Type-Options': 'nosniff',
+          'Cache-Control': 'private, max-age=3600',
+          'Content-Disposition': `${inline ? 'inline' : 'attachment'}; filename="${encodeURIComponent(att.fileName)}"`,
+        },
+      });
+      if (!found) return res.status(404).json({ error: 'Objeto binário não encontrado no bucket.' });
     } catch (error) {
       console.error('Download task attachment error:', error);
       res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao carregar arquivo anexo.') });

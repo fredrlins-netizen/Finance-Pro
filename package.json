@@ -10,7 +10,8 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "test:folder-permissions": "node --import tsx --test --test-force-exit src/services/__tests__/folderPermissions.test.ts"
+    "test:folder-permissions": "node --import tsx --test --test-force-exit src/services/__tests__/folderPermissions.test.ts",
+    "test:bucket-stream": "node --import tsx --test --test-force-exit src/services/__tests__/bucketObjectStream.test.ts"
   },
   "dependencies": {
     "@google/genai": "^3.3.0",

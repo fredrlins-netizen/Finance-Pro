@@ -21,11 +21,12 @@ import {
 import { isUnitPermitted, requireAdmin, requireAuth, requireModule, type AuthRequest } from '../middleware/auth.ts';
 import {
   canPreviewInline,
-  getBucketObjectBuffer,
+  sha256FromBucketUri,
   putBucketObject,
   sanitizeFileName,
   validateUploadFile,
 } from '../services/bucketStorage.ts';
+import { streamBucketObject } from '../services/bucketObjectStream.ts';
 import { getEntityTypeAliases, normalizeAuditLogRecord } from '../utils/auditDiff.ts';
 import { parsePositiveIntArray, parsePositiveIntId, sanitizeErrorMessage } from '../utils/validation.ts';
 import { sanitizeHtmlServer } from '../utils/htmlSanitizer.ts';
@@ -1287,17 +1288,22 @@ export function registerCompanyLegalRoutes(app: Express, deps: CompanyLegalRoute
         return res.status(403).json({ error: 'Sem permissão para acessar este anexo.' });
       }
 
-      const buf = await getBucketObjectBuffer(att.sha256Hash, att.storageUri);
-      if (!buf) return res.status(404).json({ error: 'Arquivo não encontrado no bucket.' });
-
+      const sha256Hash = att.sha256Hash || sha256FromBucketUri(att.storageUri) || '';
       const safeName = sanitizeFileName(att.fileName);
       const disposition = req.query.preview === '1' && canPreviewInline(att.mimeType) ? 'inline' : 'attachment';
-      res.setHeader('Content-Type', att.mimeType || 'application/octet-stream');
-      res.setHeader('Content-Length', String(buf.length));
-      res.setHeader('X-Content-Type-Options', 'nosniff');
-      res.setHeader('Cache-Control', 'private, max-age=3600');
-      res.setHeader('Content-Disposition', `${disposition}; filename="${safeName}"`);
-      return res.send(buf);
+      // Streaming com Range: memória constante e o navegador pede só o trecho do PDF/vídeo que exibe.
+      const found = await streamBucketObject(req, res, {
+        sha256Hash,
+        storageUri: att.storageUri,
+        headers: {
+          'Content-Type': att.mimeType || 'application/octet-stream',
+          'X-Content-Type-Options': 'nosniff',
+          'Cache-Control': 'private, max-age=3600',
+          'Content-Disposition': `${disposition}; filename="${safeName}"`,
+        },
+      });
+      if (!found) return res.status(404).json({ error: 'Arquivo não encontrado no bucket.' });
+      return;
     } catch (error) {
       console.error('GET /api/company-legal/attachments/:id/content error:', error);
       res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao ler anexo.') });

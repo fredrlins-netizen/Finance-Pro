@@ -5,6 +5,7 @@ import { db } from '../db/index.ts';
 import { auditLogs, backupExecutions, backupSchedules } from '../db/schema.ts';
 import { type AuthRequest, requireAdmin, requireAuth } from '../middleware/auth.ts';
 import { getBucketObjectBuffer } from '../services/bucketStorage.ts';
+import { streamBucketObject } from '../services/bucketObjectStream.ts';
 import {
   computeNextRunAt,
   executeBackupSchedule,
@@ -196,15 +197,19 @@ export function registerBackupRoutes(
           return res.status(404).json({ error: 'Este registro não possui snapshot armazenado no cofre do servidor.' });
         }
 
-        const buffer = await getBucketObjectBuffer(execution.localVaultSha256, execution.localVaultUri);
-        if (!buffer) {
+        const isGzip = execution.fileName.endsWith('.gz');
+        const found = await streamBucketObject(req, res, {
+          sha256Hash: execution.localVaultSha256,
+          storageUri: execution.localVaultUri,
+          headers: {
+            'Content-Type': isGzip ? 'application/gzip' : 'application/json',
+            'Content-Disposition': `attachment; filename="${execution.fileName}"`,
+            'Cache-Control': 'private, no-store',
+          },
+        });
+        if (!found) {
           return res.status(404).json({ error: 'Arquivo físico do snapshot não localizado no cofre.' });
         }
-
-        const isGzip = execution.fileName.endsWith('.gz');
-        res.setHeader('Content-Type', isGzip ? 'application/gzip' : 'application/json');
-        res.setHeader('Content-Disposition', `attachment; filename="${execution.fileName}"`);
-        res.send(buffer);
       } catch (error) {
         res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao baixar snapshot de backup.') });
       }

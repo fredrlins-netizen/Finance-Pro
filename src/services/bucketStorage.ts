@@ -820,6 +820,218 @@ function decryptBuffer(payload: Buffer): Buffer {
   return Buffer.concat([decipher.update(ciphertext), decipher.final()]);
 }
 
+// ---------------------------------------------------------------------------
+// Leitura em streaming de objetos r2:// / r2-s3:// / bucket:// (um único AES-256-GCM por arquivo)
+// ---------------------------------------------------------------------------
+
+/** Tamanho dos segmentos lidos do R2/disco por vez (memória constante por download). */
+const BUCKET_STREAM_SEGMENT_BYTES = 4 * 1024 * 1024;
+/** Cabeçalho do formato selado: IV (12) + tag GCM (16). */
+const SEALED_HEADER_BYTES = 28;
+
+/** Origem física já localizada: lê bytes armazenados [start, end] (inclusivo) em segmentos. */
+type StoredByteSource = {
+  storedSize: number;
+  readStored: (start: number, end: number, signal?: AbortSignal) => AsyncGenerator<Buffer>;
+};
+
+function r2StoredSource(cfg: CloudflareR2Config, bucketName: string, objectKey: string, storedSize: number): StoredByteSource {
+  return {
+    storedSize,
+    async *readStored(start, end, signal) {
+      if (end < start) return;
+      const fetchSeg = (from: number) =>
+        r2GetObjectRange(cfg, bucketName, objectKey, from, Math.min(end, from + BUCKET_STREAM_SEGMENT_BYTES - 1), signal);
+      let pos = start;
+      let next: Promise<Buffer> | null = fetchSeg(pos);
+      while (next) {
+        if (signal?.aborted) {
+          next.catch(() => {});
+          return;
+        }
+        const current: Buffer = await next;
+        pos += current.length;
+        next = pos <= end ? fetchSeg(pos) : null;
+        next?.catch(() => {}); // evita rejeição solta se o consumidor parar antes
+        yield current;
+      }
+    },
+  };
+}
+
+function localStoredSource(filePath: string, storedSize: number): StoredByteSource {
+  return {
+    storedSize,
+    async *readStored(start, end, signal) {
+      if (end < start) return;
+      const stream = fs.createReadStream(filePath, { start, end, highWaterMark: 1024 * 1024 });
+      try {
+        for await (const chunk of stream) {
+          if (signal?.aborted) return;
+          yield chunk as Buffer;
+        }
+      } finally {
+        stream.destroy();
+      }
+    },
+  };
+}
+
+/** Objeto aberto para leitura por intervalo, já com o tamanho original calculado. */
+export interface BucketObjectReader {
+  sha256Hash: string;
+  plainSize: number;
+  backend: 'r2' | 'local';
+  /**
+   * Lê o intervalo [start, end] do arquivo original. Com `authenticate` (arquivo inteiro), objetos
+   * AES-GCM têm a tag conferida antes de o último pedaço ser entregue (isLast=true).
+   * Intervalos parciais de objetos GCM são decifrados em modo CTR (o GCM só autentica o arquivo inteiro).
+   */
+  readRange: (
+    start: number,
+    end: number,
+    opts: { signal?: AbortSignal; authenticate: boolean }
+  ) => AsyncGenerator<{ data: Buffer; isLast: boolean }>;
+}
+
+/** Extrai o SHA-256 de uma URI r2:// ou bucket:// gerada por putBucketObject (…/<hash>[.enc]). */
+export function sha256FromBucketUri(storageUri?: string | null): string | null {
+  const m = /([a-f0-9]{64})(?:\.enc|\.bin)?$/i.exec(String(storageUri || '').trim());
+  return m ? m[1].toLowerCase() : null;
+}
+
+/** Acrescenta `isLast` a um iterador, segurando um pedaço de antecedência. */
+async function* markLast(source: AsyncGenerator<Buffer>): AsyncGenerator<{ data: Buffer; isLast: boolean }> {
+  let pending: Buffer | null = null;
+  for await (const chunk of source) {
+    if (pending) yield { data: pending, isLast: false };
+    pending = chunk;
+  }
+  yield { data: pending ?? Buffer.alloc(0), isLast: true };
+}
+
+function makeSealedReader(src: StoredByteSource, sha256Hash: string, backend: 'r2' | 'local'): BucketObjectReader {
+  const plainSize = src.storedSize - SEALED_HEADER_BYTES;
+  if (plainSize < 0) throw new Error('Integridade do objeto não confirmada (objeto cifrado truncado).');
+  let header: Promise<{ iv: Buffer; tag: Buffer }> | null = null;
+  const readHeader = (signal?: AbortSignal) => {
+    header ??= (async () => {
+      const parts: Buffer[] = [];
+      for await (const c of src.readStored(0, SEALED_HEADER_BYTES - 1, signal)) parts.push(c);
+      const buf = Buffer.concat(parts);
+      if (buf.length !== SEALED_HEADER_BYTES) throw new Error('Integridade do objeto não confirmada (cabeçalho cifrado inválido).');
+      return { iv: buf.subarray(0, 12), tag: buf.subarray(12, 28) };
+    })();
+    return header;
+  };
+
+  return {
+    sha256Hash,
+    plainSize,
+    backend,
+    async *readRange(start, end, { signal, authenticate }) {
+      const { iv, tag } = await readHeader(signal);
+      const key = deriveBucketAesKey();
+      if (authenticate) {
+        if (start !== 0 || end !== plainSize - 1) throw new Error('A autenticação GCM exige o arquivo inteiro.');
+        const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+        decipher.setAuthTag(tag);
+        let pending: Buffer | null = null;
+        for await (const chunk of src.readStored(SEALED_HEADER_BYTES, src.storedSize - 1, signal)) {
+          const out = decipher.update(chunk);
+          if (out.length === 0) continue;
+          if (pending) yield { data: pending, isLast: false };
+          pending = out;
+        }
+        if (signal?.aborted) return;
+        // final() lança erro se a tag não conferir: o último pedaço nunca sai sem autenticação.
+        const tail = decipher.final();
+        const last = pending ? (tail.length ? Buffer.concat([pending, tail]) : pending) : tail;
+        yield { data: last, isLast: true };
+        return;
+      }
+      if (start < 0 || end < start || end >= plainSize) throw new Error('Intervalo solicitado fora do documento.');
+      // GCM = CTR com contador inicial 2 (IV de 12 bytes). Alinha ao bloco AES de 16 bytes.
+      const firstBlock = Math.floor(start / 16);
+      const counter = Buffer.alloc(16);
+      iv.copy(counter, 0);
+      counter.writeUInt32BE((2 + firstBlock) >>> 0, 12);
+      const ctr = crypto.createDecipheriv('aes-256-ctr', key, counter);
+      let skip = start - firstBlock * 16;
+      const stored = src.readStored(SEALED_HEADER_BYTES + firstBlock * 16, SEALED_HEADER_BYTES + end, signal);
+      yield* markLast(
+        (async function* () {
+          for await (const chunk of stored) {
+            let out = ctr.update(chunk);
+            if (skip > 0) {
+              const cut = Math.min(skip, out.length);
+              out = out.subarray(cut);
+              skip -= cut;
+            }
+            if (out.length) yield out;
+          }
+        })()
+      );
+    },
+  };
+}
+
+function makePlainReader(src: StoredByteSource, sha256Hash: string, backend: 'r2' | 'local'): BucketObjectReader {
+  return {
+    sha256Hash,
+    plainSize: src.storedSize,
+    backend,
+    async *readRange(start, end, { signal }) {
+      if (src.storedSize === 0) {
+        yield { data: Buffer.alloc(0), isLast: true };
+        return;
+      }
+      if (start < 0 || end < start || end >= src.storedSize) throw new Error('Intervalo solicitado fora do documento.');
+      yield* markLast(src.readStored(start, end, signal));
+    },
+  };
+}
+
+/**
+ * Localiza um objeto r2:// / r2-s3:// / bucket:// (mesma ordem de busca de getBucketObjectBuffer)
+ * sem baixá-lo, para envio em streaming. Retorna null se não existir em nenhum lugar.
+ * Não atende r2-enc-v1:// (use openChunkEncryptedObject).
+ */
+export async function openBucketObjectReader(sha256Hash: string, storageUri?: string | null): Promise<BucketObjectReader | null> {
+  const cleanHash = String(sha256Hash || '').replace(/[^a-f0-9]/gi, '').toLowerCase();
+  if (!/^[a-f0-9]{64}$/.test(cleanHash)) return null;
+  if (isChunkEncryptedStorageUri(storageUri)) throw new Error('Use openChunkEncryptedObject para documentos r2-enc-v1://.');
+
+  // 1. Cloudflare R2
+  if (storageUri && (storageUri.startsWith('r2://') || storageUri.startsWith('r2-s3://'))) {
+    const r2Cfg = getCloudflareR2Config();
+    if (r2Cfg) {
+      const { bucketName, objectKey, encrypted } = parseR2Uri(storageUri, cleanHash, r2Cfg.bucketName);
+      const size = await r2HeadObjectSize(r2Cfg, bucketName, objectKey).catch((err) => {
+        console.warn('[Storage] HEAD no R2 falhou; tentando cópia local:', err instanceof Error ? err.message : err);
+        return null;
+      });
+      if (size !== null) {
+        const src = r2StoredSource(r2Cfg, bucketName, objectKey, size);
+        return encrypted ? makeSealedReader(src, cleanHash, 'r2') : makePlainReader(src, cleanHash, 'r2');
+      }
+    }
+  }
+
+  // 2. Bucket local cifrado
+  const encPath = getLocalEncryptedPath(cleanHash);
+  if (fs.existsSync(encPath)) {
+    return makeSealedReader(localStoredSource(encPath, fs.statSync(encPath).size), cleanHash, 'local');
+  }
+
+  // 3. Legado .bin em texto puro
+  const legacyPath = getLegacyPlainPath(cleanHash);
+  if (fs.existsSync(legacyPath)) {
+    return makePlainReader(localStoredSource(legacyPath, fs.statSync(legacyPath).size), cleanHash, 'local');
+  }
+  return null;
+}
+
 export interface BucketPutResult {
   sha256Hash: string;
   storageUri: string;
