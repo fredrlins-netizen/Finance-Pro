@@ -1,0 +1,445 @@
+/**
+ * Teste de integração ponta a ponta com banco para permissões por pasta.
+ * Sobe um servidor Express real com as rotas /api/documents/:id/download, /api/vault/i/:code,
+ * /api/unit-files/list, /api/unit-files/tree e /api/config/folder-permissions/save, cria uma
+ * unidade/grupo/usuário não-admin temporários no banco, salva regras deny em subpastas, insere
+ * documentos migrados e verifica 403 no download e ausência na listagem e na árvore.
+ *
+ * Rodar: npm run test:folder-permissions-e2e
+ */
+import 'dotenv/config';
+import { test, before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
+import express from 'express';
+import { and, eq, inArray, sql } from 'drizzle-orm';
+import { db, pool } from '../../db/index.ts';
+import {
+  auditLogs,
+  documentObjects,
+  folderPermissionRules,
+  units,
+  userGroups,
+  users,
+} from '../../db/schema.ts';
+import { signCorporateToken } from '../../middleware/auth.ts';
+import { registerDocumentDownloadRoutes } from '../documentDownloadRoutes.ts';
+import { registerUnitFilesRoutes } from '../unitFilesRoutes.ts';
+import { registerMigrationRoutes } from '../migrationRoutes.ts';
+import { generateIntegrativeCode } from '../../services/integrativeVaultService.ts';
+import { folderNodeChain } from '../../services/r2MigrationSecurity.ts';
+import { permissionFolderOf } from '../../utils/folderPermissionPath.ts';
+
+const SUFFIX = `${process.pid}_${crypto.randomBytes(3).toString('hex')}`;
+const UNIT_CODE = `TFP${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
+
+let server: http.Server;
+let baseUrl = '';
+let testUnitId = 0;
+let testGroupId = 0;
+let nonAdminUserId = 0;
+let adminUserId = 0;
+let nonAdminToken = '';
+let adminToken = '';
+
+let deniedDocId = 0;
+let deniedDocCode = '';
+let downloadDeniedDocId = 0;
+let downloadDeniedDocCode = '';
+let allowedSiblingDocId = 0;
+let allowedSiblingDocCode = '';
+
+async function apiFetch(pathname: string, token: string, init: RequestInit = {}) {
+  return fetch(`${baseUrl}${pathname}`, {
+    ...init,
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'x-unit-id': String(testUnitId),
+      ...(init.headers || {}),
+    },
+  });
+}
+
+async function insertMigratedUnitDoc(params: {
+  unitFolderPath: string;
+  fileName: string;
+  storageUri: string;
+}) {
+  const sha256Hash = crypto
+    .createHash('sha256')
+    .update(`${SUFFIX}:${params.unitFolderPath}/${params.fileName}`)
+    .digest('hex');
+  const relativeSubpath = `${params.unitFolderPath}/${params.fileName}`;
+  const permFolder = permissionFolderOf({
+    unitFolderPath: params.unitFolderPath,
+    relativeSubpath,
+    admissionId: null,
+  });
+  const computedFolderNodeId = process.env.R2_MIGRATION_MASTER_KEY_V1
+    ? (folderNodeChain(testUnitId, permFolder).at(-1)?.id ?? null)
+    : null;
+
+  const [inserted] = await db
+    .insert(documentObjects)
+    .values({
+      clientId: null,
+      admissionId: null,
+      scope: 'unit',
+      unitFolderPath: params.unitFolderPath,
+      isInterlinked: false,
+      folderPath: `bucketdainvicta/U${testUnitId}/UNIT/${params.unitFolderPath}`,
+      fileName: params.fileName,
+      docCategory: 'arquivo_unidade',
+      mimeType: 'application/pdf',
+      sizeBytes: 2048,
+      sha256Hash,
+      storageUri: params.storageUri,
+      uploadedBy: 'Migracao Teste',
+      unitId: testUnitId,
+      relativeSubpath,
+      legacySourcePath: `migracao://${relativeSubpath}`,
+      folderNodeId: computedFolderNodeId,
+      encryptionKeyVersion: params.storageUri.startsWith('r2-enc-v1://') ? 1 : 0,
+      versionNumber: 1,
+      lastSyncedAt: new Date(),
+    })
+    .returning();
+
+  const integrativeCode = generateIntegrativeCode({
+    unitCode: UNIT_CODE,
+    entityType: 'UNID',
+    entityId: inserted.id,
+    referenceSeed: inserted.sha256Hash,
+  });
+
+  await db
+    .update(documentObjects)
+    .set({ integrativeCode })
+    .where(eq(documentObjects.id, inserted.id));
+
+  return { id: inserted.id, integrativeCode };
+}
+
+before(async () => {
+  const app = express();
+  app.use(express.json());
+  registerDocumentDownloadRoutes(app);
+  registerUnitFilesRoutes(app, {
+    uploadSingleFile: (_req, _res, next) => next(),
+  });
+  registerMigrationRoutes(app, {
+    broadcast: () => {},
+  });
+
+  server = await new Promise<http.Server>((resolve) => {
+    const srv = app.listen(0, '127.0.0.1', () => resolve(srv));
+  });
+  const addr = server.address() as AddressInfo;
+  baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  const [unitRow] = await db
+    .insert(units)
+    .values({
+      code: UNIT_CODE,
+      name: `Unidade Teste Permissoes ${SUFFIX}`,
+      city: 'São Paulo',
+      state: 'SP',
+      active: true,
+    })
+    .returning();
+  testUnitId = unitRow.id;
+
+  const [groupRow] = await db
+    .insert(userGroups)
+    .values({
+      name: `Grupo Teste Permissoes ${SUFFIX}`,
+      description: 'Grupo temporário para teste e2e de permissões de pasta',
+      active: true,
+      modulePermissions: { unit_files: true },
+      documentPermissions: {
+        unitFiles: { view: true, print: true, download: true, edit: false, delete: false },
+        clientDocs: { view: true, print: true, download: true, edit: false, delete: false },
+      },
+    })
+    .returning();
+  testGroupId = groupRow.id;
+
+  const [nonAdmin] = await db
+    .insert(users)
+    .values({
+      uid: `uid_colab_${SUFFIX}`,
+      email: `colab_${SUFFIX}@teste.local`,
+      name: 'Colaborador Teste E2E',
+      role: 'consultant',
+      groupId: testGroupId,
+      defaultUnitId: testUnitId,
+      allowedUnitIds: [testUnitId],
+      active: true,
+      suspended: false,
+      sessionVersion: 1,
+    })
+    .returning();
+  nonAdminUserId = nonAdmin.id;
+
+  const [admin] = await db
+    .insert(users)
+    .values({
+      uid: `uid_admin_${SUFFIX}`,
+      email: `admin_${SUFFIX}@teste.local`,
+      name: 'Admin Teste E2E',
+      role: 'admin',
+      groupId: null,
+      defaultUnitId: testUnitId,
+      allowedUnitIds: [testUnitId],
+      active: true,
+      suspended: false,
+      sessionVersion: 1,
+    })
+    .returning();
+  adminUserId = admin.id;
+
+  nonAdminToken = signCorporateToken({
+    userId: nonAdmin.id,
+    uid: nonAdmin.uid,
+    email: nonAdmin.email,
+    role: nonAdmin.role,
+    sessionVersion: nonAdmin.sessionVersion,
+  });
+
+  adminToken = signCorporateToken({
+    userId: admin.id,
+    uid: admin.uid,
+    email: admin.email,
+    role: admin.role,
+    sessionVersion: admin.sessionVersion,
+  });
+
+  // Cria regra deny em subpasta usando o próprio endpoint administrativo
+  const saveDenyView = await apiFetch('/api/config/folder-permissions/save', adminToken, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      unitId: testUnitId,
+      scope: 'all',
+      folderPrefix: 'ADMINISTRAÇÃO/RH',
+      targetType: 'group',
+      targetId: testGroupId,
+      canView: 'deny',
+      canPrint: 'inherit',
+      canDownload: 'inherit',
+      canEdit: 'inherit',
+      canDelete: 'inherit',
+    }),
+  });
+  assert.equal(saveDenyView.status, 200, 'admin deve conseguir salvar regra deny de visualização');
+
+  const saveDenyDownload = await apiFetch('/api/config/folder-permissions/save', adminToken, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      unitId: testUnitId,
+      scope: 'all',
+      folderPrefix: 'COMERCIAL/Propostas',
+      targetType: 'group',
+      targetId: testGroupId,
+      canView: 'inherit',
+      canPrint: 'inherit',
+      canDownload: 'deny',
+      canEdit: 'inherit',
+      canDelete: 'inherit',
+    }),
+  });
+  assert.equal(saveDenyDownload.status, 200, 'admin deve conseguir salvar regra deny de download');
+
+  const denied = await insertMigratedUnitDoc({
+    unitFolderPath: 'ADMINISTRAÇÃO/RH/Folha 2024',
+    fileName: 'holerite_sigiloso.pdf',
+    storageUri: `r2-enc-v1://migration/test/${SUFFIX}/holerite_sigiloso.bin`,
+  });
+  deniedDocId = denied.id;
+  deniedDocCode = denied.integrativeCode;
+
+  const dlDenied = await insertMigratedUnitDoc({
+    unitFolderPath: 'COMERCIAL/Propostas',
+    fileName: 'proposta_restrita.pdf',
+    storageUri: `local-test://test/${SUFFIX}/proposta_restrita.pdf`,
+  });
+  downloadDeniedDocId = dlDenied.id;
+  downloadDeniedDocCode = dlDenied.integrativeCode;
+
+  const sibling = await insertMigratedUnitDoc({
+    unitFolderPath: 'ADMINISTRAÇÃO/FINANCEIRO',
+    fileName: 'balanco_permitido.pdf',
+    storageUri: `local-test://test/${SUFFIX}/balanco_permitido.pdf`,
+  });
+  allowedSiblingDocId = sibling.id;
+  allowedSiblingDocCode = sibling.integrativeCode;
+});
+
+after(async () => {
+  await new Promise<void>((resolve) => {
+    if (!server) return resolve();
+    server.close(() => resolve());
+  });
+
+  if (testUnitId) {
+    await db.transaction(async (tx) => {
+      await tx.execute(sql`SELECT set_config('app.audit_skip', '1', true)`);
+      await tx.delete(auditLogs).where(eq(auditLogs.unitId, testUnitId));
+      await tx.delete(documentObjects).where(eq(documentObjects.unitId, testUnitId));
+      await tx.delete(folderPermissionRules).where(eq(folderPermissionRules.unitId, testUnitId));
+      const userIds = [nonAdminUserId, adminUserId].filter(Boolean);
+      if (userIds.length > 0) {
+        await tx.delete(users).where(inArray(users.id, userIds));
+      }
+      if (testGroupId) {
+        await tx.delete(userGroups).where(eq(userGroups.id, testGroupId));
+      }
+      await tx.delete(units).where(eq(units.id, testUnitId));
+    });
+  }
+
+  await pool.end().catch(() => {});
+});
+
+test('GET /api/documents/:id/download retorna 403 em pasta negada, registra auditoria e libera pasta irmã', async () => {
+  const resDownload = await apiFetch(`/api/documents/${deniedDocId}/download`, nonAdminToken);
+  assert.equal(resDownload.status, 403);
+
+  const resPreview = await apiFetch(`/api/documents/${deniedDocId}/download?preview=1`, nonAdminToken);
+  assert.equal(resPreview.status, 403);
+
+  const resPrint = await apiFetch(`/api/documents/${deniedDocId}/download?mode=print`, nonAdminToken);
+  assert.equal(resPrint.status, 403);
+
+  const deniedLogs = await db
+    .select()
+    .from(auditLogs)
+    .where(
+      and(
+        eq(auditLogs.unitId, testUnitId),
+        eq(auditLogs.userId, nonAdminUserId),
+        eq(auditLogs.action, 'DOCUMENT_ACCESS_DENIED'),
+        eq(auditLogs.entityId, String(deniedDocId))
+      )
+    );
+  assert.ok(deniedLogs.length >= 1, 'tentativa negada deve ser registrada na auditoria');
+
+  // Controle positivo: documento em subpasta irmã permitida pode ser baixado pelo mesmo usuário
+  const resAllowed = await apiFetch(`/api/documents/${allowedSiblingDocId}/download`, nonAdminToken);
+  assert.equal(resAllowed.status, 200);
+});
+
+test('GET /api/vault/i/:code retorna 403 em pasta negada e libera metadados da pasta irmã', async () => {
+  const resDownload = await apiFetch(`/api/vault/i/${encodeURIComponent(deniedDocCode)}`, nonAdminToken);
+  assert.equal(resDownload.status, 403);
+
+  const resPreview = await apiFetch(`/api/vault/i/${encodeURIComponent(deniedDocCode)}?preview=1`, nonAdminToken);
+  assert.equal(resPreview.status, 403);
+
+  const resMeta = await apiFetch(`/api/vault/i/${encodeURIComponent(deniedDocCode)}?meta=1`, nonAdminToken);
+  assert.equal(resMeta.status, 403);
+
+  // Controle positivo: documento irmão permitido responde 200 com permissões efetivas
+  const resAllowedMeta = await apiFetch(
+    `/api/vault/i/${encodeURIComponent(allowedSiblingDocCode)}?meta=1`,
+    nonAdminToken
+  );
+  assert.equal(resAllowedMeta.status, 200);
+  const body = (await resAllowedMeta.json()) as {
+    permissions: { view: boolean; download: boolean };
+    document: { id: number };
+  };
+  assert.equal(body.document.id, allowedSiblingDocId);
+  assert.equal(body.permissions.view, true);
+  assert.equal(body.permissions.download, true);
+});
+
+test('regra deny somente de download retorna 403 no download, mas mantém visualização em preview e meta', async () => {
+  const resDownload = await apiFetch(`/api/documents/${downloadDeniedDocId}/download`, nonAdminToken);
+  assert.equal(resDownload.status, 403);
+
+  const resPreview = await apiFetch(`/api/documents/${downloadDeniedDocId}/download?preview=1`, nonAdminToken);
+  assert.equal(resPreview.status, 200);
+  assert.equal(resPreview.headers.get('x-document-download-allowed'), '0');
+
+  const resVaultDownload = await apiFetch(`/api/vault/i/${encodeURIComponent(downloadDeniedDocCode)}`, nonAdminToken);
+  assert.equal(resVaultDownload.status, 403);
+
+  const resVaultMeta = await apiFetch(
+    `/api/vault/i/${encodeURIComponent(downloadDeniedDocCode)}?meta=1`,
+    nonAdminToken
+  );
+  assert.equal(resVaultMeta.status, 200);
+  const metaBody = (await resVaultMeta.json()) as { permissions: { view: boolean; download: boolean } };
+  assert.equal(metaBody.permissions.view, true);
+  assert.equal(metaBody.permissions.download, false);
+});
+
+test('GET /api/unit-files/list omite documento em subpasta negada e mantém arquivos permitidos', async () => {
+  const resAll = await apiFetch(`/api/unit-files/list?unitId=${testUnitId}`, nonAdminToken);
+  assert.equal(resAll.status, 200);
+  const allBody = (await resAll.json()) as {
+    total: number;
+    items: Array<{ id: number; fileName: string; effectivePermissions: { view: boolean; download: boolean } }>;
+  };
+  const listedIds = allBody.items.map((item) => item.id);
+  assert.equal(listedIds.includes(deniedDocId), false, 'arquivo em pasta negada não pode aparecer na listagem geral');
+  assert.equal(listedIds.includes(allowedSiblingDocId), true, 'arquivo em pasta irmã permitida deve aparecer');
+  assert.equal(listedIds.includes(downloadDeniedDocId), true, 'arquivo com view liberado e download negado deve aparecer');
+  const dlDeniedItem = allBody.items.find((item) => item.id === downloadDeniedDocId);
+  assert.equal(dlDeniedItem?.effectivePermissions.view, true);
+  assert.equal(dlDeniedItem?.effectivePermissions.download, false);
+
+  // Filtrando diretamente pela pasta negada (folderPrefix e nodePath) deve retornar vazio
+  const resByPrefix = await apiFetch(
+    `/api/unit-files/list?unitId=${testUnitId}&folderPrefix=${encodeURIComponent('ADMINISTRAÇÃO/RH')}`,
+    nonAdminToken
+  );
+  assert.equal(resByPrefix.status, 200);
+  const prefixBody = (await resByPrefix.json()) as { total: number; items: unknown[] };
+  assert.equal(prefixBody.total, 0);
+  assert.equal(prefixBody.items.length, 0);
+
+  const deniedNodePath = `U${testUnitId}/UNIDADE/ADMINISTRAÇÃO/RH`;
+  const resByNode = await apiFetch(
+    `/api/unit-files/list?unitId=${testUnitId}&nodePath=${encodeURIComponent(deniedNodePath)}`,
+    nonAdminToken
+  );
+  assert.equal(resByNode.status, 200);
+  const nodeBody = (await resByNode.json()) as { total: number; items: unknown[] };
+  assert.equal(nodeBody.total, 0);
+  assert.equal(nodeBody.items.length, 0);
+});
+
+test('GET /api/unit-files/tree omite subpasta negada e não conta o arquivo negado nos totais', async () => {
+  const resTree = await apiFetch(`/api/unit-files/tree?unitId=${testUnitId}`, nonAdminToken);
+  assert.equal(resTree.status, 200);
+  const treeBody = (await resTree.json()) as {
+    totals: { files: number; unitFiles: number };
+    folders: Array<{ path: string; directCount: number; recursiveCount: number }>;
+  };
+
+  const folderPaths = treeBody.folders.map((f) => f.path);
+  const deniedPrefix = `U${testUnitId}/UNIDADE/ADMINISTRAÇÃO/RH`;
+  assert.equal(
+    folderPaths.some((p) => p === deniedPrefix || p.startsWith(`${deniedPrefix}/`)),
+    false,
+    'subpasta negada não pode aparecer na árvore'
+  );
+
+  // Só os 2 arquivos visíveis (balanco_permitido.pdf e proposta_restrita.pdf) devem ser contados
+  assert.equal(treeBody.totals.files, 2);
+  assert.equal(treeBody.totals.unitFiles, 2);
+
+  const adminFolder = treeBody.folders.find((f) => f.path === `U${testUnitId}/UNIDADE/ADMINISTRAÇÃO`);
+  assert.ok(adminFolder, 'pasta-pai ADMINISTRAÇÃO deve aparecer na árvore');
+  assert.equal(adminFolder.recursiveCount, 1, 'pasta-pai deve contar apenas o arquivo permitido em FINANCEIRO');
+
+  const finFolder = treeBody.folders.find((f) => f.path === `U${testUnitId}/UNIDADE/ADMINISTRAÇÃO/FINANCEIRO`);
+  assert.ok(finFolder, 'pasta irmã FINANCEIRO deve aparecer na árvore');
+  assert.equal(finFolder.directCount, 1);
+  assert.equal(finFolder.recursiveCount, 1);
+});
