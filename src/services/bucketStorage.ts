@@ -425,7 +425,8 @@ async function fetchR2Signed(
   objectKey?: string,
   body?: Buffer,
   extraHeaders?: Record<string, string>,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  timeoutMs = 30000
 ): Promise<Response> {
   const pathSuffix = objectKey ? `/${bucketName}/${objectKey.replace(/^\/+/, '')}` : `/${bucketName}`;
   const signed = signR2Request({
@@ -450,7 +451,7 @@ async function fetchR2Signed(
     method,
     headers: reqHeaders,
     body: body ? new Uint8Array(body) : undefined,
-    signal: signal ? AbortSignal.any([AbortSignal.timeout(30000), signal]) : AbortSignal.timeout(30000),
+    signal: signal ? AbortSignal.any([AbortSignal.timeout(timeoutMs), signal]) : AbortSignal.timeout(timeoutMs),
   });
 }
 
@@ -675,6 +676,47 @@ function parseR2Uri(storageUri: string, cleanHash: string, defaultBucket: string
       : `bucketdainvicta/objects/${cleanHash.slice(0, 2)}/${cleanHash}.enc`,
     encrypted: !isPlainS3,
   };
+}
+
+// ---------------------------------------------------------------------------
+// Reenvio de objetos legados em texto puro (r2-s3://) para o formato r2-enc-v1://
+// ---------------------------------------------------------------------------
+
+/** Lê o objeto legado r2-s3:// (texto puro) inteiro. Retorna null se não existir mais no R2. */
+export async function readLegacyPlainR2Object(cfg: CloudflareR2Config, storageUri: string, sha256Hash: string): Promise<Buffer | null> {
+  if (!storageUri.startsWith('r2-s3://')) throw new Error('Documento não está no formato legado r2-s3://.');
+  const { bucketName, objectKey } = parseR2Uri(storageUri, sha256Hash.toLowerCase(), cfg.bucketName);
+  const res = await fetchR2Signed(cfg, 'GET', bucketName, objectKey, undefined, undefined, undefined, 180_000);
+  if (res.status === 404) return null;
+  if (!res.ok) throw new Error(`Erro ao baixar objeto legado do R2 (HTTP ${res.status}).`);
+  return Buffer.from(await res.arrayBuffer());
+}
+
+/** Apaga o objeto legado r2-s3:// do R2 (não mexe em nenhum arquivo local). */
+export async function deleteLegacyPlainR2Object(cfg: CloudflareR2Config, storageUri: string, sha256Hash: string): Promise<void> {
+  if (!storageUri.startsWith('r2-s3://')) throw new Error('Somente objetos legados r2-s3:// podem ser apagados por esta rotina.');
+  const { bucketName, objectKey } = parseR2Uri(storageUri, sha256Hash.toLowerCase(), cfg.bucketName);
+  await r2DeleteObject(cfg, bucketName, objectKey);
+}
+
+/** Tamanho do objeto no R2 (HEAD) ou null se não existir. */
+export async function headR2ObjectSize(cfg: CloudflareR2Config, bucketName: string, objectKey: string): Promise<number | null> {
+  return r2HeadObjectSize(cfg, bucketName, objectKey);
+}
+
+/**
+ * Grava um objeto já cifrado por bloco (concatenação dos blocos AES-256-GCM, mesmo layout do
+ * Multipart da migração) numa chave opaca. Nenhum nome, pasta ou hash vai para os metadados.
+ */
+export async function putChunkEncryptedObject(cfg: CloudflareR2Config, objectKey: string, sealed: Buffer): Promise<void> {
+  const res = await fetchR2Signed(cfg, 'PUT', cfg.bucketName, objectKey, sealed, {
+    'content-type': 'application/octet-stream',
+    'x-amz-meta-cipher': 'aes-256-gcm-chunk-v1',
+  }, undefined, 180_000);
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    throw new Error(`Erro ao gravar objeto criptografado no R2 (HTTP ${res.status}): ${errText.slice(0, 200)}`);
+  }
 }
 
 function deriveBucketAesKey(): Buffer {

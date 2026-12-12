@@ -23,6 +23,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
+import LegacyStorageReencryptPanel from './LegacyStorageReencryptPanel.tsx';
 import { apiFetch, getActiveUnitHeader, getAuthToken, parseJsonResponse } from '../../../lib/api.ts';
 import {
   BrowserDirectoryEntry,
@@ -1117,6 +1118,8 @@ export const ConfigR2MigrationView: React.FC<ConfigR2MigrationViewProps> = ({ ws
           </div>
         </div>
       </div>
+
+      <LegacyStorageReencryptPanel />
 
       {/* Navegação em Abas: Envio Sequencial vs. Avaliação de Falhas & Ignorados */}
       <div className="flex flex-wrap items-center gap-2 border-b border-slate-200 pb-2 dark:border-slate-700">

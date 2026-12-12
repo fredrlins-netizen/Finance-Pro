@@ -46,6 +46,13 @@ import {
 } from '../services/bucketStorage.ts';
 import { streamChunkEncryptedObject } from '../services/bucketObjectStream.ts';
 import {
+  buildLegacyStorageReport,
+  getReencryptJobState,
+  requestReencryptJobStop,
+  startReencryptJob,
+  type LegacyScheme,
+} from '../services/r2LegacyReencrypt.ts';
+import {
   assignIntegrativeCodesBatch,
   extractClientNameFromFolder,
   extractContractCandidates,
@@ -2121,6 +2128,49 @@ export function registerMigrationRoutes(
     } catch (error) {
       res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao resolver código integrativo.') });
     }
+  });
+
+  // Relatório por unidade dos documentos fora do formato seguro (r2-s3:// texto puro e bucket:// disco local)
+  app.get('/api/migration/legacy-storage/report', requireAuth, requireAdmin, async (_req: AuthRequest, res) => {
+    try {
+      return res.json(await buildLegacyStorageReport());
+    } catch (error) {
+      return res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao gerar relatório de armazenamento legado.') });
+    }
+  });
+
+  app.get('/api/migration/legacy-storage/reencrypt', requireAuth, requireAdmin, (_req: AuthRequest, res) => {
+    return res.json(getReencryptJobState());
+  });
+
+  // Reenvia com criptografia por bloco (r2-enc-v1) e apaga o objeto antigo só após conferir o SHA-256.
+  app.post('/api/migration/legacy-storage/reencrypt', requireAuth, requireAdmin, async (req: AuthRequest, res) => {
+    try {
+      const body = (req.body || {}) as { unitId?: unknown; schemes?: unknown; limit?: unknown; concurrency?: unknown };
+      const unitId = body.unitId == null || body.unitId === '' ? null : parsePositiveIntId(body.unitId);
+      if (body.unitId != null && body.unitId !== '' && !unitId) return res.status(400).json({ error: 'Unidade inválida.' });
+      const rawSchemes = Array.isArray(body.schemes) ? body.schemes.map(String) : ['r2-s3'];
+      if (!rawSchemes.length || rawSchemes.some((s) => s !== 'r2-s3' && s !== 'bucket')) {
+        return res.status(400).json({ error: 'Formatos permitidos: r2-s3 e bucket.' });
+      }
+      const limit = body.limit == null || body.limit === '' ? null : Number(body.limit);
+      if (limit != null && (!Number.isSafeInteger(limit) || limit < 1)) return res.status(400).json({ error: 'Limite inválido.' });
+      const concurrency = body.concurrency == null ? undefined : Number(body.concurrency);
+      const state = await startReencryptJob({
+        unitId,
+        schemes: rawSchemes as LegacyScheme[],
+        limit,
+        concurrency,
+        actor: { id: req.authUser!.id, name: req.authUser!.name },
+      });
+      return res.status(202).json(state);
+    } catch (error) {
+      return res.status(409).json({ error: sanitizeErrorMessage(error, 'Não foi possível iniciar o reenvio criptografado.') });
+    }
+  });
+
+  app.post('/api/migration/legacy-storage/reencrypt/stop', requireAuth, requireAdmin, (_req: AuthRequest, res) => {
+    return res.json({ stopping: requestReencryptJobStop(), state: getReencryptJobState() });
   });
 
   // Full purge of ALL bucket folders/objects (Cloudflare R2 + local bucket + document index + migration history)

@@ -10,3 +10,6 @@ description: Why files must go to Cloudflare R2 and how local-stored documents a
 **Why:** the user explicitly corrected this (Dec 2026).
 - No PII may reach R2: object keys are HMAC-opaque and no name/folder metadata is sent. Never use SESSION_SECRET or fixed keys for encryption.
 **Why:** LGPD requirement stated by the user.
+- Legacy plaintext `r2-s3://` documents (production had tens of thousands in Dec 2026) are converted by the admin re-encrypt routine on the R2 migration screen, not by re-selecting folders.
+**Why:** re-sending via the browser only fixes folders that are picked again.
+**How to apply:** the old R2 object is deleted only after the new encrypted object is re-read and its SHA-256 matches, and only when no table references the old URI; local `bucket://` files are never deleted.
