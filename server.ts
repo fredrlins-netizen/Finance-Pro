@@ -12981,7 +12981,7 @@ async function startServer() {
   registerCompanyLegalRoutes(app, { broadcast });
   registerDataHubRoutes(app, { broadcast });
   registerMigrationRoutes(app, { broadcast });
-  registerUnitFilesRoutes(app, { broadcast, uploadSingleFile: upload.single('file') });
+  registerUnitFilesRoutes(app, { broadcast });
   registerBackupRoutes(app, broadcast);
   registerTrainingDocsRoutes(app);
   registerSantanderRoutes(app, broadcast);

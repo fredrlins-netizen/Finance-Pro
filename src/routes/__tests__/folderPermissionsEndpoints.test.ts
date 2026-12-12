@@ -16,7 +16,6 @@ import crypto from 'node:crypto';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import express from 'express';
-import multer from 'multer';
 import { and, eq, inArray, sql } from 'drizzle-orm';
 import { db, pool } from '../../db/index.ts';
 import {
@@ -130,11 +129,8 @@ async function insertMigratedUnitDoc(params: {
 before(async () => {
   const app = express();
   app.use(express.json());
-  const upload = multer({ storage: multer.memoryStorage() });
   registerDocumentDownloadRoutes(app);
-  registerUnitFilesRoutes(app, {
-    uploadSingleFile: upload.single('file'),
-  });
+  registerUnitFilesRoutes(app, {});
   registerMigrationRoutes(app, {
     broadcast: () => {},
   });

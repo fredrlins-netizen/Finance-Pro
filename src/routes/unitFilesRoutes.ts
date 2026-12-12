@@ -1,4 +1,8 @@
-import { folderNodeId } from '../services/r2MigrationSecurity.ts';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import multer from 'multer';
+import { folderNodeId, R2_MIGRATION_KEY_VERSION } from '../services/r2MigrationSecurity.ts';
 import {
   canonicalFolderKey,
   isAdmissionFolderPrefix,
@@ -19,7 +23,8 @@ import {
 import { type AuthRequest, getAllowedUnitIds, isUnitPermitted, requireAdmin, requireAuth } from '../middleware/auth.ts';
 import { parsePositiveIntId, sanitizeErrorMessage } from '../utils/validation.ts';
 import {
-  putBucketObject,
+  isChunkEncryptedStorageUri,
+  putBucketObjectFromFile,
   sanitizeFileName,
   validateUploadFile,
 } from '../services/bucketStorage.ts';
@@ -33,9 +38,19 @@ import {
 } from '../services/documentAccessService.ts';
 import { generateIntegrativeCode, inferDocCategoryFromPath } from '../services/integrativeVaultService.ts';
 
+const UNIT_FILE_MAX_BYTES = 100 * 1024 * 1024;
+
+const unitFileUpload = multer({
+  storage: multer.diskStorage({
+    destination: (_req, _file, cb) => cb(null, os.tmpdir()),
+    filename: (_req, _file, cb) => cb(null, `fp-unit-file-${crypto.randomUUID()}`),
+  }),
+  limits: { fileSize: UNIT_FILE_MAX_BYTES },
+});
+
 interface UnitFilesDeps {
   broadcast?: (event: string, payload: unknown) => void;
-  uploadSingleFile: RequestHandler;
+  uploadSingleFile?: RequestHandler;
 }
 
 const VALID_TRISTATES = new Set(['inherit', 'allow', 'deny']);
@@ -710,7 +725,8 @@ export function registerUnitFilesRoutes(app: Express, deps: UnitFilesDeps) {
   // ---------------------------------------------------------------------------
   // 3. UPLOAD DIRETO PARA PASTA DA UNIDADE (Respeitando Permissão Alterar)
   // ---------------------------------------------------------------------------
-  app.post('/api/unit-files/upload', requireAuth, deps.uploadSingleFile, async (req: AuthRequest, res) => {
+  app.post('/api/unit-files/upload', requireAuth, unitFileUpload.single('file'), async (req: AuthRequest, res) => {
+    const tempFilePath = req.file?.path;
     try {
       const unitId = parsePositiveIntId((req.body || {}).unitId) || req.activeUnitId || 1;
       if (!isUnitPermitted(req, unitId)) {
@@ -722,7 +738,7 @@ export function registerUnitFilesRoutes(app: Express, deps: UnitFilesDeps) {
       }
 
       const file = req.file;
-      if (!file) {
+      if (!file || !tempFilePath) {
         return res.status(400).json({ error: 'Nenhum arquivo enviado.' });
       }
 
@@ -750,12 +766,12 @@ export function registerUnitFilesRoutes(app: Express, deps: UnitFilesDeps) {
         });
       }
 
-      const validationErr = validateUploadFile(file.originalname, file.mimetype, file.size);
+      const validationErr = validateUploadFile(file.originalname, file.mimetype, file.size, UNIT_FILE_MAX_BYTES);
       if (validationErr) return res.status(400).json({ error: validationErr });
 
       const safeFileName = sanitizeFileName(file.originalname);
       const bucketFolderPath = `bucketdainvicta/U${unitId}/UNIT/${cleanFolder}`;
-      const stored = await putBucketObject(file.buffer, {
+      const stored = await putBucketObjectFromFile(tempFilePath, {
         folderPath: bucketFolderPath,
         mimeType: file.mimetype,
         originalName: safeFileName,
@@ -782,6 +798,7 @@ export function registerUnitFilesRoutes(app: Express, deps: UnitFilesDeps) {
           sizeBytes: stored.sizeBytes,
           sha256Hash: stored.sha256Hash,
           storageUri: stored.storageUri,
+          encryptionKeyVersion: isChunkEncryptedStorageUri(stored.storageUri) ? R2_MIGRATION_KEY_VERSION : 0,
           uploadedBy: req.authUser!.name,
           unitId,
           relativeSubpath: `${cleanFolder}/${safeFileName}`,
@@ -834,6 +851,10 @@ export function registerUnitFilesRoutes(app: Express, deps: UnitFilesDeps) {
       });
     } catch (error) {
       res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao enviar arquivo da unidade.') });
+    } finally {
+      if (tempFilePath) {
+        await fs.promises.unlink(tempFilePath).catch(() => {});
+      }
     }
   });
 

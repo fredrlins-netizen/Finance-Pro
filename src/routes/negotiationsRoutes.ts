@@ -1,3 +1,6 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
 import type { Express, Response } from 'express';
 import multer from 'multer';
 import { eq, desc, asc, inArray, and, or, isNull } from 'drizzle-orm';
@@ -56,10 +59,12 @@ import {
   type UazapiSendResult,
 } from '../services/uazapi.ts';
 import {
-  putBucketObject,
+  isChunkEncryptedStorageUri,
+  putBucketObjectFromFile,
   sanitizeFileName,
   validateUploadFile,
 } from '../services/bucketStorage.ts';
+import { R2_MIGRATION_KEY_VERSION } from '../services/r2MigrationSecurity.ts';
 
 export interface NegotiationsRoutesDeps {
   broadcast: (event: string, payload: unknown) => void;
@@ -118,9 +123,14 @@ export interface NegotiationsRoutesDeps {
   }) => Promise<unknown>;
 }
 
+const NEGOTIATION_UPLOAD_MAX_BYTES = 25 * 1024 * 1024;
+
 const upload = multer({
-  storage: multer.memoryStorage(),
-  limits: { fileSize: 25 * 1024 * 1024 },
+  storage: multer.diskStorage({
+    destination: (_req, _file, cb) => cb(null, os.tmpdir()),
+    filename: (_req, _file, cb) => cb(null, `fp-neg-att-${crypto.randomUUID()}`),
+  }),
+  limits: { fileSize: NEGOTIATION_UPLOAD_MAX_BYTES },
 });
 
 let seedCompleted = false;
@@ -2336,6 +2346,7 @@ export function registerNegotiationsRoutes(app: Express, deps: NegotiationsRoute
     requireModule('negotiations'),
     upload.single('file'),
     async (req: AuthRequest, res: Response) => {
+      const tempFilePath = req.file?.path;
       try {
         const id = parsePositiveIntId(req.params.id);
         if (!id) return res.status(400).json({ error: 'ID de negociação inválido.' });
@@ -2344,9 +2355,9 @@ export function registerNegotiationsRoutes(app: Express, deps: NegotiationsRoute
         if (!isUnitPermitted(req, neg.unitId)) return res.status(403).json({ error: 'Unidade não autorizada.' });
 
         const file = req.file;
-        if (!file) return res.status(400).json({ error: 'Selecione um arquivo ou áudio para enviar.' });
+        if (!file || !tempFilePath) return res.status(400).json({ error: 'Selecione um arquivo ou áudio para enviar.' });
 
-        const validationErr = validateUploadFile(file.originalname, file.mimetype, file.size);
+        const validationErr = validateUploadFile(file.originalname, file.mimetype, file.size, NEGOTIATION_UPLOAD_MAX_BYTES);
         if (validationErr) return res.status(400).json({ error: validationErr });
 
         const safeFileName = sanitizeFileName(file.originalname);
@@ -2379,13 +2390,17 @@ export function registerNegotiationsRoutes(app: Express, deps: NegotiationsRoute
           ? 'audio'
           : 'document';
 
-        const bucketStored = await putBucketObject(file.buffer, {
+        const bucketStored = await putBucketObjectFromFile(tempFilePath, {
           folderPath: `bucketdainvicta/U${neg.unitId}/NEGOTIATIONS/N${neg.id}`,
           mimeType: file.mimetype,
           originalName: safeFileName,
         });
 
-        const dataUri = `data:${file.mimetype || 'application/octet-stream'};base64,${file.buffer.toString('base64')}`;
+        const fileBuffer = await fs.promises.readFile(tempFilePath);
+        const dataUri =
+          contentType === 'audio' || provider === 'uazapi'
+            ? `data:${file.mimetype || 'application/octet-stream'};base64,${fileBuffer.toString('base64')}`
+            : '';
         let iviTranscript: string | null = null;
         if (contentType === 'audio') {
           const trans = await iviTranscribeAudioNote(dataUri, file.mimetype || 'audio/webm');
@@ -2406,6 +2421,7 @@ export function registerNegotiationsRoutes(app: Express, deps: NegotiationsRoute
               sizeBytes: bucketStored.sizeBytes,
               sha256Hash: bucketStored.sha256Hash,
               storageUri: bucketStored.storageUri,
+              encryptionKeyVersion: isChunkEncryptedStorageUri(bucketStored.storageUri) ? R2_MIGRATION_KEY_VERSION : 0,
               uploadedBy: senderName,
               unitId: neg.unitId || 1,
             })
@@ -2455,7 +2471,7 @@ export function registerNegotiationsRoutes(app: Express, deps: NegotiationsRoute
           );
           delivery = await sendGotalkFile({
             phone: targetPhone,
-            fileBuffer: file.buffer,
+            fileBuffer,
             fileName: safeFileName,
             mimeType: file.mimetype,
             caption: caption || undefined,
@@ -2566,6 +2582,10 @@ export function registerNegotiationsRoutes(app: Express, deps: NegotiationsRoute
       } catch (err) {
         console.error('Error in POST /api/negotiations/:id/whatsapp/send-file:', err);
         res.status(500).json({ error: 'Falha ao enviar arquivo pelo WhatsApp.' });
+      } finally {
+        if (tempFilePath) {
+          await fs.promises.unlink(tempFilePath).catch(() => {});
+        }
       }
     }
   );

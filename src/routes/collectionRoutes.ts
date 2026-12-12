@@ -1,3 +1,6 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
 import type { Express } from 'express';
 import multer from 'multer';
 import { and, asc, desc, eq, inArray, isNull, sql } from 'drizzle-orm';
@@ -51,7 +54,13 @@ import {
   requireModule,
 } from '../middleware/auth.ts';
 import { syncClientLegalAndEscavadorStatus } from '../services/legalSync.ts';
-import { putBucketObject, sanitizeFileName, validateUploadFile } from '../services/bucketStorage.ts';
+import {
+  isChunkEncryptedStorageUri,
+  putBucketObjectFromFile,
+  sanitizeFileName,
+  validateUploadFile,
+} from '../services/bucketStorage.ts';
+import { R2_MIGRATION_KEY_VERSION } from '../services/r2MigrationSecurity.ts';
 import {
   iviAnalyzeCollectionInsights,
   iviBuildCollectionReport,
@@ -65,9 +74,14 @@ import {
 } from '../utils/validation.ts';
 import { phonesMatchBR } from '../services/gotalk.ts';
 
+const RECEIPT_UPLOAD_MAX_BYTES = 100 * 1024 * 1024;
+
 const receiptUpload = multer({
-  storage: multer.memoryStorage(),
-  limits: { fileSize: 25 * 1024 * 1024 },
+  storage: multer.diskStorage({
+    destination: (_req, _file, cb) => cb(null, os.tmpdir()),
+    filename: (_req, _file, cb) => cb(null, `fp-receipt-${crypto.randomUUID()}`),
+  }),
+  limits: { fileSize: RECEIPT_UPLOAD_MAX_BYTES },
 });
 
 const EXCLUDED_PORTFOLIO_STATUSES = new Set([
@@ -1746,6 +1760,7 @@ export function registerCollectionRoutes(
     requireAnyModule('finance', 'collection'),
     receiptUpload.single('file'),
     async (req: AuthRequest, res) => {
+      const tempFilePath = req.file?.path;
       try {
         const titleId = parsePositiveIntId(req.params.id);
         if (!titleId) return res.status(400).json({ error: 'ID de título inválido.' });
@@ -1760,16 +1775,16 @@ export function registerCollectionRoutes(
         }
 
         const file = req.file;
-        if (!file) return res.status(400).json({ error: 'Selecione um arquivo de comprovante.' });
+        if (!file || !tempFilePath) return res.status(400).json({ error: 'Selecione um arquivo de comprovante.' });
 
-        const validationErr = validateUploadFile(file.originalname, file.mimetype, file.size);
+        const validationErr = validateUploadFile(file.originalname, file.mimetype, file.size, RECEIPT_UPLOAD_MAX_BYTES);
         if (validationErr) return res.status(400).json({ error: validationErr });
 
         const safeFileName = sanitizeFileName(file.originalname);
         const targetUnitId = titleRow.unitId || req.activeUnitId || 1;
         const folderPath = `bucketdainvicta/U${targetUnitId}/C${titleRow.clientId}/COMPROVANTES`;
 
-        const stored = await putBucketObject(file.buffer, {
+        const stored = await putBucketObjectFromFile(tempFilePath, {
           folderPath,
           mimeType: file.mimetype,
           originalName: safeFileName,
@@ -1787,6 +1802,7 @@ export function registerCollectionRoutes(
             sizeBytes: stored.sizeBytes,
             sha256Hash: stored.sha256Hash,
             storageUri: stored.storageUri,
+            encryptionKeyVersion: isChunkEncryptedStorageUri(stored.storageUri) ? R2_MIGRATION_KEY_VERSION : 0,
             uploadedBy: req.authUser?.name || 'Coordenação',
             unitId: targetUnitId,
           })
@@ -1838,6 +1854,10 @@ export function registerCollectionRoutes(
       } catch (error) {
         console.error('POST /api/financial-titles/:id/receipt error:', error);
         res.status(500).json({ error: 'Erro ao gravar comprovante no bucket da Invicta.' });
+      } finally {
+        if (tempFilePath) {
+          await fs.promises.unlink(tempFilePath).catch(() => {});
+        }
       }
     }
   );
