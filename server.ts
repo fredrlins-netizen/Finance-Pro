@@ -4883,11 +4883,12 @@ async function startServer() {
       const disposition = !isDangerousActiveMime && req.query.preview === '1' && canPreviewInline(mime) ? 'inline' : 'attachment';
 
       if (isChunkEncrypted) {
-        // Só documentos migrados usam r2-enc-v1://, então permittedDoc está definido aqui.
+        // Documentos migrados e anexos reenviados (WhatsApp, gravações, arquivos de comunicação) usam r2-enc-v1://.
+        const knownSize = permittedDoc ? Number(permittedDoc.sizeBytes) : Number(allowedArchive?.sizeBytes);
         const found = await streamChunkEncryptedObject(req, res, {
           sha256Hash: cleanHash,
           storageUri: storageUri!,
-          expectedSizeBytes: Number(permittedDoc?.sizeBytes) > 0 ? Number(permittedDoc?.sizeBytes) : null,
+          expectedSizeBytes: knownSize > 0 ? knownSize : null,
           headers: {
             'Content-Type': mime,
             'Cache-Control': 'no-store, no-cache, must-revalidate, private',

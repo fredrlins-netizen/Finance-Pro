@@ -6,6 +6,7 @@ import {
   deleteLegacyPlainR2Object,
   getBucketObjectBuffer,
   headR2ObjectSize,
+  sha256FromBucketUri,
   putChunkEncryptedObject,
   R2_CHUNK_ENCRYPTED_SCHEME,
   readLegacyPlainR2Object,
@@ -20,11 +21,12 @@ import {
 } from './r2MigrationSecurity.ts';
 
 /**
- * Reenvio dos documentos antigos que ficaram fora do formato seguro r2-enc-v1://:
+ * Reenvio dos arquivos antigos que ficaram fora do formato seguro r2-enc-v1:// — documentos e também
+ * anexos de outras tabelas (WhatsApp, gravações, arquivos de comunicação, anexos de processos):
  *  - r2-s3://  → enviados ao R2 em texto puro, com chave contendo nome/pasta (legado).
  *  - bucket:// → gravados no disco local do servidor (sem R2 configurado na época).
  *
- * Para cada documento: lê o conteúdo, confere o SHA-256 com o cadastro, cifra por bloco
+ * Para cada objeto: lê o conteúdo, confere o SHA-256 com o cadastro, cifra por bloco
  * (AES-256-GCM, 8 MB), grava numa chave opaca (HMAC), relê e descriptografa para conferir o
  * SHA-256 de novo, atualiza o cadastro e só então apaga o objeto antigo do R2.
  * Arquivos locais (bucket://) NUNCA são apagados.
@@ -32,9 +34,140 @@ import {
 
 export type LegacyScheme = 'r2-s3' | 'bucket';
 
+/**
+ * Tabelas que guardam arquivos com storage_uri próprio. A ordem é a ordem em que o reenvio as percorre
+ * (o estado salvo guarda o índice da fonte, então só acrescente novas fontes no FIM da lista).
+ * Identificadores abaixo são constantes do código (nunca vêm do usuário) e por isso usados em sql.raw.
+ */
+export const LEGACY_SOURCES = [
+  {
+    key: 'document_objects',
+    label: 'Documentos',
+    table: 'document_objects',
+    uriCol: 'storage_uri',
+    shaCol: 'sha256_hash',
+    sizeExpr: 't.size_bytes',
+    /** Documentos sempre têm o tamanho correto no cadastro (inclusive 0 byte). */
+    sizeTrusted: true,
+    join: '',
+    unitExpr: 't.unit_id',
+  },
+  {
+    key: 'communication_archives',
+    label: 'Arquivos de comunicação',
+    table: 'communication_archives',
+    uriCol: 'storage_uri',
+    shaCol: 'sha256_hash',
+    sizeExpr: 't.size_bytes',
+    sizeTrusted: false,
+    join: '',
+    unitExpr: 't.unit_id',
+  },
+  {
+    key: 'company_legal_process_attachments',
+    label: 'Anexos de processos',
+    table: 'company_legal_process_attachments',
+    uriCol: 'storage_uri',
+    shaCol: 'sha256_hash',
+    sizeExpr: 't.size_bytes',
+    sizeTrusted: false,
+    join: 'LEFT JOIN company_legal_processes p ON p.id = t.process_id',
+    unitExpr: 'p.unit_id',
+  },
+  {
+    key: 'whatsapp_messages',
+    label: 'Mídias do WhatsApp',
+    table: 'whatsapp_messages',
+    uriCol: 'media_storage_uri',
+    shaCol: 'media_sha256',
+    sizeExpr: 'NULL::bigint',
+    sizeTrusted: false,
+    join: 'LEFT JOIN whatsapp_threads th ON th.id = t.thread_id',
+    unitExpr: 'th.unit_id',
+  },
+  {
+    key: 'whatsapp_call_logs',
+    label: 'Gravações de chamadas',
+    table: 'whatsapp_call_logs',
+    uriCol: 'recording_storage_uri',
+    shaCol: 'recording_sha256',
+    sizeExpr: 'NULL::bigint',
+    sizeTrusted: false,
+    join: '',
+    unitExpr: 't.unit_id',
+  },
+] as const;
+
+export type LegacySourceKey = (typeof LEGACY_SOURCES)[number]['key'];
+type LegacySourceDef = (typeof LEGACY_SOURCES)[number];
+
+function schemeWhere(src: LegacySourceDef, schemes: LegacyScheme[]) {
+  const col = `t.${src.uriCol}`;
+  const conds = schemes.map((s) => sql`${sql.raw(col)} LIKE ${`${s}://%`}`);
+  return sql`(${sql.join(conds, sql` OR `)})`;
+}
+
+function legacySourceWhere(src: LegacySourceDef, schemes: LegacyScheme[], unitId: number | null) {
+  const base = schemeWhere(src, schemes);
+  return unitId ? sql`${base} AND ${sql.raw(src.unitExpr)} = ${unitId}` : base;
+}
+
+export async function countLegacyObjects(
+  src: LegacySourceDef,
+  schemes: LegacyScheme[],
+  unitId: number | null
+): Promise<number> {
+  const r = await db.execute(sql`
+    SELECT COUNT(*)::bigint AS n FROM ${sql.raw(src.table)} t ${sql.raw(src.join)}
+     WHERE ${legacySourceWhere(src, schemes, unitId)}`);
+  return Number((r.rows[0] as Record<string, unknown>)?.n || 0);
+}
+
+export interface LegacyObjectRow {
+  id: number;
+  sha256Hash: string;
+  storageUri: string;
+  /** null quando a tabela não guarda o tamanho (ou guarda 0 sem garantia). */
+  sizeBytes: number | null;
+}
+
+/** Próxima página de registros legados de uma fonte, em ordem de id, a partir do cursor. */
+export async function listLegacyObjects(
+  src: LegacySourceDef,
+  opts: { schemes: LegacyScheme[]; unitId: number | null; afterId: number; limit: number }
+): Promise<LegacyObjectRow[]> {
+  const r = await db.execute(sql`
+    SELECT t.id AS id, t.${sql.raw(src.shaCol)} AS sha, t.${sql.raw(src.uriCol)} AS uri, ${sql.raw(src.sizeExpr)} AS size
+      FROM ${sql.raw(src.table)} t ${sql.raw(src.join)}
+     WHERE ${legacySourceWhere(src, opts.schemes, opts.unitId)} AND t.id > ${opts.afterId}
+     ORDER BY t.id
+     LIMIT ${opts.limit}`);
+  return (r.rows as Array<Record<string, unknown>>).map((row) => {
+    const uri = String(row.uri || '');
+    const rawSha = String(row.sha || '').toLowerCase();
+    // Registros sem hash: arquivos locais têm o SHA-256 no próprio caminho.
+    const sha = /^[a-f0-9]{64}$/.test(rawSha) ? rawSha : uri.startsWith('bucket://') ? sha256FromBucketUri(uri) || rawSha : rawSha;
+    const size = row.size == null ? null : Number(row.size);
+    return {
+      id: Number(row.id),
+      sha256Hash: sha,
+      storageUri: uri,
+      sizeBytes: size == null || (!src.sizeTrusted && size <= 0) ? null : size,
+    };
+  });
+}
+
+/** storage_uri atual de um registro (para pular os que já foram migrados junto com outro). */
+export async function currentStorageUri(src: LegacySourceDef, id: number): Promise<string | null> {
+  const r = await db.execute(sql`SELECT ${sql.raw(src.uriCol)} AS uri FROM ${sql.raw(src.table)} WHERE id = ${id}`);
+  const row = r.rows[0] as Record<string, unknown> | undefined;
+  return row ? String(row.uri ?? '') : null;
+}
+
 export interface LegacyStorageReportRow {
-  unitId: number;
+  unitId: number | null;
   unitCode: string | null;
+  source: LegacySourceKey;
   scheme: LegacyScheme;
   documents: number;
   bytes: number;
@@ -44,20 +177,25 @@ export async function buildLegacyStorageReport(): Promise<{
   generatedAt: string;
   rows: LegacyStorageReportRow[];
   totals: Record<LegacyScheme, { documents: number; bytes: number }>;
+  bySource: Record<LegacySourceKey, { label: string; documents: number; bytes: number }>;
   migrationItemsWithLegacyUri: number;
 }> {
+  const parts = LEGACY_SOURCES.map((src) => sql`
+    SELECT ${src.key}::text AS source, ${sql.raw(src.unitExpr)} AS unit_id,
+           CASE WHEN t.${sql.raw(src.uriCol)} LIKE 'r2-s3://%' THEN 'r2-s3' ELSE 'bucket' END AS scheme,
+           COUNT(*)::bigint AS documents, COALESCE(SUM(${sql.raw(src.sizeExpr)}), 0)::bigint AS bytes
+      FROM ${sql.raw(src.table)} t ${sql.raw(src.join)}
+     WHERE ${schemeWhere(src, ['r2-s3', 'bucket'])}
+     GROUP BY 1, 2, 3`);
   const result = await db.execute(sql`
-    SELECT d.unit_id AS unit_id, u.code AS unit_code,
-           CASE WHEN d.storage_uri LIKE 'r2-s3://%' THEN 'r2-s3' ELSE 'bucket' END AS scheme,
-           COUNT(*)::bigint AS documents, COALESCE(SUM(d.size_bytes), 0)::bigint AS bytes
-      FROM document_objects d
-      LEFT JOIN units u ON u.id = d.unit_id
-     WHERE d.storage_uri LIKE 'r2-s3://%' OR d.storage_uri LIKE 'bucket://%'
-     GROUP BY d.unit_id, u.code, 3
-     ORDER BY d.unit_id, 3`);
+    SELECT x.source, x.unit_id, u.code AS unit_code, x.scheme, x.documents, x.bytes
+      FROM (${sql.join(parts, sql` UNION ALL `)}) x
+      LEFT JOIN units u ON u.id = x.unit_id
+     ORDER BY x.unit_id NULLS LAST, x.source, x.scheme`);
   const rows: LegacyStorageReportRow[] = (result.rows as Array<Record<string, unknown>>).map((r) => ({
-    unitId: Number(r.unit_id),
+    unitId: r.unit_id == null ? null : Number(r.unit_id),
     unitCode: r.unit_code == null ? null : String(r.unit_code),
+    source: String(r.source) as LegacySourceKey,
     scheme: String(r.scheme) as LegacyScheme,
     documents: Number(r.documents),
     bytes: Number(r.bytes),
@@ -66,15 +204,20 @@ export async function buildLegacyStorageReport(): Promise<{
     'r2-s3': { documents: 0, bytes: 0 },
     bucket: { documents: 0, bytes: 0 },
   };
+  const bySource = Object.fromEntries(
+    LEGACY_SOURCES.map((s) => [s.key, { label: s.label, documents: 0, bytes: 0 }])
+  ) as Record<LegacySourceKey, { label: string; documents: number; bytes: number }>;
   for (const r of rows) {
     totals[r.scheme].documents += r.documents;
     totals[r.scheme].bytes += r.bytes;
+    bySource[r.source].documents += r.documents;
+    bySource[r.source].bytes += r.bytes;
   }
   const [items] = await db
     .select({ n: sql<number>`count(*)::int` })
     .from(vaultMigrationItems)
     .where(or(like(vaultMigrationItems.storageUri, 'r2-s3://%'), like(vaultMigrationItems.storageUri, 'bucket://%')));
-  return { generatedAt: new Date().toISOString(), rows, totals, migrationItemsWithLegacyUri: Number(items?.n || 0) };
+  return { generatedAt: new Date().toISOString(), rows, totals, bySource, migrationItemsWithLegacyUri: Number(items?.n || 0) };
 }
 
 /** Cifra o conteúdo inteiro no mesmo layout do envio por bloco do navegador (8 MB + tag GCM). */
@@ -98,20 +241,61 @@ async function countRemainingReferences(oldUri: string): Promise<number> {
          + (SELECT COUNT(*) FROM communication_archives WHERE storage_uri = ${oldUri})
          + (SELECT COUNT(*) FROM company_legal_process_attachments WHERE storage_uri = ${oldUri})
          + (SELECT COUNT(*) FROM whatsapp_messages WHERE media_storage_uri = ${oldUri})
-         + (SELECT COUNT(*) FROM whatsapp_call_logs WHERE recording_storage_uri = ${oldUri}) AS n`);
+         + (SELECT COUNT(*) FROM whatsapp_call_logs WHERE recording_storage_uri = ${oldUri})
+         -- Também guardam o endereço do arquivo (não são convertidos aqui, mas impedem apagar o antigo).
+         + (SELECT COUNT(*) FROM coordinator_task_attachments WHERE external_url = ${oldUri})
+         + (SELECT COUNT(*) FROM collection_notes
+             WHERE attachments_json @> ${JSON.stringify([{ storageUri: oldUri }])}::jsonb) AS n`);
   return Number((r.rows[0] as Record<string, unknown>)?.n || 0);
 }
 
 export type ReencryptOutcome =
-  | { status: 'migrated'; docsUpdated: number; oldObjectDeleted: boolean; oldObjectKept?: string }
+  | { status: 'migrated'; recordsUpdated: number; bytes: number; oldObjectDeleted: boolean; oldObjectKept?: string }
   | { status: 'failed'; error: string };
 
-export async function reencryptLegacyDocument(
+/**
+ * Aponta para o objeto novo todos os registros (de qualquer tabela) que usavam o objeto antigo.
+ * Registros sem hash recebem o hash conferido; registros com hash diferente ficam como estão
+ * (e, por ainda referenciarem o objeto antigo, impedem que ele seja apagado).
+ */
+async function repointReferences(oldUri: string, newUri: string, sha: string): Promise<number> {
+  return db.transaction(async (tx) => {
+    let total = 0;
+    const docs = await tx
+      .update(documentObjects)
+      .set({ storageUri: newUri, encryptionKeyVersion: R2_MIGRATION_KEY_VERSION, lastSyncedAt: new Date() })
+      .where(and(eq(documentObjects.storageUri, oldUri), sql`lower(${documentObjects.sha256Hash}) = ${sha}`))
+      .returning({ id: documentObjects.id });
+    total += docs.length;
+    await tx
+      .update(vaultMigrationItems)
+      .set({ storageUri: newUri, encryptionKeyVersion: R2_MIGRATION_KEY_VERSION, updatedAt: new Date() })
+      .where(eq(vaultMigrationItems.storageUri, oldUri));
+    for (const src of LEGACY_SOURCES) {
+      if (src.key === 'document_objects') continue;
+      const r = await tx.execute(sql`
+        UPDATE ${sql.raw(src.table)}
+           SET ${sql.raw(src.uriCol)} = ${newUri},
+               ${sql.raw(src.shaCol)} = ${sha}
+         WHERE ${sql.raw(src.uriCol)} = ${oldUri}
+           AND (${sql.raw(src.shaCol)} IS NULL OR ${sql.raw(src.shaCol)} = '' OR lower(${sql.raw(src.shaCol)}) = ${sha})
+        RETURNING id`);
+      total += r.rows.length;
+    }
+    return total;
+  });
+}
+
+/**
+ * Converte um objeto legado (r2-s3:// ou bucket://) para r2-enc-v1://, seja qual for a tabela
+ * de onde ele veio. `sizeBytes` null = tamanho desconhecido no cadastro (só o SHA-256 é conferido).
+ */
+export async function reencryptLegacyObject(
   cfg: CloudflareR2Config,
-  doc: { id: number; sha256Hash: string; storageUri: string; sizeBytes: number }
+  obj: { sha256Hash: string; storageUri: string; sizeBytes: number | null }
 ): Promise<ReencryptOutcome> {
-  const oldUri = doc.storageUri;
-  const expectedSha = String(doc.sha256Hash || '').toLowerCase();
+  const oldUri = obj.storageUri;
+  const expectedSha = String(obj.sha256Hash || '').toLowerCase();
   if (!/^[a-f0-9]{64}$/.test(expectedSha)) return { status: 'failed', error: 'SHA-256 do cadastro inválido.' };
   const isPlainR2 = oldUri.startsWith('r2-s3://');
   const isLocal = oldUri.startsWith('bucket://');
@@ -128,7 +312,7 @@ export async function reencryptLegacyDocument(
   // 2. Confere o SHA-256 do conteúdo com o cadastro antes de qualquer gravação.
   const actualSha = crypto.createHash('sha256').update(plain).digest('hex');
   if (actualSha !== expectedSha) return { status: 'failed', error: 'SHA-256 do conteúdo diverge do cadastro; nada foi alterado.' };
-  if (Number(doc.sizeBytes) !== plain.length) {
+  if (obj.sizeBytes != null && Number(obj.sizeBytes) !== plain.length) {
     return { status: 'failed', error: 'Tamanho do conteúdo diverge do cadastro; nada foi alterado.' };
   }
 
@@ -147,34 +331,22 @@ export async function reencryptLegacyDocument(
     return { status: 'failed', error: 'Conferência do objeto criptografado falhou; cadastro mantido.' };
   }
 
-  // 5. Atualiza o cadastro (todos os registros que apontavam para o mesmo objeto antigo).
-  const docsUpdated = await db.transaction(async (tx) => {
-    const upd = await tx
-      .update(documentObjects)
-      .set({ storageUri: newUri, encryptionKeyVersion: R2_MIGRATION_KEY_VERSION, lastSyncedAt: new Date() })
-      .where(and(eq(documentObjects.storageUri, oldUri), eq(documentObjects.sha256Hash, doc.sha256Hash)))
-      .returning({ id: documentObjects.id });
-    await tx
-      .update(vaultMigrationItems)
-      .set({ storageUri: newUri, encryptionKeyVersion: R2_MIGRATION_KEY_VERSION, updatedAt: new Date() })
-      .where(eq(vaultMigrationItems.storageUri, oldUri));
-    return upd.length;
-  });
+  // 5. Atualiza o cadastro em todas as tabelas que apontavam para o mesmo objeto antigo.
+  const recordsUpdated = await repointReferences(oldUri, newUri, expectedSha);
 
   // 6. Apaga o objeto antigo do R2 só depois da conferência e só se nada mais apontar para ele.
   //    Arquivos locais (bucket://) nunca são apagados.
-  if (!isPlainR2) return { status: 'migrated', docsUpdated, oldObjectDeleted: false };
+  if (!isPlainR2) return { status: 'migrated', recordsUpdated, bytes: plain.length, oldObjectDeleted: false };
   const remaining = await countRemainingReferences(oldUri);
   if (remaining > 0) {
-    return { status: 'migrated', docsUpdated, oldObjectDeleted: false, oldObjectKept: `${remaining} referência(s) ainda usam o objeto antigo.` };
+    return { status: 'migrated', recordsUpdated, bytes: plain.length, oldObjectDeleted: false, oldObjectKept: `${remaining} referência(s) ainda usam o objeto antigo.` };
   }
   try {
     await deleteLegacyPlainR2Object(cfg, oldUri, expectedSha);
   } catch (err) {
     // O cadastro já aponta para o objeto criptografado; só a limpeza do antigo falhou.
     const msg = err instanceof Error ? err.message : String(err);
-    return { status: 'migrated', docsUpdated, oldObjectDeleted: false, oldObjectKept: `Objeto antigo não apagado: ${msg}` };
+    return { status: 'migrated', recordsUpdated, bytes: plain.length, oldObjectDeleted: false, oldObjectKept: `Objeto antigo não apagado: ${msg}` };
   }
-  return { status: 'migrated', docsUpdated, oldObjectDeleted: true };
+  return { status: 'migrated', recordsUpdated, bytes: plain.length, oldObjectDeleted: true };
 }
-

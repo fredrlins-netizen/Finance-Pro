@@ -1,17 +1,28 @@
 import crypto from 'node:crypto';
 import os from 'node:os';
-import { and, asc, eq, gt, like, or, sql } from 'drizzle-orm';
+import { sql } from 'drizzle-orm';
 import { db } from '../db/index.ts';
-import { auditLogs, documentObjects } from '../db/schema.ts';
+import { auditLogs } from '../db/schema.ts';
 import { getActiveR2ConfigForMigration, type CloudflareR2Config } from './bucketStorage.ts';
 import { deriveR2MigrationFileKey } from './r2MigrationSecurity.ts';
-import { reencryptLegacyDocument, type LegacyScheme, type ReencryptOutcome } from './r2LegacyReencrypt.ts';
+import {
+  countLegacyObjects,
+  currentStorageUri,
+  LEGACY_SOURCES,
+  listLegacyObjects,
+  reencryptLegacyObject,
+  type LegacyScheme,
+  type LegacySourceKey,
+  type ReencryptOutcome,
+} from './r2LegacyReencrypt.ts';
 
 /**
  * Execução em segundo plano do reenvio criptografado, com estado persistido no banco
  * (system_settings, chave `r2_legacy_reencrypt_job`).
  *
- *  - Progresso, parâmetros e posição (cursor por id) ficam salvos no banco a cada poucos segundos.
+ *  - Percorre as fontes de LEGACY_SOURCES em ordem (documentos, arquivos de comunicação, anexos de
+ *    processos, mídias e gravações do WhatsApp); a posição é (fonte atual, cursor por id nessa fonte).
+ *  - Progresso, parâmetros e posição ficam salvos no banco a cada poucos segundos.
  *  - Só uma instância processa por vez: quem processa mantém uma "concessão" (ownerId + heartbeatAt).
  *    Outra instância só assume quando o heartbeat fica velho (instância desligada/travada).
  *  - Ao subir o servidor (e periodicamente), um vigia retoma sozinho um reenvio que estava
@@ -33,7 +44,9 @@ interface PersistedJob {
   schemes: LegacyScheme[];
   limit: number | null;
   concurrency: number;
-  /** Todos os documentos com id <= cursor já foram tratados (migrados, falharam ou pulados). */
+  /** Índice em LEGACY_SOURCES da fonte em andamento; as anteriores já foram percorridas. */
+  sourceIndex: number;
+  /** Todos os registros da fonte atual com id <= cursor já foram tratados (migrados, falharam ou pulados). */
   cursor: number;
   total: number;
   processed: number;
@@ -42,7 +55,7 @@ interface PersistedJob {
   oldObjectsDeleted: number;
   oldObjectsKept: number;
   bytes: number;
-  recentErrors: Array<{ documentId: number; error: string; at: string }>;
+  recentErrors: ReencryptJobError[];
   lastError: string | null;
   ownerId: string | null;
   /** Epoch em ms segundo o relógio do banco. */
@@ -51,6 +64,15 @@ interface PersistedJob {
   lastResumedAt: string | null;
   /** Quedas seguidas por erro inesperado sem avanço; ao atingir o limite o reenvio para com status "error". */
   crashCount: number;
+}
+
+export interface ReencryptJobError {
+  /** Id do registro na tabela de origem (mantém o nome antigo por compatibilidade). */
+  documentId: number;
+  /** Tabela de origem; ausente em erros gravados antes de existirem outras fontes (= document_objects). */
+  source?: LegacySourceKey;
+  error: string;
+  at: string;
 }
 
 export interface ReencryptJobState {
@@ -72,7 +94,7 @@ export interface ReencryptJobState {
   oldObjectsDeleted: number;
   oldObjectsKept: number;
   bytes: number;
-  recentErrors: Array<{ documentId: number; error: string; at: string }>;
+  recentErrors: ReencryptJobError[];
   lastError: string | null;
   resumeCount: number;
   lastResumedAt: string | null;
@@ -102,6 +124,7 @@ function emptyJob(): PersistedJob {
     schemes: [],
     limit: null,
     concurrency: 4,
+    sourceIndex: 0,
     cursor: 0,
     total: 0,
     processed: 0,
@@ -255,12 +278,6 @@ export async function requestReencryptJobStop(): Promise<boolean> {
   return stopping;
 }
 
-function legacyFilter(schemes: LegacyScheme[], unitId: number | null) {
-  const schemeConds = schemes.map((s) => like(documentObjects.storageUri, `${s}://%`));
-  const schemeWhere = schemeConds.length === 1 ? schemeConds[0] : or(...schemeConds);
-  return unitId ? and(schemeWhere, eq(documentObjects.unitId, unitId)) : schemeWhere;
-}
-
 async function loadActiveConfigOrThrow(): Promise<CloudflareR2Config> {
   // Valida formato da chave mestra (32 bytes Base64) antes de começar, para não falhar documento a documento.
   deriveR2MigrationFileKey('0'.repeat(64));
@@ -286,11 +303,8 @@ export async function startReencryptJob(options: {
     const limit = options.limit && options.limit > 0 ? Math.floor(options.limit) : null;
     const concurrency = Math.min(8, Math.max(1, Math.floor(options.concurrency || 4)));
 
-    const [countRow] = await db
-      .select({ n: sql<number>`count(*)::int` })
-      .from(documentObjects)
-      .where(legacyFilter(schemes, unitId));
-    const count = Number(countRow?.n || 0);
+    let count = 0;
+    for (const src of LEGACY_SOURCES) count += await countLegacyObjects(src, schemes, unitId);
 
     // Grava o novo reenvio já com esta instância como dona; recusa se outro estiver em andamento
     // (mesmo que aguardando retomada — nesse caso o usuário deve interrompê-lo antes).
@@ -352,7 +366,8 @@ export async function resumeReencryptJobIfOrphaned(): Promise<boolean> {
       console.warn('[r2-reencrypt] retomada automática cancelada:', msg);
       return false;
     }
-    console.log(`[r2-reencrypt] retomando reenvio (${job.processed}/${job.total}) a partir do documento #${job.cursor}`);
+    const srcKey = LEGACY_SOURCES[job.sourceIndex]?.key || 'fim';
+    console.log(`[r2-reencrypt] retomando reenvio (${job.processed}/${job.total}) em ${srcKey} a partir do id #${job.cursor}`);
     launchRun(cfg, job);
     handedOff = true;
     return true;
@@ -465,6 +480,9 @@ async function finish(run: LocalRun, err: unknown) {
     }
     const next: PersistedJob = {
       ...snapshot,
+      // Concluído: registros que compartilhavam um objeto já migrado não aparecem mais na lista,
+      // então o total contado no início pode ficar acima do processado; ajusta para a barra fechar.
+      total: stopRequested ? snapshot.total : snapshot.processed,
       stopRequested,
       lastError: errMsg || snapshot.lastError,
       status: stopRequested ? 'stopped' : 'finished',
@@ -502,31 +520,33 @@ async function finish(run: LocalRun, err: unknown) {
   });
 }
 
-function pushError(job: PersistedJob, documentId: number, error: string) {
-  job.recentErrors.unshift({ documentId, error, at: new Date().toISOString() });
+function pushError(job: PersistedJob, source: LegacySourceKey, documentId: number, error: string) {
+  job.recentErrors.unshift({ documentId, source, error, at: new Date().toISOString() });
   if (job.recentErrors.length > MAX_RECENT_ERRORS) job.recentErrors.length = MAX_RECENT_ERRORS;
 }
 
 async function runJob(cfg: CloudflareR2Config, run: LocalRun) {
   const job = run.job;
   const pageSize = 200;
-  while (!run.stop && (!job.limit || job.processed < job.limit)) {
+  while (!run.stop && (!job.limit || job.processed < job.limit) && job.sourceIndex < LEGACY_SOURCES.length) {
+    const src = LEGACY_SOURCES[job.sourceIndex];
     const remaining = job.limit ? job.limit - job.processed : pageSize;
-    const page = await db
-      .select({
-        id: documentObjects.id,
-        sha256Hash: documentObjects.sha256Hash,
-        storageUri: documentObjects.storageUri,
-        sizeBytes: documentObjects.sizeBytes,
-      })
-      .from(documentObjects)
-      .where(and(legacyFilter(job.schemes, job.unitId), gt(documentObjects.id, job.cursor)))
-      .orderBy(asc(documentObjects.id))
-      .limit(Math.min(pageSize, remaining));
-    if (!page.length) break;
+    const page = await listLegacyObjects(src, {
+      schemes: job.schemes,
+      unitId: job.unitId,
+      afterId: job.cursor,
+      limit: Math.min(pageSize, remaining),
+    });
+    if (!page.length) {
+      // Fonte esgotada: passa para a próxima tabela e grava a nova posição.
+      job.sourceIndex++;
+      job.cursor = 0;
+      await flush(run);
+      continue;
+    }
 
-    // O cursor salvo só avança até o último documento cujo anterior também terminou, para que a
-    // retomada nunca pule um documento que estava em andamento quando a instância caiu.
+    // O cursor salvo só avança até o último registro cujo anterior também terminou, para que a
+    // retomada nunca pule um registro que estava em andamento quando a instância caiu.
     const done = new Array<boolean>(page.length).fill(false);
     let prefix = 0;
     const markDone = (idx: number) => {
@@ -538,7 +558,7 @@ async function runJob(cfg: CloudflareR2Config, run: LocalRun) {
     };
 
     // Um único worker por objeto antigo: registros que compartilham o mesmo storage_uri
-    // são migrados juntos (UPDATE por storage_uri), então os demais só são contados.
+    // são migrados juntos (UPDATE por storage_uri em todas as tabelas), então os demais só são contados.
     const seenUris = new Set<string>();
     const unique: number[] = [];
     page.forEach((d, idx) => {
@@ -554,38 +574,34 @@ async function runJob(cfg: CloudflareR2Config, run: LocalRun) {
     const worker = async () => {
       while (!run.stop && next < unique.length) {
         const idx = unique[next++];
-        const doc = page[idx];
+        const obj = page[idx];
         let outcome: ReencryptOutcome;
         try {
-          // Outro registro com o mesmo objeto pode já ter sido migrado nesta página.
-          const [fresh] = await db
-            .select({ storageUri: documentObjects.storageUri })
-            .from(documentObjects)
-            .where(eq(documentObjects.id, doc.id))
-            .limit(1);
-          if (!fresh || fresh.storageUri !== doc.storageUri) {
+          // Outro registro com o mesmo objeto pode já ter sido migrado (nesta página ou em outra tabela).
+          const fresh = await currentStorageUri(src, obj.id);
+          if (fresh !== obj.storageUri) {
             job.processed++;
             markDone(idx);
             continue;
           }
-          outcome = await reencryptLegacyDocument(cfg, { ...doc, sizeBytes: Number(doc.sizeBytes) });
+          outcome = await reencryptLegacyObject(cfg, obj);
         } catch (err) {
           outcome = { status: 'failed', error: err instanceof Error ? err.message : String(err) };
         }
         job.processed++;
         if (outcome.status === 'migrated') {
-          job.migrated += outcome.docsUpdated;
-          job.bytes += Number(doc.sizeBytes) || 0;
+          job.migrated += outcome.recordsUpdated;
+          job.bytes += outcome.bytes;
           job.crashCount = 0;
           if (outcome.oldObjectDeleted) job.oldObjectsDeleted++;
           if (outcome.oldObjectKept) {
             job.oldObjectsKept++;
-            pushError(job, doc.id, `Migrado; ${outcome.oldObjectKept}`);
+            pushError(job, src.key, obj.id, `Migrado; ${outcome.oldObjectKept}`);
           }
         } else {
           job.failed++;
           job.lastError = outcome.error;
-          pushError(job, doc.id, outcome.error);
+          pushError(job, src.key, obj.id, outcome.error);
         }
         markDone(idx);
       }

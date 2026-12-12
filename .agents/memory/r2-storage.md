@@ -21,3 +21,6 @@ description: Why files must go to Cloudflare R2 and how local-stored documents a
 - The legacy re-encrypt job state lives in the DB (system_settings row) with a heartbeat lease; any instance resumes it automatically once the owner's heartbeat goes stale (~90 s). Frequent state writes must set `app.audit_skip='1'` in the same transaction, because every table has an auto-audit trigger.
 **Why:** production is Autoscale (instances can die mid-run) and heartbeat writes would otherwise flood audit_logs.
 **How to apply:** regression tests: `npm run test:reencrypt-lease` (uses the dev DB with a temporary key).
+- The re-encrypt routine covers every table with its own file URI (documents plus WhatsApp media, call recordings, communication archives, legal-process attachments), walking them in a fixed order saved in the job state; new sources must be appended at the END of that list.
+**Why:** the persisted resume position is (source index, id cursor); reordering would make a resumed job skip or redo a table.
+**How to apply:** records sharing one old object are all repointed together (rows without a hash get the verified hash; rows with a different hash are left and keep the old object alive). In Dec 2026 production had no legacy rows in those extra tables. Regression tests: `npm run test:reencrypt-sources` (dev DB + mock R2).

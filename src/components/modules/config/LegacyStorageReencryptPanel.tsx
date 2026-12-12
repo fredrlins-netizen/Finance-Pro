@@ -2,9 +2,17 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { Loader2, RefreshCw, ShieldAlert, ShieldCheck, Square } from 'lucide-react';
 import { apiFetch } from '../../../lib/api.ts';
 
+type SourceKey =
+  | 'document_objects'
+  | 'communication_archives'
+  | 'company_legal_process_attachments'
+  | 'whatsapp_messages'
+  | 'whatsapp_call_logs';
+
 interface ReportRow {
-  unitId: number;
+  unitId: number | null;
   unitCode: string | null;
+  source: SourceKey;
   scheme: 'r2-s3' | 'bucket';
   documents: number;
   bytes: number;
@@ -14,6 +22,7 @@ interface Report {
   generatedAt: string;
   rows: ReportRow[];
   totals: Record<'r2-s3' | 'bucket', { documents: number; bytes: number }>;
+  bySource: Record<SourceKey, { label: string; documents: number; bytes: number }>;
   migrationItemsWithLegacyUri: number;
 }
 
@@ -35,7 +44,7 @@ interface JobState {
   oldObjectsDeleted: number;
   oldObjectsKept: number;
   bytes: number;
-  recentErrors: Array<{ documentId: number; error: string; at: string }>;
+  recentErrors: Array<{ documentId: number; source?: SourceKey; error: string; at: string }>;
   lastError: string | null;
 }
 
@@ -46,13 +55,22 @@ function formatBytes(n: number): string {
   return `${(n / 1024 ** i).toFixed(i ? 1 : 0)} ${units[i]}`;
 }
 
+const SOURCE_LABEL: Record<SourceKey, string> = {
+  document_objects: 'Documento',
+  communication_archives: 'Arquivo de comunicação',
+  company_legal_process_attachments: 'Anexo de processo',
+  whatsapp_messages: 'Mídia do WhatsApp',
+  whatsapp_call_logs: 'Gravação de chamada',
+};
+
 const SCHEME_LABEL: Record<ReportRow['scheme'], string> = {
   'r2-s3': 'R2 sem criptografia',
   bucket: 'Disco local do servidor',
 };
 
 /**
- * Relatório e reenvio criptografado dos documentos antigos (r2-s3:// e bucket://).
+ * Relatório e reenvio criptografado dos arquivos antigos (r2-s3:// e bucket://): documentos e também
+ * anexos de WhatsApp, gravações de chamadas, arquivos de comunicação e anexos de processos.
  * O objeto antigo do R2 só é apagado depois de conferir o SHA-256; arquivos locais nunca são apagados.
  */
 export default function LegacyStorageReencryptPanel() {
@@ -130,7 +148,9 @@ export default function LegacyStorageReencryptPanel() {
     }
   };
 
-  const unitIds = Array.from(new Set((report?.rows || []).map((r) => r.unitId)));
+  const unitIds = Array.from(
+    new Set((report?.rows || []).map((r) => r.unitId).filter((id): id is number => id != null))
+  );
   const pending = (report?.totals['r2-s3'].documents || 0) + (report?.totals.bucket.documents || 0);
   const pct = job && job.total ? Math.min(100, Math.round((job.processed / job.total) * 100)) : 0;
 
@@ -143,7 +163,7 @@ export default function LegacyStorageReencryptPanel() {
           ) : (
             <ShieldCheck className="w-4 h-4 text-emerald-700 dark:text-emerald-300" />
           )}
-          Documentos antigos sem criptografia por bloco
+          Documentos e anexos antigos sem criptografia por bloco
         </h3>
         <button
           type="button"
@@ -158,7 +178,7 @@ export default function LegacyStorageReencryptPanel() {
 
       {report && report.rows.length === 0 && (
         <p className="text-[11px] text-emerald-700 dark:text-emerald-300">
-          Todos os documentos já estão no formato criptografado por bloco.
+          Todos os documentos e anexos já estão no formato criptografado por bloco.
         </p>
       )}
 
@@ -167,18 +187,22 @@ export default function LegacyStorageReencryptPanel() {
           <thead>
             <tr className="text-left text-slate-500 dark:text-slate-400">
               <th className="py-1 font-semibold">Unidade</th>
+              <th className="py-1 font-semibold">Tipo</th>
               <th className="py-1 font-semibold">Onde está</th>
-              <th className="py-1 font-semibold text-right">Documentos</th>
+              <th className="py-1 font-semibold text-right">Arquivos</th>
               <th className="py-1 font-semibold text-right">Tamanho</th>
             </tr>
           </thead>
           <tbody className="tabular-nums text-slate-800 dark:text-slate-200">
             {report.rows.map((r) => (
-              <tr key={`${r.unitId}-${r.scheme}`} className="border-t border-slate-100 dark:border-slate-800">
-                <td className="py-1">{r.unitCode || `U${r.unitId}`}</td>
+              <tr key={`${r.unitId}-${r.source}-${r.scheme}`} className="border-t border-slate-100 dark:border-slate-800">
+                <td className="py-1">{r.unitId == null ? 'Sem unidade' : r.unitCode || `U${r.unitId}`}</td>
+                <td className="py-1">{SOURCE_LABEL[r.source] || r.source}</td>
                 <td className="py-1">{SCHEME_LABEL[r.scheme]}</td>
                 <td className="py-1 text-right">{r.documents.toLocaleString('pt-BR')}</td>
-                <td className="py-1 text-right">{formatBytes(r.bytes)}</td>
+                <td className="py-1 text-right">
+                  {r.bytes || r.source === 'document_objects' ? formatBytes(r.bytes) : '—'}
+                </td>
               </tr>
             ))}
           </tbody>
@@ -226,8 +250,8 @@ export default function LegacyStorageReencryptPanel() {
           {job.recentErrors.length > 0 && (
             <ul className="max-h-28 overflow-auto text-[10px] text-red-700 dark:text-red-300">
               {job.recentErrors.slice(0, 10).map((e) => (
-                <li key={`${e.documentId}-${e.at}`}>
-                  Documento #{e.documentId}: {e.error}
+                <li key={`${e.source || 'document_objects'}-${e.documentId}-${e.at}`}>
+                  {SOURCE_LABEL[e.source || 'document_objects']} #{e.documentId}: {e.error}
                 </li>
               ))}
             </ul>
@@ -301,7 +325,8 @@ export default function LegacyStorageReencryptPanel() {
       <p className="text-[10px] text-slate-500 dark:text-slate-400">
         O objeto antigo no R2 só é apagado depois que o arquivo criptografado é relido e o SHA-256 confere. Arquivos do
         disco local nunca são apagados. O progresso fica salvo no banco: se o servidor reiniciar, o reenvio continua
-        sozinho de onde parou. Pode ser interrompido e iniciado de novo: só os documentos ainda pendentes são processados.
+        sozinho de onde parou. Pode ser interrompido e iniciado de novo: só os arquivos ainda pendentes são processados.
+        Anexos de WhatsApp, gravações de chamadas, arquivos de comunicação e anexos de processos entram no mesmo reenvio.
       </p>
 
       {error && (
