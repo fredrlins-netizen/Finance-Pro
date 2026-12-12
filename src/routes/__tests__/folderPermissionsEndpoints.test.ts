@@ -1150,3 +1150,85 @@ test('POST /api/unit-files/upload retorna 403 quando a pasta nega edição e nã
     'pasta com canEdit=allow deve passar pela checagem de permissão e cair na validação de extensão (400)'
   );
 });
+
+test('GET /api/unit-files/list avalia folderPermissions como clientDocs ao filtrar diretamente por folderPrefix ADM-{id} sem nodePath', async () => {
+  const { admRow } = await createTestClientAndAdmission('ListAdmPrefix');
+
+  const denyPrefix = `ADM-${admRow.id}/Restrito`;
+  const allowPrefix = `ADM-${admRow.id}/Editavel`;
+
+  const saveDeny = await apiFetch('/api/config/folder-permissions/save', adminToken, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      unitId: testUnitId,
+      scope: 'client',
+      folderPrefix: denyPrefix,
+      targetType: 'group',
+      targetId: testGroupId,
+      canView: 'deny',
+      canPrint: 'deny',
+      canDownload: 'deny',
+      canEdit: 'deny',
+      canDelete: 'deny',
+    }),
+  });
+  assert.equal(saveDeny.status, 200);
+
+  const saveAllow = await apiFetch('/api/config/folder-permissions/save', adminToken, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      unitId: testUnitId,
+      scope: 'client',
+      folderPrefix: allowPrefix,
+      targetType: 'group',
+      targetId: testGroupId,
+      canView: 'allow',
+      canPrint: 'allow',
+      canDownload: 'allow',
+      canEdit: 'allow',
+      canDelete: 'allow',
+    }),
+  });
+  assert.equal(saveAllow.status, 200);
+
+  // Filtro direto por folderPrefix ADM-{id}/Restrito sem nodePath deve aplicar regra scope=client (deny).
+  const resDeny = await apiFetch(
+    `/api/unit-files/list?unitId=${testUnitId}&folderPrefix=${encodeURIComponent(denyPrefix)}`,
+    nonAdminToken
+  );
+  assert.equal(resDeny.status, 200);
+  const bodyDeny = (await resDeny.json()) as {
+    folderPermissions: { view: boolean; print: boolean; download: boolean; edit: boolean; delete: boolean };
+  };
+  assert.equal(bodyDeny.folderPermissions.view, false);
+  assert.equal(bodyDeny.folderPermissions.download, false);
+  assert.equal(bodyDeny.folderPermissions.edit, false);
+
+  // Filtro direto por folderPrefix ADM-{id}/Editavel sem nodePath deve aplicar regra scope=client (allow em edit/delete).
+  const resAllow = await apiFetch(
+    `/api/unit-files/list?unitId=${testUnitId}&folderPrefix=${encodeURIComponent(allowPrefix)}`,
+    nonAdminToken
+  );
+  assert.equal(resAllow.status, 200);
+  const bodyAllow = (await resAllow.json()) as {
+    folderPermissions: { view: boolean; print: boolean; download: boolean; edit: boolean; delete: boolean };
+  };
+  assert.equal(bodyAllow.folderPermissions.view, true);
+  assert.equal(bodyAllow.folderPermissions.download, true);
+  assert.equal(bodyAllow.folderPermissions.edit, true);
+  assert.equal(bodyAllow.folderPermissions.delete, true);
+
+  // Controle: pasta comum da unidade sem nodePath continua avaliando como unitFiles.
+  const resUnit = await apiFetch(
+    `/api/unit-files/list?unitId=${testUnitId}&folderPrefix=${encodeURIComponent('ADMINISTRAÇÃO/FINANCEIRO')}`,
+    nonAdminToken
+  );
+  assert.equal(resUnit.status, 200);
+  const bodyUnit = (await resUnit.json()) as {
+    folderPermissions: { view: boolean; edit: boolean };
+  };
+  assert.equal(bodyUnit.folderPermissions.view, true);
+  assert.equal(bodyUnit.folderPermissions.edit, false);
+});

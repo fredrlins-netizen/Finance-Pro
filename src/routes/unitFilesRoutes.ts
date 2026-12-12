@@ -605,7 +605,7 @@ export function registerUnitFilesRoutes(app: Express, deps: UnitFilesDeps) {
       const admMap = new Map(allAdms.map((a) => [a.id, a]));
 
       const permUnitId = requestedUnitId || permittedUnits[0]?.id || req.activeUnitId || 1;
-      const isClientBranchNode = nodePath.includes('/CLIENTES');
+      const isClientBranchNode = nodePath.includes('/CLIENTES') || isAdmissionFolderPrefix(folderPrefix);
       const folderPermissions = evaluateScopePermissions({
         authUser: req.authUser!,
         unitId: permUnitId,
