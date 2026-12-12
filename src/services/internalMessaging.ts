@@ -186,6 +186,20 @@ export interface DispatchIviNotificationParams {
 
 type DbExecutor = Pick<typeof db, 'select' | 'insert'>;
 
+export function broadcastIviSectorNotification(
+  created: { targetSector?: string | null; subject?: string | null } & Record<string, unknown>,
+  broadcastFn?: (event: string, payload: unknown) => void
+) {
+  if (!broadcastFn || !created) return;
+  const sectorKey = normalizeSectorKey(created.targetSector, created.subject || '');
+  const sectorMeta = getSectorMeta(sectorKey);
+  broadcastFn('internal:message', {
+    ...created,
+    sector: sectorKey,
+    sectorLabel: sectorMeta.label,
+  });
+}
+
 export async function dispatchIviSectorNotification(
   params: DispatchIviNotificationParams,
   executor?: DbExecutor,
@@ -243,11 +257,7 @@ export async function dispatchIviSectorNotification(
     .returning();
 
   if (broadcastFn && created) {
-    broadcastFn('internal:message', {
-      ...created,
-      sector: sectorKey,
-      sectorLabel: sectorMeta.label,
-    });
+    broadcastIviSectorNotification(created, broadcastFn);
   }
 
   return created;

@@ -785,57 +785,61 @@ export function registerUnitFilesRoutes(app: Express, deps: UnitFilesDeps) {
 
       const [unitRow] = await db.select().from(units).where(eq(units.id, unitId)).limit(1);
 
-      const [inserted] = await db
-        .insert(documentObjects)
-        .values({
-          clientId: null,
-          admissionId: null,
-          scope: 'unit',
-          unitFolderPath: cleanFolder,
-          isInterlinked: false,
-          folderPath: bucketFolderPath,
-          fileName: safeFileName,
-          docCategory,
-          mimeType: file.mimetype || 'application/octet-stream',
-          sizeBytes: stored.sizeBytes,
-          sha256Hash: stored.sha256Hash,
-          storageUri: stored.storageUri,
-          encryptionKeyVersion: isChunkEncryptedStorageUri(stored.storageUri) ? R2_MIGRATION_KEY_VERSION : 0,
-          uploadedBy: req.authUser!.name,
+      const { updatedDoc, integrativeCode } = await db.transaction(async (tx) => {
+        const [inserted] = await tx
+          .insert(documentObjects)
+          .values({
+            clientId: null,
+            admissionId: null,
+            scope: 'unit',
+            unitFolderPath: cleanFolder,
+            isInterlinked: false,
+            folderPath: bucketFolderPath,
+            fileName: safeFileName,
+            docCategory,
+            mimeType: file.mimetype || 'application/octet-stream',
+            sizeBytes: stored.sizeBytes,
+            sha256Hash: stored.sha256Hash,
+            storageUri: stored.storageUri,
+            encryptionKeyVersion: isChunkEncryptedStorageUri(stored.storageUri) ? R2_MIGRATION_KEY_VERSION : 0,
+            uploadedBy: req.authUser!.name,
+            unitId,
+            relativeSubpath: `${cleanFolder}/${safeFileName}`,
+            legacySourcePath: `upload-web://${cleanFolder}/${safeFileName}`,
+            versionNumber: 1,
+            lastSyncedAt: new Date(),
+          })
+          .returning();
+
+        const code = generateIntegrativeCode({
+          unitCode: unitRow?.code || `U${unitId}`,
+          entityType: 'UNID',
+          entityId: inserted.id,
+          referenceSeed: inserted.sha256Hash,
+        });
+
+        const [docWithCode] = await tx
+          .update(documentObjects)
+          .set({ integrativeCode: code })
+          .where(eq(documentObjects.id, inserted.id))
+          .returning();
+
+        await tx.insert(auditLogs).values({
+          userId: req.authUser!.id,
+          userName: req.authUser!.name,
+          action: 'UNIT_FILE_UPLOAD',
+          entityType: 'document_object',
+          entityId: String(docWithCode.id),
+          details: {
+            unitFolderPath: cleanFolder,
+            fileName: safeFileName,
+            sha256Hash: stored.sha256Hash,
+            integrativeCode: code,
+          },
           unitId,
-          relativeSubpath: `${cleanFolder}/${safeFileName}`,
-          legacySourcePath: `upload-web://${cleanFolder}/${safeFileName}`,
-          versionNumber: 1,
-          lastSyncedAt: new Date(),
-        })
-        .returning();
+        });
 
-      const integrativeCode = generateIntegrativeCode({
-        unitCode: unitRow?.code || `U${unitId}`,
-        entityType: 'UNID',
-        entityId: inserted.id,
-        referenceSeed: inserted.sha256Hash,
-      });
-
-      const [updatedDoc] = await db
-        .update(documentObjects)
-        .set({ integrativeCode })
-        .where(eq(documentObjects.id, inserted.id))
-        .returning();
-
-      await db.insert(auditLogs).values({
-        userId: req.authUser!.id,
-        userName: req.authUser!.name,
-        action: 'UNIT_FILE_UPLOAD',
-        entityType: 'document_object',
-        entityId: String(updatedDoc.id),
-        details: {
-          unitFolderPath: cleanFolder,
-          fileName: safeFileName,
-          sha256Hash: stored.sha256Hash,
-          integrativeCode,
-        },
-        unitId,
+        return { updatedDoc: docWithCode, integrativeCode: code };
       });
 
       deps.broadcast?.('vault:unit_file_uploaded', {

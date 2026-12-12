@@ -40,7 +40,7 @@ import {
 import { R2_MIGRATION_KEY_VERSION } from '../services/r2MigrationSecurity.ts';
 import { streamBucketObject } from '../services/bucketObjectStream.ts';
 import { runIviOrchestrator } from '../services/ivi.ts';
-import { dispatchIviSectorNotification } from '../services/internalMessaging.ts';
+import { broadcastIviSectorNotification, dispatchIviSectorNotification } from '../services/internalMessaging.ts';
 import {
   parsePositiveIntArray,
   parsePositiveIntId,
@@ -150,9 +150,10 @@ async function logTaskAudit(
   req: AuthRequest,
   action: string,
   entityId: string | number,
-  details: Record<string, unknown>
+  details: Record<string, unknown>,
+  executor: Pick<typeof db, 'insert'> = db
 ) {
-  await db.insert(auditLogs).values({
+  await executor.insert(auditLogs).values({
     userId: req.authUser?.id ?? null,
     userName: req.authUser?.name || 'Coordenador',
     action,
@@ -494,72 +495,84 @@ export function registerCollectionTasksRoutes(
       }
 
       const statusKey = deriveStatusKeyFromTitle(targetCol.title, targetCol.isFinal);
-      const [created] = await db
-        .insert(coordinatorTasks)
-        .values({
-          ownerUserId: userId,
-          ownerName: req.authUser!.name,
-          unitId: req.activeUnitId || req.authUser!.defaultUnitId || null,
-          clientId: validClientId,
-          clientName,
-          titleId: validTitleId,
-          collaboratorId: validCollabId,
-          collaboratorName,
-          projectLabel: String(body.projectLabel || '').trim(),
-          originType: String(body.originType || 'direta').trim(),
-          title,
-          description: String(body.description || '').trim(),
-          solutionNotes: String(body.solutionNotes || '').trim(),
-          priority: String(body.priority || 'media').trim().toLowerCase(),
-          criticality: String(body.criticality || 'medio').trim().toLowerCase(),
-          statusColumnId: targetCol.id,
-          statusKey,
-          statusLabel: targetCol.title,
-          isCompleted: targetCol.isFinal,
-          dueAt: parsedDueAt,
-          estimatedMinutes: body.estimatedMinutes ? Math.max(1, Math.round(Number(body.estimatedMinutes))) : null,
-          iviReviewNote,
-          completedAt: targetCol.isFinal ? new Date() : null,
-          completedByName: targetCol.isFinal ? req.authUser!.name : '',
-        })
-        .returning();
+      const { created, iviNotification } = await db.transaction(async (tx) => {
+        const [taskRow] = await tx
+          .insert(coordinatorTasks)
+          .values({
+            ownerUserId: userId,
+            ownerName: req.authUser!.name,
+            unitId: req.activeUnitId || req.authUser!.defaultUnitId || null,
+            clientId: validClientId,
+            clientName,
+            titleId: validTitleId,
+            collaboratorId: validCollabId,
+            collaboratorName,
+            projectLabel: String(body.projectLabel || '').trim(),
+            originType: String(body.originType || 'direta').trim(),
+            title,
+            description: String(body.description || '').trim(),
+            solutionNotes: String(body.solutionNotes || '').trim(),
+            priority: String(body.priority || 'media').trim().toLowerCase(),
+            criticality: String(body.criticality || 'medio').trim().toLowerCase(),
+            statusColumnId: targetCol.id,
+            statusKey,
+            statusLabel: targetCol.title,
+            isCompleted: targetCol.isFinal,
+            dueAt: parsedDueAt,
+            estimatedMinutes: body.estimatedMinutes ? Math.max(1, Math.round(Number(body.estimatedMinutes))) : null,
+            iviReviewNote,
+            completedAt: targetCol.isFinal ? new Date() : null,
+            completedByName: targetCol.isFinal ? req.authUser!.name : '',
+          })
+          .returning();
 
-      if (body.subtask?.title?.trim()) {
-        await db.insert(coordinatorTaskSubtasks).values({
-          taskId: created.id,
-          sortOrder: 1,
-          title: body.subtask.title.trim(),
-          description: String(body.subtask.description || '').trim(),
-          criticality: String(body.subtask.criticality || 'medio').trim().toLowerCase(),
-          priority: 'media',
-          estimatedMinutes: body.subtask.estimatedMinutes
-            ? Math.max(1, Math.round(Number(body.subtask.estimatedMinutes)))
-            : null,
-          status: 'PENDENTE',
-        });
-      }
+        if (body.subtask?.title?.trim()) {
+          await tx.insert(coordinatorTaskSubtasks).values({
+            taskId: taskRow.id,
+            sortOrder: 1,
+            title: body.subtask.title.trim(),
+            description: String(body.subtask.description || '').trim(),
+            criticality: String(body.subtask.criticality || 'medio').trim().toLowerCase(),
+            priority: 'media',
+            estimatedMinutes: body.subtask.estimatedMinutes
+              ? Math.max(1, Math.round(Number(body.subtask.estimatedMinutes)))
+              : null,
+            status: 'PENDENTE',
+          });
+        }
 
-      await logTaskAudit(req, 'COORDINATOR_TASK_CREATED', created.id, {
-        title: created.title,
-        ownerUserId: userId,
-        clientName,
-        criticality: created.criticality,
+        await logTaskAudit(
+          req,
+          'COORDINATOR_TASK_CREATED',
+          taskRow.id,
+          {
+            title: taskRow.title,
+            ownerUserId: userId,
+            clientName,
+            criticality: taskRow.criticality,
+          },
+          tx
+        );
+
+        const notification = await dispatchIviSectorNotification(
+          {
+            targetSector: 'cobranca',
+            targetUnitId: req.activeUnitId || null,
+            relatedEntityType: 'coordinator_task',
+            relatedEntityId: taskRow.id,
+            senderName: 'Ivi IA · Coordenação Cobrança',
+            subject: `Nova Tarefa de Cobrança · ${taskRow.title}`,
+            body: `${req.authUser!.name} atribuiu a tarefa "${taskRow.title}"${collaboratorName ? ` para ${collaboratorName}` : ''} (${taskRow.criticality.toUpperCase()}).`,
+          },
+          tx
+        );
+
+        return { created: taskRow, iviNotification: notification };
       });
 
-      await dispatchIviSectorNotification(
-        {
-          targetSector: 'cobranca',
-          targetUnitId: req.activeUnitId || null,
-          relatedEntityType: 'coordinator_task',
-          relatedEntityId: created.id,
-          senderName: 'Ivi IA · Coordenação Cobrança',
-          subject: `Nova Tarefa de Cobrança · ${created.title}`,
-          body: `${req.authUser!.name} atribuiu a tarefa "${created.title}"${collaboratorName ? ` para ${collaboratorName}` : ''} (${created.criticality.toUpperCase()}).`,
-        },
-        db,
-        deps.broadcast
-      );
-
+      if (iviNotification) {
+        broadcastIviSectorNotification(iviNotification, deps.broadcast);
+      }
       deps.broadcast('collection:payment', { type: 'task_created', taskId: created.id });
       res.json({ task: created });
     } catch (error) {
@@ -814,48 +827,6 @@ export function registerCollectionTasksRoutes(
         }
       }
 
-      const [updated] = await db
-        .update(coordinatorTasks)
-        .set({
-          title: body.title !== undefined && body.title.trim() ? body.title.trim() : task.title,
-          clientId: nextClientId,
-          clientName,
-          collaboratorId: nextCollabId,
-          collaboratorName: nextCollabName,
-          projectLabel:
-            body.projectLabel !== undefined ? String(body.projectLabel).trim() : task.projectLabel,
-          description:
-            body.description !== undefined ? String(body.description) : task.description,
-          solutionNotes:
-            body.solutionNotes !== undefined ? String(body.solutionNotes) : task.solutionNotes,
-          occurrenceNotes: nextOccurrenceNotes,
-          blockingReason: nextBlocking,
-          priority:
-            body.priority !== undefined ? String(body.priority).toLowerCase() : task.priority,
-          criticality:
-            body.criticality !== undefined ? String(body.criticality).toLowerCase() : task.criticality,
-          statusColumnId: resolvedStatusColumnId,
-          statusKey: resolvedStatusKey,
-          statusLabel: resolvedStatusLabel,
-          isCompleted: targetWillComplete,
-          dueAt: nextDueAt,
-          estimatedMinutes:
-            body.estimatedMinutes !== undefined
-              ? body.estimatedMinutes
-                ? Math.max(1, Math.round(Number(body.estimatedMinutes)))
-                : null
-              : task.estimatedMinutes,
-          timerRunningSince,
-          timerAccumulatedSeconds,
-          timerPauseLogsJson,
-          iviReviewNote,
-          completedAt: targetWillComplete ? task.completedAt || new Date() : null,
-          completedByName: targetWillComplete ? task.completedByName || req.authUser!.name : '',
-          updatedAt: new Date(),
-        })
-        .where(eq(coordinatorTasks.id, task.id))
-        .returning();
-
       const auditAction =
         resolvedStatusKey === 'CONCLUIDO'
           ? 'COORDINATOR_TASK_COMPLETED'
@@ -865,11 +836,63 @@ export function registerCollectionTasksRoutes(
           ? 'COORDINATOR_TASK_CANCELLED'
           : 'COORDINATOR_TASK_UPDATED';
 
-      await logTaskAudit(req, auditAction, task.id, {
-        statusKey: updated.statusKey,
-        statusLabel: updated.statusLabel,
-        isCompleted: updated.isCompleted,
-        dueAt: updated.dueAt,
+      const updated = await db.transaction(async (tx) => {
+        const [row] = await tx
+          .update(coordinatorTasks)
+          .set({
+            title: body.title !== undefined && body.title.trim() ? body.title.trim() : task.title,
+            clientId: nextClientId,
+            clientName,
+            collaboratorId: nextCollabId,
+            collaboratorName: nextCollabName,
+            projectLabel:
+              body.projectLabel !== undefined ? String(body.projectLabel).trim() : task.projectLabel,
+            description:
+              body.description !== undefined ? String(body.description) : task.description,
+            solutionNotes:
+              body.solutionNotes !== undefined ? String(body.solutionNotes) : task.solutionNotes,
+            occurrenceNotes: nextOccurrenceNotes,
+            blockingReason: nextBlocking,
+            priority:
+              body.priority !== undefined ? String(body.priority).toLowerCase() : task.priority,
+            criticality:
+              body.criticality !== undefined ? String(body.criticality).toLowerCase() : task.criticality,
+            statusColumnId: resolvedStatusColumnId,
+            statusKey: resolvedStatusKey,
+            statusLabel: resolvedStatusLabel,
+            isCompleted: targetWillComplete,
+            dueAt: nextDueAt,
+            estimatedMinutes:
+              body.estimatedMinutes !== undefined
+                ? body.estimatedMinutes
+                  ? Math.max(1, Math.round(Number(body.estimatedMinutes)))
+                  : null
+                : task.estimatedMinutes,
+            timerRunningSince,
+            timerAccumulatedSeconds,
+            timerPauseLogsJson,
+            iviReviewNote,
+            completedAt: targetWillComplete ? task.completedAt || new Date() : null,
+            completedByName: targetWillComplete ? task.completedByName || req.authUser!.name : '',
+            updatedAt: new Date(),
+          })
+          .where(eq(coordinatorTasks.id, task.id))
+          .returning();
+
+        await logTaskAudit(
+          req,
+          auditAction,
+          task.id,
+          {
+            statusKey: row.statusKey,
+            statusLabel: row.statusLabel,
+            isCompleted: row.isCompleted,
+            dueAt: row.dueAt,
+          },
+          tx
+        );
+
+        return row;
       });
 
       deps.broadcast('collection:payment', { type: 'task_updated', taskId: updated.id });
@@ -894,8 +917,10 @@ export function registerCollectionTasksRoutes(
       if (task.ownerUserId !== userId && req.authUser!.role !== 'admin') {
         return res.status(403).json({ error: 'Apenas o coordenador proprietário pode excluir esta tarefa.' });
       }
-      await db.delete(coordinatorTasks).where(eq(coordinatorTasks.id, taskId));
-      await logTaskAudit(req, 'COORDINATOR_TASK_DELETED', taskId, { title: task.title });
+      await db.transaction(async (tx) => {
+        await tx.delete(coordinatorTasks).where(eq(coordinatorTasks.id, taskId));
+        await logTaskAudit(req, 'COORDINATOR_TASK_DELETED', taskId, { title: task.title }, tx);
+      });
       deps.broadcast('collection:payment', { type: 'task_deleted', taskId });
       res.json({ ok: true });
     } catch (error) {
@@ -1438,43 +1463,47 @@ export function registerCollectionTasksRoutes(
           originalName: safeName,
         });
 
-        let documentObjectId: number | null = null;
-        if (task.clientId) {
-          const [doc] = await db
-            .insert(documentObjects)
+        const attachment = await db.transaction(async (tx) => {
+          let documentObjectId: number | null = null;
+          if (task.clientId) {
+            const [doc] = await tx
+              .insert(documentObjects)
+              .values({
+                clientId: task.clientId,
+                admissionId: null,
+                folderPath,
+                fileName: safeName,
+                docCategory: 'tarefa_coordenacao',
+                mimeType: file.mimetype,
+                sizeBytes: stored.sizeBytes,
+                sha256Hash: stored.sha256Hash,
+                storageUri: stored.storageUri,
+                encryptionKeyVersion: isChunkEncryptedStorageUri(stored.storageUri) ? R2_MIGRATION_KEY_VERSION : 0,
+                uploadedBy: req.authUser!.name,
+                unitId,
+              })
+              .returning();
+            documentObjectId = doc.id;
+          }
+
+          const [attRow] = await tx
+            .insert(coordinatorTaskAttachments)
             .values({
-              clientId: task.clientId,
-              admissionId: null,
-              folderPath,
+              taskId: task.id,
+              subtaskId: req.body?.subtaskId ? parsePositiveIntId(req.body.subtaskId) : null,
+              documentObjectId,
+              source: 'local_bucket',
               fileName: safeName,
-              docCategory: 'tarefa_coordenacao',
               mimeType: file.mimetype,
               sizeBytes: stored.sizeBytes,
               sha256Hash: stored.sha256Hash,
-              storageUri: stored.storageUri,
-              encryptionKeyVersion: isChunkEncryptedStorageUri(stored.storageUri) ? R2_MIGRATION_KEY_VERSION : 0,
-              uploadedBy: req.authUser!.name,
-              unitId,
+              externalUrl: stored.storageUri,
+              addedByName: req.authUser!.name,
             })
             .returning();
-          documentObjectId = doc.id;
-        }
 
-        const [attachment] = await db
-          .insert(coordinatorTaskAttachments)
-          .values({
-            taskId: task.id,
-            subtaskId: req.body?.subtaskId ? parsePositiveIntId(req.body.subtaskId) : null,
-            documentObjectId,
-            source: 'local_bucket',
-            fileName: safeName,
-            mimeType: file.mimetype,
-            sizeBytes: stored.sizeBytes,
-            sha256Hash: stored.sha256Hash,
-            externalUrl: stored.storageUri,
-            addedByName: req.authUser!.name,
-          })
-          .returning();
+          return attRow;
+        });
 
         res.json({ attachment });
       } catch (error) {

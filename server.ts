@@ -2707,41 +2707,44 @@ async function startServer() {
         return res.status(403).json({ error: 'Unidade não autorizada para cadastrar cliente.' });
       }
       const phoneClean = (b.phone || '').replace(/\D/g, '');
-      const [created] = await db
-        .insert(clients)
-        .values({
-          personNature: b.personNature === 'PJ' ? 'PJ' : 'PF',
-          fullName: b.fullName.trim(),
-          cpfCnpj: cpfVal,
-          rg: b.rg?.trim() || '',
-          birthDate: b.birthDate?.trim() || '',
-          profession: b.profession?.trim() || '',
-          maritalStatus: b.maritalStatus?.trim() || '',
-          phone: b.phone?.trim() || '',
-          whatsapp: b.isWhatsapp === false ? '' : phoneClean,
-          secondaryPhone: b.secondaryPhone?.trim() || '',
-          secondaryIsWhatsapp: Boolean(b.secondaryIsWhatsapp),
-          email: b.email?.trim() || '',
-          zipCode: b.zipCode?.trim() || '',
-          address: b.address?.trim() || '',
-          addressNumber: b.addressNumber?.trim() || '',
-          complement: b.complement?.trim() || '',
-          neighborhood: b.neighborhood?.trim() || '',
-          city: b.city?.trim() || '',
-          state: b.state?.trim().toUpperCase() || '',
-          notes: b.notes?.trim() || '',
-          clientType: b.clientType || 'titular',
-          unitId: targetUnitId,
-        })
-        .returning();
-      await db.insert(auditLogs).values({
-        userId: req.authUser!.id,
-        userName: req.authUser!.name,
-        action: 'CLIENT_CREATE',
-        entityType: 'client',
-        entityId: String(created.id),
-        details: { fullName: created.fullName, cpfCnpj: created.cpfCnpj, personNature: created.personNature },
-        unitId: created.unitId,
+      const created = await db.transaction(async (tx) => {
+        const [row] = await tx
+          .insert(clients)
+          .values({
+            personNature: b.personNature === 'PJ' ? 'PJ' : 'PF',
+            fullName: b.fullName!.trim(),
+            cpfCnpj: cpfVal,
+            rg: b.rg?.trim() || '',
+            birthDate: b.birthDate?.trim() || '',
+            profession: b.profession?.trim() || '',
+            maritalStatus: b.maritalStatus?.trim() || '',
+            phone: b.phone?.trim() || '',
+            whatsapp: b.isWhatsapp === false ? '' : phoneClean,
+            secondaryPhone: b.secondaryPhone?.trim() || '',
+            secondaryIsWhatsapp: Boolean(b.secondaryIsWhatsapp),
+            email: b.email?.trim() || '',
+            zipCode: b.zipCode?.trim() || '',
+            address: b.address?.trim() || '',
+            addressNumber: b.addressNumber?.trim() || '',
+            complement: b.complement?.trim() || '',
+            neighborhood: b.neighborhood?.trim() || '',
+            city: b.city?.trim() || '',
+            state: b.state?.trim().toUpperCase() || '',
+            notes: b.notes?.trim() || '',
+            clientType: b.clientType || 'titular',
+            unitId: targetUnitId,
+          })
+          .returning();
+        await tx.insert(auditLogs).values({
+          userId: req.authUser!.id,
+          userName: req.authUser!.name,
+          action: 'CLIENT_CREATE',
+          entityType: 'client',
+          entityId: String(row.id),
+          details: { fullName: row.fullName, cpfCnpj: row.cpfCnpj, personNature: row.personNature },
+          unitId: row.unitId,
+        });
+        return row;
       });
       res.json({ client: created });
     } catch (error) {
@@ -2760,44 +2763,47 @@ async function startServer() {
       }
       const b = (req.body || {}) as Record<string, string | boolean | undefined>;
       const str = (v: unknown) => (typeof v === 'string' ? v.trim() : '');
-      const [updated] = await db
-        .update(clients)
-        .set({
-          ...(b.personNature !== undefined ? { personNature: b.personNature === 'PJ' ? 'PJ' : 'PF' } : {}),
-          ...(b.fullName !== undefined ? { fullName: str(b.fullName) } : {}),
-          ...(b.cpfCnpj !== undefined ? { cpfCnpj: str(b.cpfCnpj) } : {}),
-          ...(b.rg !== undefined ? { rg: str(b.rg) } : {}),
-          ...(b.birthDate !== undefined ? { birthDate: str(b.birthDate) } : {}),
-          ...(b.profession !== undefined ? { profession: str(b.profession) } : {}),
-          ...(b.maritalStatus !== undefined ? { maritalStatus: str(b.maritalStatus) } : {}),
-          ...(b.phone !== undefined
-            ? {
-                phone: str(b.phone),
-                whatsapp: b.isWhatsapp === false ? '' : str(b.phone).replace(/\D/g, ''),
-              }
-            : {}),
-          ...(b.secondaryPhone !== undefined ? { secondaryPhone: str(b.secondaryPhone) } : {}),
-          ...(b.secondaryIsWhatsapp !== undefined ? { secondaryIsWhatsapp: Boolean(b.secondaryIsWhatsapp) } : {}),
-          ...(b.email !== undefined ? { email: str(b.email) } : {}),
-          ...(b.zipCode !== undefined ? { zipCode: str(b.zipCode) } : {}),
-          ...(b.address !== undefined ? { address: str(b.address) } : {}),
-          ...(b.addressNumber !== undefined ? { addressNumber: str(b.addressNumber) } : {}),
-          ...(b.complement !== undefined ? { complement: str(b.complement) } : {}),
-          ...(b.neighborhood !== undefined ? { neighborhood: str(b.neighborhood) } : {}),
-          ...(b.city !== undefined ? { city: str(b.city) } : {}),
-          ...(b.state !== undefined ? { state: str(b.state).toUpperCase() } : {}),
-          ...(b.notes !== undefined ? { notes: str(b.notes) } : {}),
-        })
-        .where(eq(clients.id, id))
-        .returning();
-      await db.insert(auditLogs).values({
-        userId: req.authUser!.id,
-        userName: req.authUser!.name,
-        action: 'CLIENT_UPDATE',
-        entityType: 'client',
-        entityId: String(id),
-        details: { fullName: updated.fullName, cpfCnpj: updated.cpfCnpj },
-        unitId: updated.unitId,
+      const updated = await db.transaction(async (tx) => {
+        const [row] = await tx
+          .update(clients)
+          .set({
+            ...(b.personNature !== undefined ? { personNature: b.personNature === 'PJ' ? 'PJ' : 'PF' } : {}),
+            ...(b.fullName !== undefined ? { fullName: str(b.fullName) } : {}),
+            ...(b.cpfCnpj !== undefined ? { cpfCnpj: str(b.cpfCnpj) } : {}),
+            ...(b.rg !== undefined ? { rg: str(b.rg) } : {}),
+            ...(b.birthDate !== undefined ? { birthDate: str(b.birthDate) } : {}),
+            ...(b.profession !== undefined ? { profession: str(b.profession) } : {}),
+            ...(b.maritalStatus !== undefined ? { maritalStatus: str(b.maritalStatus) } : {}),
+            ...(b.phone !== undefined
+              ? {
+                  phone: str(b.phone),
+                  whatsapp: b.isWhatsapp === false ? '' : str(b.phone).replace(/\D/g, ''),
+                }
+              : {}),
+            ...(b.secondaryPhone !== undefined ? { secondaryPhone: str(b.secondaryPhone) } : {}),
+            ...(b.secondaryIsWhatsapp !== undefined ? { secondaryIsWhatsapp: Boolean(b.secondaryIsWhatsapp) } : {}),
+            ...(b.email !== undefined ? { email: str(b.email) } : {}),
+            ...(b.zipCode !== undefined ? { zipCode: str(b.zipCode) } : {}),
+            ...(b.address !== undefined ? { address: str(b.address) } : {}),
+            ...(b.addressNumber !== undefined ? { addressNumber: str(b.addressNumber) } : {}),
+            ...(b.complement !== undefined ? { complement: str(b.complement) } : {}),
+            ...(b.neighborhood !== undefined ? { neighborhood: str(b.neighborhood) } : {}),
+            ...(b.city !== undefined ? { city: str(b.city) } : {}),
+            ...(b.state !== undefined ? { state: str(b.state).toUpperCase() } : {}),
+            ...(b.notes !== undefined ? { notes: str(b.notes) } : {}),
+          })
+          .where(eq(clients.id, id))
+          .returning();
+        await tx.insert(auditLogs).values({
+          userId: req.authUser!.id,
+          userName: req.authUser!.name,
+          action: 'CLIENT_UPDATE',
+          entityType: 'client',
+          entityId: String(id),
+          details: { fullName: row.fullName, cpfCnpj: row.cpfCnpj },
+          unitId: row.unitId,
+        });
+        return row;
       });
       res.json({ client: updated });
     } catch (error) {
@@ -4654,42 +4660,45 @@ async function startServer() {
         originalName: safeFileName,
       });
 
-      const [doc] = await db
-        .insert(documentObjects)
-        .values({
-          clientId: Number(clientId),
-          admissionId: admissionId ? Number(admissionId) : null,
-          scope: 'client',
-          unitFolderPath: cleanUnitFolder,
-          isInterlinked: Boolean(cleanUnitFolder),
-          folderPath,
-          fileName: safeFileName,
-          docCategory: docCategory || 'pessoal',
-          mimeType: file.mimetype || 'application/octet-stream',
-          sizeBytes: stored.sizeBytes,
-          sha256Hash: stored.sha256Hash,
-          storageUri: stored.storageUri,
-          encryptionKeyVersion: isChunkEncryptedStorageUri(stored.storageUri) ? R2_MIGRATION_KEY_VERSION : 0,
-          uploadedBy: req.authUser!.name,
-          unitId: targetUnitId,
-          versionNumber: 1,
-        })
-        .returning();
+      const doc = await db.transaction(async (tx) => {
+        const [inserted] = await tx
+          .insert(documentObjects)
+          .values({
+            clientId: Number(clientId),
+            admissionId: admissionId ? Number(admissionId) : null,
+            scope: 'client',
+            unitFolderPath: cleanUnitFolder,
+            isInterlinked: Boolean(cleanUnitFolder),
+            folderPath,
+            fileName: safeFileName,
+            docCategory: docCategory || 'pessoal',
+            mimeType: file.mimetype || 'application/octet-stream',
+            sizeBytes: stored.sizeBytes,
+            sha256Hash: stored.sha256Hash,
+            storageUri: stored.storageUri,
+            encryptionKeyVersion: isChunkEncryptedStorageUri(stored.storageUri) ? R2_MIGRATION_KEY_VERSION : 0,
+            uploadedBy: req.authUser!.name,
+            unitId: targetUnitId,
+            versionNumber: 1,
+          })
+          .returning();
 
-      await db.insert(auditLogs).values({
-        userId: req.authUser!.id,
-        userName: req.authUser!.name,
-        action: 'DOCUMENT_UPLOAD',
-        entityType: 'document_object',
-        entityId: String(doc.id),
-        details: {
-          fileName: doc.fileName,
-          folderPath,
-          sha256Hash: stored.sha256Hash,
-          backend: stored.backend,
-          deduplicated: stored.deduplicated,
-        },
-        unitId: targetUnitId,
+        await tx.insert(auditLogs).values({
+          userId: req.authUser!.id,
+          userName: req.authUser!.name,
+          action: 'DOCUMENT_UPLOAD',
+          entityType: 'document_object',
+          entityId: String(inserted.id),
+          details: {
+            fileName: inserted.fileName,
+            folderPath,
+            sha256Hash: stored.sha256Hash,
+            backend: stored.backend,
+            deduplicated: stored.deduplicated,
+          },
+          unitId: targetUnitId,
+        });
+        return inserted;
       });
 
       const bucketStats = await getBucketRuntimeStats();
@@ -4915,37 +4924,40 @@ async function startServer() {
         originalName: safeFileName,
       });
 
-      const [updated] = await db
-        .update(documentObjects)
-        .set({
-          fileName: safeFileName,
-          mimeType: file.mimetype || doc.mimeType,
-          sizeBytes: stored.sizeBytes,
-          previousSha256: doc.sha256Hash,
-          sha256Hash: stored.sha256Hash,
-          storageUri: stored.storageUri,
-          encryptionKeyVersion: isChunkEncryptedStorageUri(stored.storageUri) ? R2_MIGRATION_KEY_VERSION : 0,
-          versionNumber: (doc.versionNumber || 1) + 1,
-          uploadedBy: req.authUser!.name,
-          lastSyncedAt: new Date(),
-        })
-        .where(eq(documentObjects.id, id))
-        .returning();
+      const updated = await db.transaction(async (tx) => {
+        const [row] = await tx
+          .update(documentObjects)
+          .set({
+            fileName: safeFileName,
+            mimeType: file.mimetype || doc.mimeType,
+            sizeBytes: stored.sizeBytes,
+            previousSha256: doc.sha256Hash,
+            sha256Hash: stored.sha256Hash,
+            storageUri: stored.storageUri,
+            encryptionKeyVersion: isChunkEncryptedStorageUri(stored.storageUri) ? R2_MIGRATION_KEY_VERSION : 0,
+            versionNumber: (doc.versionNumber || 1) + 1,
+            uploadedBy: req.authUser!.name,
+            lastSyncedAt: new Date(),
+          })
+          .where(eq(documentObjects.id, id))
+          .returning();
 
-      await db.insert(auditLogs).values({
-        userId: req.authUser!.id,
-        userName: req.authUser!.name,
-        action: 'DOCUMENT_REPLACED',
-        entityType: 'document_object',
-        entityId: String(id),
-        details: {
-          previousFileName: doc.fileName,
-          newFileName: updated.fileName,
-          previousSha256: doc.sha256Hash,
-          newSha256: stored.sha256Hash,
-          versionNumber: updated.versionNumber,
-        },
-        unitId: doc.unitId,
+        await tx.insert(auditLogs).values({
+          userId: req.authUser!.id,
+          userName: req.authUser!.name,
+          action: 'DOCUMENT_REPLACED',
+          entityType: 'document_object',
+          entityId: String(id),
+          details: {
+            previousFileName: doc.fileName,
+            newFileName: row.fileName,
+            previousSha256: doc.sha256Hash,
+            newSha256: stored.sha256Hash,
+            versionNumber: row.versionNumber,
+          },
+          unitId: doc.unitId,
+        });
+        return row;
       });
 
       res.json({ ok: true, document: { ...updated, effectivePermissions: eff } });
@@ -4987,19 +4999,22 @@ async function startServer() {
         });
         return res.status(403).json({ error: 'Permissão negada: você não possui direito de Excluir este arquivo.' });
       }
-      const [updated] = await db
-        .update(documentObjects)
-        .set({ deletedAt: new Date(), deletedBy: req.authUser!.name })
-        .where(eq(documentObjects.id, id))
-        .returning();
-      await db.insert(auditLogs).values({
-        userId: req.authUser!.id,
-        userName: req.authUser!.name,
-        action: 'DOCUMENT_TRASHED',
-        entityType: 'document_object',
-        entityId: String(id),
-        details: { fileName: doc.fileName },
-        unitId: doc.unitId,
+      const updated = await db.transaction(async (tx) => {
+        const [row] = await tx
+          .update(documentObjects)
+          .set({ deletedAt: new Date(), deletedBy: req.authUser!.name })
+          .where(eq(documentObjects.id, id))
+          .returning();
+        await tx.insert(auditLogs).values({
+          userId: req.authUser!.id,
+          userName: req.authUser!.name,
+          action: 'DOCUMENT_TRASHED',
+          entityType: 'document_object',
+          entityId: String(id),
+          details: { fileName: doc.fileName },
+          unitId: doc.unitId,
+        });
+        return row;
       });
       res.json({ document: updated });
     } catch (error) {

@@ -1201,58 +1201,62 @@ export function registerCollectionRoutes(
       const numericTitleId = b.titleId ? Number(b.titleId) : null;
       const channelUpper = String(b.channel || 'TELEFONE').toUpperCase();
 
-      const [created] = await db
-        .insert(collectionNotes)
-        .values({
-          titleId: numericTitleId,
-          clientId,
-          collaboratorId: numericCollabId,
-          collaboratorName: resolvedCollabName,
-          userId: req.authUser?.id ?? null,
-          unitId: targetUnitId,
-          contactDate: b.contactDate || todayIso,
-          contactTime: b.contactTime || currentTime,
-          channel: channelUpper,
-          negotiationStatus,
-          otherStatusDetail,
-          nextContactDate: negotiationStatus === 'SOLICITA_CANCELAMENTO' ? '' : nextContactDate,
-          note: noteText,
-          debtSnapshotJson: debtSnapshot,
-          attachmentsJson: sanitizedAttachments,
-          cancelRequest: cancelRequestPayload,
-        })
-        .returning();
+      const created = await db.transaction(async (tx) => {
+        const [noteRow] = await tx
+          .insert(collectionNotes)
+          .values({
+            titleId: numericTitleId,
+            clientId,
+            collaboratorId: numericCollabId,
+            collaboratorName: resolvedCollabName,
+            userId: req.authUser?.id ?? null,
+            unitId: targetUnitId,
+            contactDate: b.contactDate || todayIso,
+            contactTime: b.contactTime || currentTime,
+            channel: channelUpper,
+            negotiationStatus,
+            otherStatusDetail,
+            nextContactDate: negotiationStatus === 'SOLICITA_CANCELAMENTO' ? '' : nextContactDate,
+            note: noteText,
+            debtSnapshotJson: debtSnapshot,
+            attachmentsJson: sanitizedAttachments,
+            cancelRequest: cancelRequestPayload,
+          })
+          .returning();
 
-      // Auditoria vinculada ao título (para aparecer em Histórico de Movimentações)
-      await db.insert(auditLogs).values({
-        userId: req.authUser?.id ?? null,
-        userName: req.authUser?.name || resolvedCollabName,
-        action:
-          negotiationStatus === 'SOLICITA_CANCELAMENTO'
-            ? 'CANCEL_REQUEST_COLLECTION'
-            : 'COLLECTION_NOTE_CREATED',
-        entityType: numericTitleId ? 'CONTA_RECEBER' : 'NOTA_COBRANCA',
-        entityId: String(numericTitleId || created.id),
-        details: {
-          changes: [
-            {
-              field:
-                negotiationStatus === 'SOLICITA_CANCELAMENTO'
-                  ? 'Solicitação de Cancelamento'
-                  : 'Contato de Cobrança',
-              from: '—',
-              to: `${channelUpper} · ${negotiationStatus}${
-                otherStatusDetail ? ` (${otherStatusDetail})` : ''
-              }${nextContactDate ? ` · Próx: ${nextContactDate}` : ''} — ${noteText.slice(0, 140)}`,
-            },
-          ],
-          noteId: created.id,
-          clientId,
-          channel: channelUpper,
-          negotiationStatus,
-          nextContactDate,
-        },
-        unitId: targetUnitId,
+        // Auditoria vinculada ao título (para aparecer em Histórico de Movimentações)
+        await tx.insert(auditLogs).values({
+          userId: req.authUser?.id ?? null,
+          userName: req.authUser?.name || resolvedCollabName,
+          action:
+            negotiationStatus === 'SOLICITA_CANCELAMENTO'
+              ? 'CANCEL_REQUEST_COLLECTION'
+              : 'COLLECTION_NOTE_CREATED',
+          entityType: numericTitleId ? 'CONTA_RECEBER' : 'NOTA_COBRANCA',
+          entityId: String(numericTitleId || noteRow.id),
+          details: {
+            changes: [
+              {
+                field:
+                  negotiationStatus === 'SOLICITA_CANCELAMENTO'
+                    ? 'Solicitação de Cancelamento'
+                    : 'Contato de Cobrança',
+                from: '—',
+                to: `${channelUpper} · ${negotiationStatus}${
+                  otherStatusDetail ? ` (${otherStatusDetail})` : ''
+                }${nextContactDate ? ` · Próx: ${nextContactDate}` : ''} — ${noteText.slice(0, 140)}`,
+              },
+            ],
+            noteId: noteRow.id,
+            clientId,
+            channel: channelUpper,
+            negotiationStatus,
+            nextContactDate,
+          },
+          unitId: targetUnitId,
+        });
+
+        return noteRow;
       });
 
       // Integrações reais: Notificações internas + Agendamento de Retorno
@@ -1481,46 +1485,50 @@ export function registerCollectionRoutes(
         return res.status(400).json({ error: 'Especifique o detalhe quando o status for "Outros".' });
       }
 
-      const [updated] = await db
-        .update(collectionNotes)
-        .set({
-          ...(b.negotiationStatus ? { negotiationStatus: b.negotiationStatus } : {}),
-          otherStatusDetail: nextOtherDetail,
-          ...(b.nextContactDate !== undefined
-            ? {
-                nextContactDate: /^\d{4}-\d{2}-\d{2}$/.test(String(b.nextContactDate || '').trim())
-                  ? String(b.nextContactDate).trim()
-                  : '',
-              }
-            : {}),
-          ...(b.note !== undefined ? { note: String(b.note).trim() } : {}),
-          ...(b.channel ? { channel: String(b.channel).toUpperCase() } : {}),
-          ...(b.debtSnapshotJson !== undefined ? { debtSnapshotJson: b.debtSnapshotJson } : {}),
-          ...(b.attachmentsJson !== undefined ? { attachmentsJson: b.attachmentsJson } : {}),
-          ...(b.cancelRequest !== undefined ? { cancelRequest: b.cancelRequest } : {}),
-          active: b.active !== false,
-          updatedAt: new Date(),
-        })
-        .where(eq(collectionNotes.id, id))
-        .returning();
+      const updated = await db.transaction(async (tx) => {
+        const [row] = await tx
+          .update(collectionNotes)
+          .set({
+            ...(b.negotiationStatus ? { negotiationStatus: b.negotiationStatus } : {}),
+            otherStatusDetail: nextOtherDetail,
+            ...(b.nextContactDate !== undefined
+              ? {
+                  nextContactDate: /^\d{4}-\d{2}-\d{2}$/.test(String(b.nextContactDate || '').trim())
+                    ? String(b.nextContactDate).trim()
+                    : '',
+                }
+              : {}),
+            ...(b.note !== undefined ? { note: String(b.note).trim() } : {}),
+            ...(b.channel ? { channel: String(b.channel).toUpperCase() } : {}),
+            ...(b.debtSnapshotJson !== undefined ? { debtSnapshotJson: b.debtSnapshotJson } : {}),
+            ...(b.attachmentsJson !== undefined ? { attachmentsJson: b.attachmentsJson } : {}),
+            ...(b.cancelRequest !== undefined ? { cancelRequest: b.cancelRequest } : {}),
+            active: b.active !== false,
+            updatedAt: new Date(),
+          })
+          .where(eq(collectionNotes.id, id))
+          .returning();
 
-      await db.insert(auditLogs).values({
-        userId: req.authUser?.id ?? null,
-        userName: req.authUser?.name || 'Sistema',
-        action: 'COLLECTION_NOTE_UPDATED',
-        entityType: existing.titleId ? 'CONTA_RECEBER' : 'NOTA_COBRANCA',
-        entityId: String(existing.titleId || existing.id),
-        details: {
-          changes: [
-            {
-              field: 'Edição de Nota de Cobrança',
-              from: `${existing.channel} · ${existing.negotiationStatus} — ${existing.note.slice(0, 100)}`,
-              to: `${updated.channel} · ${updated.negotiationStatus} — ${updated.note.slice(0, 100)}`,
-            },
-          ],
-          noteId: updated.id,
-        },
-        unitId: existing.unitId || req.activeUnitId || 1,
+        await tx.insert(auditLogs).values({
+          userId: req.authUser?.id ?? null,
+          userName: req.authUser?.name || 'Sistema',
+          action: 'COLLECTION_NOTE_UPDATED',
+          entityType: existing.titleId ? 'CONTA_RECEBER' : 'NOTA_COBRANCA',
+          entityId: String(existing.titleId || existing.id),
+          details: {
+            changes: [
+              {
+                field: 'Edição de Nota de Cobrança',
+                from: `${existing.channel} · ${existing.negotiationStatus} — ${existing.note.slice(0, 100)}`,
+                to: `${row.channel} · ${row.negotiationStatus} — ${row.note.slice(0, 100)}`,
+              },
+            ],
+            noteId: row.id,
+          },
+          unitId: existing.unitId || req.activeUnitId || 1,
+        });
+
+        return row;
       });
 
       deps.broadcast('collection:note', { action: 'updated', note: updated });
@@ -1542,31 +1550,35 @@ export function registerCollectionRoutes(
         return res.status(403).json({ error: 'Sem permissão para excluir notas desta unidade.' });
       }
 
-      const [archived] = await db
-        .update(collectionNotes)
-        .set({ active: false, updatedAt: new Date() })
-        .where(eq(collectionNotes.id, id))
-        .returning();
-      if (!archived) return res.status(404).json({ error: 'Nota não encontrada.' });
+      const archived = await db.transaction(async (tx) => {
+        const [row] = await tx
+          .update(collectionNotes)
+          .set({ active: false, updatedAt: new Date() })
+          .where(eq(collectionNotes.id, id))
+          .returning();
+        if (!row) return null;
 
-      await db.insert(auditLogs).values({
-        userId: req.authUser?.id ?? null,
-        userName: req.authUser?.name || 'Sistema',
-        action: 'COLLECTION_NOTE_ARCHIVED',
-        entityType: existing.titleId ? 'CONTA_RECEBER' : 'NOTA_COBRANCA',
-        entityId: String(existing.titleId || existing.id),
-        details: {
-          changes: [
-            {
-              field: 'Arquivamento de Nota de Cobrança',
-              from: `${existing.channel} · ${existing.negotiationStatus} — ${existing.note.slice(0, 100)}`,
-              to: 'ARQUIVADA',
-            },
-          ],
-          noteId: existing.id,
-        },
-        unitId: existing.unitId || req.activeUnitId || 1,
+        await tx.insert(auditLogs).values({
+          userId: req.authUser?.id ?? null,
+          userName: req.authUser?.name || 'Sistema',
+          action: 'COLLECTION_NOTE_ARCHIVED',
+          entityType: existing.titleId ? 'CONTA_RECEBER' : 'NOTA_COBRANCA',
+          entityId: String(existing.titleId || existing.id),
+          details: {
+            changes: [
+              {
+                field: 'Arquivamento de Nota de Cobrança',
+                from: `${existing.channel} · ${existing.negotiationStatus} — ${existing.note.slice(0, 100)}`,
+                to: 'ARQUIVADA',
+              },
+            ],
+            noteId: existing.id,
+          },
+          unitId: existing.unitId || req.activeUnitId || 1,
+        });
+        return row;
       });
+      if (!archived) return res.status(404).json({ error: 'Nota não encontrada.' });
 
       deps.broadcast('collection:note', { action: 'archived', id });
       res.json({ ok: true, note: archived });

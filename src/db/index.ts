@@ -9,8 +9,113 @@ declare global {
 
 const MUTATING_SQL_RE = /^\s*(INSERT|UPDATE|DELETE|WITH|MERGE)\b/i;
 const CONTROL_OR_AUDIT_SQL_RE =
-  /^\s*(BEGIN|START\s+TRANSACTION|COMMIT|ROLLBACK|SAVEPOINT|RELEASE|SET\b|SELECT\s+set_config|SHOW\b)/i;
+  /^\s*(BEGIN|START\s+TRANSACTION|COMMIT|ROLLBACK|SAVEPOINT|RELEASE|SET\b|SELECT\s+set_config|SHOW\b|RESET\b|DISCARD\b)/i;
 const AUDIT_TABLE_TARGET_RE = /\bINTO\s+(?:"?public"?\.)?"?audit_logs"?\b/i;
+const BEGIN_SQL_RE = /^\s*(BEGIN|START\s+TRANSACTION)\b/i;
+const END_TX_SQL_RE = /^\s*(COMMIT|ROLLBACK)\b/i;
+const RESET_SESSION_SQL_RE = /^\s*(RESET\s+ALL|DISCARD\s+ALL)\b/i;
+
+const SET_CONFIG_LOCAL_SQL = `SELECT
+  set_config('app.audit_user_id', $1, true),
+  set_config('app.audit_user_name', $2, true),
+  set_config('app.audit_unit_id', $3, true),
+  set_config('app.audit_route', $4, true)`;
+
+const SET_CONFIG_SESSION_SQL = `SELECT
+  set_config('app.audit_user_id', $1, false),
+  set_config('app.audit_user_name', $2, false),
+  set_config('app.audit_unit_id', $3, false),
+  set_config('app.audit_route', $4, false)`;
+
+const CLEAR_CONFIG_LOCAL_LITERAL_SQL =
+  `SELECT set_config('app.audit_user_id', '', true), set_config('app.audit_user_name', '', true), set_config('app.audit_unit_id', '', true), set_config('app.audit_route', '', true)`;
+
+const CLEAR_CONFIG_SESSION_LITERAL_SQL =
+  `SELECT set_config('app.audit_user_id', '', false), set_config('app.audit_user_name', '', false), set_config('app.audit_unit_id', '', false), set_config('app.audit_route', '', false)`;
+
+export interface AuditPoolHookStats {
+  totalPhysicalQueries: number;
+  trackedMutations: number;
+  combinedBeginConfigCount: number;
+  sessionCacheHits: number;
+  sessionConfigWrites: number;
+  implicitTxWrapped: number;
+}
+
+const auditPoolHookStats: AuditPoolHookStats = {
+  totalPhysicalQueries: 0,
+  trackedMutations: 0,
+  combinedBeginConfigCount: 0,
+  sessionCacheHits: 0,
+  sessionConfigWrites: 0,
+  implicitTxWrapped: 0,
+};
+
+export function getAuditPoolHookStats(): AuditPoolHookStats {
+  return { ...auditPoolHookStats };
+}
+
+export function resetAuditPoolHookStats(): void {
+  auditPoolHookStats.totalPhysicalQueries = 0;
+  auditPoolHookStats.trackedMutations = 0;
+  auditPoolHookStats.combinedBeginConfigCount = 0;
+  auditPoolHookStats.sessionCacheHits = 0;
+  auditPoolHookStats.sessionConfigWrites = 0;
+  auditPoolHookStats.implicitTxWrapped = 0;
+}
+
+function isTransactionPooledDatabase(): boolean {
+  if (process.env.DB_AUDIT_FORCE_LOCAL_TX === '1') return true;
+  const url = process.env.DATABASE_URL?.trim() || '';
+  return /-pooler\./i.test(url) || /pgbouncer=true/i.test(url);
+}
+
+function escapeSqlLiteral(val: string): string {
+  return `'${val.replace(/\0/g, '').replace(/'/g, "''")}'`;
+}
+
+function resolveAuditTuple(ctx: {
+  userId: number | null;
+  userName: string;
+  unitId: number | null;
+  method: string;
+  route: string;
+}): [string, string, string, string] {
+  return [
+    ctx.userId !== null && ctx.userId !== undefined ? String(ctx.userId) : '',
+    ctx.userName || 'Sistema',
+    ctx.unitId !== null && ctx.unitId !== undefined ? String(ctx.unitId) : '',
+    `${ctx.method || ''} ${ctx.route || ''}`.trim(),
+  ];
+}
+
+function buildAuditSignature(tuple: [string, string, string, string]): string {
+  return `${tuple[0]}\u001f${tuple[1]}\u001f${tuple[2]}\u001f${tuple[3]}`;
+}
+
+function buildSetConfigLiteralSql(tuple: [string, string, string, string], isLocal: boolean): string {
+  const localFlag = isLocal ? 'true' : 'false';
+  return `SELECT set_config('app.audit_user_id', ${escapeSqlLiteral(tuple[0])}, ${localFlag}), set_config('app.audit_user_name', ${escapeSqlLiteral(tuple[1])}, ${localFlag}), set_config('app.audit_unit_id', ${escapeSqlLiteral(tuple[2])}, ${localFlag}), set_config('app.audit_route', ${escapeSqlLiteral(tuple[3])}, ${localFlag})`;
+}
+
+function canCombineSimpleBegin(argsWithoutCb: unknown[]): boolean {
+  if (argsWithoutCb.length === 0) return false;
+  const first = argsWithoutCb[0];
+  if (typeof first === 'string') {
+    // Only combine when no parameter array was supplied
+    return argsWithoutCb.length === 1 || argsWithoutCb[1] === undefined;
+  }
+  if (first && typeof first === 'object') {
+    const cfg = first as QueryConfig & { rowMode?: unknown; name?: unknown };
+    return (
+      typeof cfg.text === 'string' &&
+      (!cfg.values || cfg.values.length === 0) &&
+      !cfg.name &&
+      !cfg.rowMode
+    );
+  }
+  return false;
+}
 
 function extractSqlText(queryTextOrConfig: string | QueryConfig): string {
   if (typeof queryTextOrConfig === 'string') return queryTextOrConfig;
@@ -26,95 +131,173 @@ function isTrackableMutation(sqlText: string): boolean {
 }
 
 function attachAuditPoolHooks(pool: Pool) {
-  const txStateMap = new WeakMap<PoolClient, { inTx: boolean; txConfigured: boolean }>();
+  const txStateMap = new WeakMap<
+    PoolClient,
+    { inTx: boolean; txConfigured: boolean; txSignature: string | null }
+  >();
+  // Tracks the session-level app.audit_* signature currently applied on each physical PoolClient
+  const sessionAuditMap = new WeakMap<PoolClient, string | null>();
   const hookedClients = new WeakSet<PoolClient>();
+  const forceLocalTx = isTransactionPooledDatabase();
 
   const getState = (client: PoolClient) => {
     let st = txStateMap.get(client);
     if (!st) {
-      st = { inTx: false, txConfigured: false };
+      st = { inTx: false, txConfigured: false, txSignature: null };
       txStateMap.set(client, st);
     }
     return st;
   };
 
   pool.on('acquire', (client: PoolClient) => {
-    txStateMap.set(client, { inTx: false, txConfigured: false });
+    txStateMap.set(client, { inTx: false, txConfigured: false, txSignature: null });
   });
 
   pool.on('release', (_err: Error | undefined, client: PoolClient) => {
-    txStateMap.set(client, { inTx: false, txConfigured: false });
+    txStateMap.set(client, { inTx: false, txConfigured: false, txSignature: null });
   });
 
   pool.on('connect', (client: PoolClient) => {
     if (hookedClients.has(client)) return;
     hookedClients.add(client);
+    sessionAuditMap.set(client, null);
 
     // Prevent Node.js crash ("Unhandled 'error' event") if backend drops connection while checked out
     client.on('error', (err) => {
+      sessionAuditMap.set(client, null);
       console.error('SQL PoolClient error:', err?.message || err);
     });
 
-    const origClientQuery = client.query.bind(client) as (...args: unknown[]) => unknown;
+    const rawClientQuery = client.query.bind(client) as (...args: unknown[]) => unknown;
+    const origClientQuery = (...args: unknown[]) => {
+      auditPoolHookStats.totalPhysicalQueries += 1;
+      return rawClientQuery(...args);
+    };
 
-    const applySessionAuditSettings = async () => {
-      const ctx = auditContextStorage.getStore();
-      if (!ctx) return;
-      await (origClientQuery(
-        `SELECT
-          set_config('app.audit_user_id', $1, true),
-          set_config('app.audit_user_name', $2, true),
-          set_config('app.audit_unit_id', $3, true),
-          set_config('app.audit_route', $4, true)`,
-        [
-          ctx.userId !== null && ctx.userId !== undefined ? String(ctx.userId) : '',
-          ctx.userName || 'Sistema',
-          ctx.unitId !== null && ctx.unitId !== undefined ? String(ctx.unitId) : '',
-          `${ctx.method || ''} ${ctx.route || ''}`.trim(),
-        ]
-      ) as Promise<QueryResult>);
+    const applyAuditSettings = async (
+      tuple: [string, string, string, string],
+      isLocal: boolean
+    ) => {
+      await (origClientQuery(isLocal ? SET_CONFIG_LOCAL_SQL : SET_CONFIG_SESSION_SQL, tuple) as Promise<QueryResult>);
     };
 
     const runPromised = async (argsWithoutCb: unknown[], sqlText: string): Promise<QueryResult> => {
       const state = getState(client);
       const ctx = auditContextStorage.getStore();
 
-      if (/^\s*(BEGIN|START\s+TRANSACTION)\b/i.test(sqlText)) {
-        state.inTx = true;
-        state.txConfigured = false;
-        const res = await (origClientQuery(...argsWithoutCb) as Promise<QueryResult>);
-        if (ctx) {
-          await applySessionAuditSettings();
-          state.txConfigured = true;
-        }
-        return res;
-      }
-
-      if (/^\s*(COMMIT|ROLLBACK)\b/i.test(sqlText)) {
-        state.inTx = false;
-        state.txConfigured = false;
+      if (RESET_SESSION_SQL_RE.test(sqlText)) {
+        sessionAuditMap.set(client, null);
         return (await origClientQuery(...argsWithoutCb)) as QueryResult;
       }
 
-      if (ctx && isTrackableMutation(sqlText)) {
-        ctx.dbMutationsCount += 1;
-        if (state.inTx) {
-          if (!state.txConfigured) {
-            await applySessionAuditSettings();
+      if (BEGIN_SQL_RE.test(sqlText)) {
+        state.inTx = true;
+        state.txConfigured = false;
+        state.txSignature = null;
+
+        if (ctx) {
+          const tuple = resolveAuditTuple(ctx);
+          const sig = buildAuditSignature(tuple);
+
+          // If the session already holds the exact audit tuple (direct PG), BEGIN alone is sufficient
+          if (!forceLocalTx && sessionAuditMap.get(client) === sig) {
+            auditPoolHookStats.sessionCacheHits += 1;
+            const res = (await origClientQuery(...argsWithoutCb)) as QueryResult;
             state.txConfigured = true;
+            state.txSignature = sig;
+            return res;
           }
-          return (await origClientQuery(...argsWithoutCb)) as QueryResult;
+
+          // Combine BEGIN + set_config(..., true) into a single round-trip
+          if (canCombineSimpleBegin(argsWithoutCb)) {
+            const combinedSql = `${sqlText.replace(/;\s*$/, '')}; ${buildSetConfigLiteralSql(tuple, true)}`;
+            auditPoolHookStats.combinedBeginConfigCount += 1;
+            const res = (await origClientQuery(combinedSql)) as QueryResult | QueryResult[];
+            state.txConfigured = true;
+            state.txSignature = sig;
+            return Array.isArray(res) ? res[0] : res;
+          }
+
+          const res = (await origClientQuery(...argsWithoutCb)) as QueryResult;
+          await applyAuditSettings(tuple, true);
+          state.txConfigured = true;
+          state.txSignature = sig;
+          return res;
         }
 
-        await (origClientQuery('BEGIN') as Promise<unknown>);
-        try {
-          await applySessionAuditSettings();
-          const res = await (origClientQuery(...argsWithoutCb) as Promise<QueryResult>);
-          await (origClientQuery('COMMIT') as Promise<unknown>);
+        // BEGIN without request audit context: ensure any prior session-level context cannot leak into this tx
+        if (!forceLocalTx && sessionAuditMap.get(client) !== null) {
+          if (canCombineSimpleBegin(argsWithoutCb)) {
+            const combinedSql = `${sqlText.replace(/;\s*$/, '')}; ${CLEAR_CONFIG_LOCAL_LITERAL_SQL}`;
+            auditPoolHookStats.combinedBeginConfigCount += 1;
+            const res = (await origClientQuery(combinedSql)) as QueryResult | QueryResult[];
+            return Array.isArray(res) ? res[0] : res;
+          }
+          const res = (await origClientQuery(...argsWithoutCb)) as QueryResult;
+          await (origClientQuery(CLEAR_CONFIG_LOCAL_LITERAL_SQL) as Promise<QueryResult>);
           return res;
-        } catch (err) {
-          await (origClientQuery('ROLLBACK') as Promise<unknown>).catch(() => {});
-          throw err;
+        }
+
+        return (await origClientQuery(...argsWithoutCb)) as QueryResult;
+      }
+
+      if (END_TX_SQL_RE.test(sqlText)) {
+        state.inTx = false;
+        state.txConfigured = false;
+        state.txSignature = null;
+        return (await origClientQuery(...argsWithoutCb)) as QueryResult;
+      }
+
+      if (isTrackableMutation(sqlText)) {
+        if (ctx) {
+          ctx.dbMutationsCount += 1;
+          auditPoolHookStats.trackedMutations += 1;
+          const tuple = resolveAuditTuple(ctx);
+          const sig = buildAuditSignature(tuple);
+
+          if (state.inTx) {
+            if (!state.txConfigured || state.txSignature !== sig) {
+              await applyAuditSettings(tuple, true);
+              state.txConfigured = true;
+              state.txSignature = sig;
+            }
+            return (await origClientQuery(...argsWithoutCb)) as QueryResult;
+          }
+
+          if (!forceLocalTx) {
+            // Direct PostgreSQL connection: session-level set_config with per-client cache (1-2 RTs instead of 4)
+            if (sessionAuditMap.get(client) === sig) {
+              auditPoolHookStats.sessionCacheHits += 1;
+            } else {
+              await applyAuditSettings(tuple, false);
+              sessionAuditMap.set(client, sig);
+              auditPoolHookStats.sessionConfigWrites += 1;
+            }
+            return (await origClientQuery(...argsWithoutCb)) as QueryResult;
+          }
+
+          // PgBouncer transaction-pooling fallback: combined BEGIN + set_config(..., true) + mutation + COMMIT (3 RTs)
+          auditPoolHookStats.implicitTxWrapped += 1;
+          auditPoolHookStats.combinedBeginConfigCount += 1;
+          await (origClientQuery(`BEGIN; ${buildSetConfigLiteralSql(tuple, true)}`) as Promise<unknown>);
+          try {
+            const res = (await origClientQuery(...argsWithoutCb)) as QueryResult;
+            await (origClientQuery('COMMIT') as Promise<unknown>);
+            return res;
+          } catch (err) {
+            await (origClientQuery('ROLLBACK') as Promise<unknown>).catch(() => {});
+            throw err;
+          }
+        }
+
+        // Mutation without request audit context (background jobs, seeds, cron): clear any lingering session audit state
+        if (!forceLocalTx && !state.inTx && sessionAuditMap.get(client) !== null) {
+          await (origClientQuery(CLEAR_CONFIG_SESSION_LITERAL_SQL) as Promise<QueryResult>);
+          sessionAuditMap.set(client, null);
+        } else if (state.inTx && state.txSignature !== null) {
+          await (origClientQuery(CLEAR_CONFIG_LOCAL_LITERAL_SQL) as Promise<QueryResult>);
+          state.txSignature = null;
+          state.txConfigured = false;
         }
       }
 
@@ -131,10 +314,14 @@ function attachAuditPoolHooks(pool: Pool) {
       const sqlText = extractSqlText(firstArg);
       const ctx = auditContextStorage.getStore();
       const state = getState(client);
+      const isMutation = isTrackableMutation(sqlText);
 
       const needsAuditHook =
-        /^\s*(BEGIN|START\s+TRANSACTION|COMMIT|ROLLBACK)\b/i.test(sqlText) ||
-        (Boolean(ctx) && isTrackableMutation(sqlText));
+        BEGIN_SQL_RE.test(sqlText) ||
+        END_TX_SQL_RE.test(sqlText) ||
+        RESET_SESSION_SQL_RE.test(sqlText) ||
+        (Boolean(ctx) && isMutation) ||
+        (!ctx && isMutation && !forceLocalTx && sessionAuditMap.get(client) !== null);
 
       if (!needsAuditHook && state.inTx === false) {
         return origClientQuery(...args);

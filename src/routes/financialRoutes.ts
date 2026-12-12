@@ -35,7 +35,7 @@ import {
   requireModule,
 } from '../middleware/auth.ts';
 import { iviDraftCollectionMessage } from '../services/ivi.ts';
-import { dispatchIviSectorNotification } from '../services/internalMessaging.ts';
+import { broadcastIviSectorNotification, dispatchIviSectorNotification } from '../services/internalMessaging.ts';
 import { evaluateDocumentAccess, loadFolderRulesForUser } from '../services/documentAccessService.ts';
 import { emitSantanderBoletoForTitle, emitSantanderPixForTitle } from '../services/santander.ts';
 import { phonesMatchBR, sendGotalkMessage, toPlus55UnmaskedPhone } from '../services/gotalk.ts';
@@ -88,9 +88,10 @@ async function writeTitleAudit(
   scope: string,
   entityId: number | string,
   changes: Array<{ field: string; from: string; to: string }>,
-  unitId?: number | null
+  unitId?: number | null,
+  executor: Pick<typeof db, 'insert'> = db
 ) {
-  await db.insert(auditLogs).values({
+  await executor.insert(auditLogs).values({
     userId: req.authUser?.id ?? null,
     userName: req.authUser?.name || 'Sistema',
     action,
@@ -286,91 +287,97 @@ export function registerFinancialRoutes(
       const instNum = parsePositiveIntId(b.installmentNumber) || 1;
       const totInst = parsePositiveIntId(b.totalInstallments) || 1;
 
-      const [created] = await db
-        .insert(financialTitles)
-        .values({
-          titleCode,
+      const { created, iviNotification } = await db.transaction(async (tx) => {
+        const [titleRow] = await tx
+          .insert(financialTitles)
+          .values({
+            titleCode,
+            scope,
+            titleType,
+            origin: String(b.origin || 'MANUAL'),
+            documentNumber,
+            description,
+            clientId,
+            clientName: clientRow.fullName,
+            admissionId,
+            unitId,
+            chartAccountId,
+            documentTypeId,
+            bearerId,
+            departmentId,
+            bankAccountId,
+            sellerId,
+            assignedCollaboratorId,
+            installmentNumber: instNum,
+            totalInstallments: totInst,
+            isInitialFee: false,
+            amountCents,
+            originalValueCents: amountCents,
+            currentBalanceCents: amountCents,
+            interestCents: Math.max(0, Math.round(interestVal)),
+            fineCents: Math.max(0, Math.round(fineVal)),
+            discountCents: Math.max(0, Math.round(discountVal)),
+            discountValidUntil,
+            issueDate,
+            dueDate,
+            forecastDate,
+            status: initialStatus,
+            collectionStatus: scope === 'RECEBER' ? String(b.collectionStatus || 'COBRAR') : 'EM_DIA',
+            accountingType: String(b.accountingType || 'NAO_CONTABIL'),
+            isProtested,
+            isProvision,
+            boletoProvider: 'santander',
+          })
+          .returning();
+
+        await writeTitleAudit(
+          req,
+          'CREATE_TITLE',
           scope,
-          titleType,
-          origin: String(b.origin || 'MANUAL'),
-          documentNumber,
-          description,
-          clientId,
-          clientName: clientRow.fullName,
-          admissionId,
+          titleRow.id,
+          [
+            { field: 'Documento', from: '', to: titleRow.documentNumber },
+            { field: scope === 'PAGAR' ? 'Fornecedor' : 'Parceiro', from: '', to: clientRow.fullName },
+            { field: 'Valor', from: '', to: formatCentsPtBr(titleRow.amountCents) },
+            { field: 'Vencimento', from: '', to: titleRow.dueDate.toISOString().slice(0, 10) },
+            { field: 'Status', from: '', to: titleRow.status },
+          ],
           unitId,
-          chartAccountId,
-          documentTypeId,
-          bearerId,
-          departmentId,
-          bankAccountId,
-          sellerId,
-          assignedCollaboratorId,
-          installmentNumber: instNum,
-          totalInstallments: totInst,
-          isInitialFee: false,
-          amountCents,
-          originalValueCents: amountCents,
-          currentBalanceCents: amountCents,
-          interestCents: Math.max(0, Math.round(interestVal)),
-          fineCents: Math.max(0, Math.round(fineVal)),
-          discountCents: Math.max(0, Math.round(discountVal)),
-          discountValidUntil,
-          issueDate,
-          dueDate,
-          forecastDate,
-          status: initialStatus,
-          collectionStatus: scope === 'RECEBER' ? String(b.collectionStatus || 'COBRAR') : 'EM_DIA',
-          accountingType: String(b.accountingType || 'NAO_CONTABIL'),
-          isProtested,
-          isProvision,
-          boletoProvider: 'santander',
-        })
-        .returning();
-
-      await writeTitleAudit(
-        req,
-        'CREATE_TITLE',
-        scope,
-        created.id,
-        [
-          { field: 'Documento', from: '', to: created.documentNumber },
-          { field: scope === 'PAGAR' ? 'Fornecedor' : 'Parceiro', from: '', to: clientRow.fullName },
-          { field: 'Valor', from: '', to: formatCentsPtBr(created.amountCents) },
-          { field: 'Vencimento', from: '', to: created.dueDate.toISOString().slice(0, 10) },
-          { field: 'Status', from: '', to: created.status },
-        ],
-        unitId
-      );
-
-      if (scope === 'RECEBER' && created.collectionStatus === 'COBRAR') {
-        await dispatchIviSectorNotification(
-          {
-            targetSector: 'cobranca',
-            targetUnitId: unitId,
-            relatedEntityType: 'financial_title',
-            relatedEntityId: created.id,
-            senderName: 'Ivi IA · Financeiro',
-            subject: `Novo Título em Carteira · ${clientRow.fullName}`,
-            body: `Título ${created.documentNumber} (${formatCentsPtBr(created.amountCents)}, venc. ${created.dueDate.toISOString().slice(0, 10)}) lançado para acompanhamento de Cobrança.`,
-          },
-          db,
-          deps.broadcast
+          tx
         );
-      } else {
-        await dispatchIviSectorNotification(
-          {
-            targetSector: 'financeiro',
-            targetUnitId: unitId,
-            relatedEntityType: 'financial_title',
-            relatedEntityId: created.id,
-            senderName: 'Ivi IA · Financeiro',
-            subject: `Novo Lançamento (${scope}) · ${created.documentNumber}`,
-            body: `Lançamento para ${clientRow.fullName} no valor de ${formatCentsPtBr(created.amountCents)} registrado em Administração Financeira.`,
-          },
-          db,
-          deps.broadcast
-        );
+
+        const notification =
+          scope === 'RECEBER' && titleRow.collectionStatus === 'COBRAR'
+            ? await dispatchIviSectorNotification(
+                {
+                  targetSector: 'cobranca',
+                  targetUnitId: unitId,
+                  relatedEntityType: 'financial_title',
+                  relatedEntityId: titleRow.id,
+                  senderName: 'Ivi IA · Financeiro',
+                  subject: `Novo Título em Carteira · ${clientRow.fullName}`,
+                  body: `Título ${titleRow.documentNumber} (${formatCentsPtBr(titleRow.amountCents)}, venc. ${titleRow.dueDate.toISOString().slice(0, 10)}) lançado para acompanhamento de Cobrança.`,
+                },
+                tx
+              )
+            : await dispatchIviSectorNotification(
+                {
+                  targetSector: 'financeiro',
+                  targetUnitId: unitId,
+                  relatedEntityType: 'financial_title',
+                  relatedEntityId: titleRow.id,
+                  senderName: 'Ivi IA · Financeiro',
+                  subject: `Novo Lançamento (${scope}) · ${titleRow.documentNumber}`,
+                  body: `Lançamento para ${clientRow.fullName} no valor de ${formatCentsPtBr(titleRow.amountCents)} registrado em Administração Financeira.`,
+                },
+                tx
+              );
+
+        return { created: titleRow, iviNotification: notification };
+      });
+
+      if (iviNotification) {
+        broadcastIviSectorNotification(iviNotification, deps.broadcast);
       }
 
       let finalTitle = created;
@@ -502,138 +509,141 @@ export function registerFinancialRoutes(
             : null
           : existing.assignedCollaboratorId;
 
-      const [updated] = await db
-        .update(financialTitles)
-        .set({
-          titleType,
-          documentNumber,
-          description,
-          clientId,
-          clientName: clientRow.fullName,
-          unitId: b.unitId ? Number(b.unitId) : existing.unitId,
-          chartAccountId: b.chartAccountId !== undefined ? (b.chartAccountId ? Number(b.chartAccountId) : null) : existing.chartAccountId,
-          documentTypeId: b.documentTypeId !== undefined ? (b.documentTypeId ? Number(b.documentTypeId) : null) : existing.documentTypeId,
-          bearerId: b.bearerId !== undefined ? (b.bearerId ? Number(b.bearerId) : null) : existing.bearerId,
-          departmentId: b.departmentId !== undefined ? (b.departmentId ? Number(b.departmentId) : null) : existing.departmentId,
-          bankAccountId: b.bankAccountId !== undefined ? (b.bankAccountId ? Number(b.bankAccountId) : null) : existing.bankAccountId,
-          sellerId: b.sellerId !== undefined ? (b.sellerId ? Number(b.sellerId) : null) : existing.sellerId,
-          assignedCollaboratorId: nextAssignedCollaboratorId,
-          installmentNumber:
-            !existing.parentId && !existing.recurrenceId && b.installmentNumber
-              ? Math.max(1, Number(b.installmentNumber))
-              : existing.installmentNumber,
-          totalInstallments:
-            !existing.parentId && !existing.recurrenceId && b.totalInstallments
-              ? Math.max(1, Number(b.totalInstallments))
-              : existing.totalInstallments,
-          amountCents: nextAmountCents,
-          originalValueCents: nextOriginalCents,
-          currentBalanceCents: nextBalance,
-          interestCents: b.interestCents !== undefined ? Math.max(0, Math.round(Number(b.interestCents))) : existing.interestCents,
-          fineCents: b.fineCents !== undefined ? Math.max(0, Math.round(Number(b.fineCents))) : existing.fineCents,
-          discountCents: b.discountCents !== undefined ? Math.max(0, Math.round(Number(b.discountCents))) : existing.discountCents,
-          discountValidUntil: b.discountValidUntil ? parseDateIso(b.discountValidUntil) : existing.discountValidUntil,
-          issueDate: nextIssueDate,
-          dueDate: nextDueDate,
-          forecastDate: nextForecastDate,
-          collectionStatus:
-            scope === 'RECEBER' ? String(b.collectionStatus || existing.collectionStatus || 'COBRAR') : existing.collectionStatus,
-          accountingType: String(b.accountingType || existing.accountingType || 'NAO_CONTABIL'),
-          isProtested: nextProtested,
-          isProvision: nextProvision,
-          status: nextStatus,
-          updatedAt: new Date(),
-        })
-        .where(eq(financialTitles.id, id))
-        .returning();
+      const updated = await db.transaction(async (tx) => {
+        const [titleRow] = await tx
+          .update(financialTitles)
+          .set({
+            titleType,
+            documentNumber,
+            description,
+            clientId,
+            clientName: clientRow.fullName,
+            unitId: b.unitId ? Number(b.unitId) : existing.unitId,
+            chartAccountId: b.chartAccountId !== undefined ? (b.chartAccountId ? Number(b.chartAccountId) : null) : existing.chartAccountId,
+            documentTypeId: b.documentTypeId !== undefined ? (b.documentTypeId ? Number(b.documentTypeId) : null) : existing.documentTypeId,
+            bearerId: b.bearerId !== undefined ? (b.bearerId ? Number(b.bearerId) : null) : existing.bearerId,
+            departmentId: b.departmentId !== undefined ? (b.departmentId ? Number(b.departmentId) : null) : existing.departmentId,
+            bankAccountId: b.bankAccountId !== undefined ? (b.bankAccountId ? Number(b.bankAccountId) : null) : existing.bankAccountId,
+            sellerId: b.sellerId !== undefined ? (b.sellerId ? Number(b.sellerId) : null) : existing.sellerId,
+            assignedCollaboratorId: nextAssignedCollaboratorId,
+            installmentNumber:
+              !existing.parentId && !existing.recurrenceId && b.installmentNumber
+                ? Math.max(1, Number(b.installmentNumber))
+                : existing.installmentNumber,
+            totalInstallments:
+              !existing.parentId && !existing.recurrenceId && b.totalInstallments
+                ? Math.max(1, Number(b.totalInstallments))
+                : existing.totalInstallments,
+            amountCents: nextAmountCents,
+            originalValueCents: nextOriginalCents,
+            currentBalanceCents: nextBalance,
+            interestCents: b.interestCents !== undefined ? Math.max(0, Math.round(Number(b.interestCents))) : existing.interestCents,
+            fineCents: b.fineCents !== undefined ? Math.max(0, Math.round(Number(b.fineCents))) : existing.fineCents,
+            discountCents: b.discountCents !== undefined ? Math.max(0, Math.round(Number(b.discountCents))) : existing.discountCents,
+            discountValidUntil: b.discountValidUntil ? parseDateIso(b.discountValidUntil) : existing.discountValidUntil,
+            issueDate: nextIssueDate,
+            dueDate: nextDueDate,
+            forecastDate: nextForecastDate,
+            collectionStatus:
+              scope === 'RECEBER' ? String(b.collectionStatus || existing.collectionStatus || 'COBRAR') : existing.collectionStatus,
+            accountingType: String(b.accountingType || existing.accountingType || 'NAO_CONTABIL'),
+            isProtested: nextProtested,
+            isProvision: nextProvision,
+            status: nextStatus,
+            updatedAt: new Date(),
+          })
+          .where(eq(financialTitles.id, id))
+          .returning();
 
-      const changes: Array<{ field: string; from: string; to: string }> = [];
-      if (existing.documentNumber !== updated.documentNumber) {
-        changes.push({ field: 'Nº Documento', from: existing.documentNumber, to: updated.documentNumber });
-      }
-      if (existing.description !== updated.description) {
-        changes.push({ field: 'Histórico', from: existing.description, to: updated.description });
-      }
-      if (existing.dueDate.toISOString().slice(0, 10) !== updated.dueDate.toISOString().slice(0, 10)) {
-        changes.push({
-          field: 'Vencimento',
-          from: existing.dueDate.toISOString().slice(0, 10),
-          to: updated.dueDate.toISOString().slice(0, 10),
-        });
-      }
-      const prevForecast = existing.forecastDate ? existing.forecastDate.toISOString().slice(0, 10) : '—';
-      const nextForecastStr = updated.forecastDate ? updated.forecastDate.toISOString().slice(0, 10) : '—';
-      if (prevForecast !== nextForecastStr) {
-        changes.push({ field: 'Previsão Recebimento', from: prevForecast, to: nextForecastStr });
-      }
-      if (existing.amountCents !== updated.amountCents) {
-        changes.push({
-          field: 'Valor Total',
-          from: formatCentsPtBr(existing.amountCents),
-          to: formatCentsPtBr(updated.amountCents),
-        });
-      }
-      if (existing.interestCents !== updated.interestCents) {
-        changes.push({ field: 'Juros', from: formatCentsPtBr(existing.interestCents), to: formatCentsPtBr(updated.interestCents) });
-      }
-      if (existing.fineCents !== updated.fineCents) {
-        changes.push({ field: 'Multa', from: formatCentsPtBr(existing.fineCents), to: formatCentsPtBr(updated.fineCents) });
-      }
-      if (existing.discountCents !== updated.discountCents) {
-        changes.push({ field: 'Desconto', from: formatCentsPtBr(existing.discountCents), to: formatCentsPtBr(updated.discountCents) });
-      }
-      if (existing.status !== updated.status) {
-        changes.push({ field: 'Status', from: existing.status, to: updated.status });
-      }
-      if ((existing.collectionStatus || 'COBRAR') !== (updated.collectionStatus || 'COBRAR')) {
-        changes.push({
-          field: 'Situação Cobrança',
-          from: existing.collectionStatus || 'COBRAR',
-          to: updated.collectionStatus || 'COBRAR',
-        });
-      }
-      if ((existing.assignedCollaboratorId ?? null) !== (updated.assignedCollaboratorId ?? null)) {
-        const allCollabs = await db.select().from(collaborators);
-        const cMap = new Map(allCollabs.map((c) => [c.id, c.name]));
-        const fromName = existing.assignedCollaboratorId
-          ? cMap.get(existing.assignedCollaboratorId) || `#${existing.assignedCollaboratorId}`
-          : 'Sem atribuição';
-        const toName = updated.assignedCollaboratorId
-          ? cMap.get(updated.assignedCollaboratorId) || `#${updated.assignedCollaboratorId}`
-          : 'Sem atribuição';
-        changes.push({
-          field: existing.assignedCollaboratorId ? 'Transferência de Operador' : 'Responsável Cobrança',
-          from: fromName,
-          to: toName,
-        });
-      }
-      if (changes.length === 0) {
-        changes.push({ field: 'Atualização', from: 'Dados mantidos', to: 'Classificações atualizadas' });
-      }
-
-      if (scope === 'RECEBER' && (existing.assignedCollaboratorId ?? null) !== (updated.assignedCollaboratorId ?? null)) {
-        let linkedUserId: number | null = null;
-        if (updated.assignedCollaboratorId) {
-          const [collabRow] = await db
-            .select({ userId: collaborators.userId })
-            .from(collaborators)
-            .where(eq(collaborators.id, updated.assignedCollaboratorId))
-            .limit(1);
-          linkedUserId = collabRow?.userId ?? null;
+        const changes: Array<{ field: string; from: string; to: string }> = [];
+        if (existing.documentNumber !== titleRow.documentNumber) {
+          changes.push({ field: 'Nº Documento', from: existing.documentNumber, to: titleRow.documentNumber });
         }
-        await db
-          .update(collectionCases)
-          .set({ assignedCollectorId: linkedUserId, updatedAt: new Date() })
-          .where(eq(collectionCases.titleId, id));
-      }
+        if (existing.description !== titleRow.description) {
+          changes.push({ field: 'Histórico', from: existing.description, to: titleRow.description });
+        }
+        if (existing.dueDate.toISOString().slice(0, 10) !== titleRow.dueDate.toISOString().slice(0, 10)) {
+          changes.push({
+            field: 'Vencimento',
+            from: existing.dueDate.toISOString().slice(0, 10),
+            to: titleRow.dueDate.toISOString().slice(0, 10),
+          });
+        }
+        const prevForecast = existing.forecastDate ? existing.forecastDate.toISOString().slice(0, 10) : '—';
+        const nextForecastStr = titleRow.forecastDate ? titleRow.forecastDate.toISOString().slice(0, 10) : '—';
+        if (prevForecast !== nextForecastStr) {
+          changes.push({ field: 'Previsão Recebimento', from: prevForecast, to: nextForecastStr });
+        }
+        if (existing.amountCents !== titleRow.amountCents) {
+          changes.push({
+            field: 'Valor Total',
+            from: formatCentsPtBr(existing.amountCents),
+            to: formatCentsPtBr(titleRow.amountCents),
+          });
+        }
+        if (existing.interestCents !== titleRow.interestCents) {
+          changes.push({ field: 'Juros', from: formatCentsPtBr(existing.interestCents), to: formatCentsPtBr(titleRow.interestCents) });
+        }
+        if (existing.fineCents !== titleRow.fineCents) {
+          changes.push({ field: 'Multa', from: formatCentsPtBr(existing.fineCents), to: formatCentsPtBr(titleRow.fineCents) });
+        }
+        if (existing.discountCents !== titleRow.discountCents) {
+          changes.push({ field: 'Desconto', from: formatCentsPtBr(existing.discountCents), to: formatCentsPtBr(titleRow.discountCents) });
+        }
+        if (existing.status !== titleRow.status) {
+          changes.push({ field: 'Status', from: existing.status, to: titleRow.status });
+        }
+        if ((existing.collectionStatus || 'COBRAR') !== (titleRow.collectionStatus || 'COBRAR')) {
+          changes.push({
+            field: 'Situação Cobrança',
+            from: existing.collectionStatus || 'COBRAR',
+            to: titleRow.collectionStatus || 'COBRAR',
+          });
+        }
+        if ((existing.assignedCollaboratorId ?? null) !== (titleRow.assignedCollaboratorId ?? null)) {
+          const allCollabs = await tx.select().from(collaborators);
+          const cMap = new Map(allCollabs.map((c) => [c.id, c.name]));
+          const fromName = existing.assignedCollaboratorId
+            ? cMap.get(existing.assignedCollaboratorId) || `#${existing.assignedCollaboratorId}`
+            : 'Sem atribuição';
+          const toName = titleRow.assignedCollaboratorId
+            ? cMap.get(titleRow.assignedCollaboratorId) || `#${titleRow.assignedCollaboratorId}`
+            : 'Sem atribuição';
+          changes.push({
+            field: existing.assignedCollaboratorId ? 'Transferência de Operador' : 'Responsável Cobrança',
+            from: fromName,
+            to: toName,
+          });
+        }
+        if (changes.length === 0) {
+          changes.push({ field: 'Atualização', from: 'Dados mantidos', to: 'Classificações atualizadas' });
+        }
 
-      const auditAction =
-        existing.assignedCollaboratorId &&
-        updated.assignedCollaboratorId &&
-        existing.assignedCollaboratorId !== updated.assignedCollaboratorId
-          ? 'TRANSFER_COLLECTION'
-          : 'UPDATE_TITLE';
-      await writeTitleAudit(req, auditAction, scope, id, changes, updated.unitId);
+        if (scope === 'RECEBER' && (existing.assignedCollaboratorId ?? null) !== (titleRow.assignedCollaboratorId ?? null)) {
+          let linkedUserId: number | null = null;
+          if (titleRow.assignedCollaboratorId) {
+            const [collabRow] = await tx
+              .select({ userId: collaborators.userId })
+              .from(collaborators)
+              .where(eq(collaborators.id, titleRow.assignedCollaboratorId))
+              .limit(1);
+            linkedUserId = collabRow?.userId ?? null;
+          }
+          await tx
+            .update(collectionCases)
+            .set({ assignedCollectorId: linkedUserId, updatedAt: new Date() })
+            .where(eq(collectionCases.titleId, id));
+        }
+
+        const auditAction =
+          existing.assignedCollaboratorId &&
+          titleRow.assignedCollaboratorId &&
+          existing.assignedCollaboratorId !== titleRow.assignedCollaboratorId
+            ? 'TRANSFER_COLLECTION'
+            : 'UPDATE_TITLE';
+        await writeTitleAudit(req, auditAction, scope, id, changes, titleRow.unitId, tx);
+        return titleRow;
+      });
       deps.broadcast('collection:payment', { titleId: id, operator: req.authUser?.name || 'Sistema' });
       res.json({ title: updated });
     } catch (error) {
@@ -2132,37 +2142,40 @@ export function registerFinancialRoutes(
         return res.status(403).json({ error: 'Sem permissão para editar cadastros desta unidade.' });
       }
 
-      const [updated] = await db
-        .update(clients)
-        .set({
-          fullName,
-          personNature: String(b.personNature || existing.personNature || 'PF'),
-          cpfCnpj: String(b.cpfCnpj ?? existing.cpfCnpj),
-          phone: String(b.phone ?? existing.phone),
-          whatsapp: String(b.whatsapp ?? b.phone ?? existing.whatsapp),
-          email: String(b.email ?? existing.email),
-          address: String(b.address ?? existing.address),
-          addressNumber: String(b.addressNumber ?? existing.addressNumber),
-          complement: String(b.complement ?? existing.complement),
-          neighborhood: String(b.neighborhood ?? existing.neighborhood),
-          city: String(b.city ?? existing.city),
-          state: String(b.state ?? existing.state).toUpperCase().slice(0, 2),
-          zipCode: String(b.zipCode ?? existing.zipCode),
-          notes: String(b.notes ?? existing.notes),
-        })
-        .where(eq(clients.id, id))
-        .returning();
+      const updated = await db.transaction(async (tx) => {
+        const [row] = await tx
+          .update(clients)
+          .set({
+            fullName,
+            personNature: String(b.personNature || existing.personNature || 'PF'),
+            cpfCnpj: String(b.cpfCnpj ?? existing.cpfCnpj),
+            phone: String(b.phone ?? existing.phone),
+            whatsapp: String(b.whatsapp ?? b.phone ?? existing.whatsapp),
+            email: String(b.email ?? existing.email),
+            address: String(b.address ?? existing.address),
+            addressNumber: String(b.addressNumber ?? existing.addressNumber),
+            complement: String(b.complement ?? existing.complement),
+            neighborhood: String(b.neighborhood ?? existing.neighborhood),
+            city: String(b.city ?? existing.city),
+            state: String(b.state ?? existing.state).toUpperCase().slice(0, 2),
+            zipCode: String(b.zipCode ?? existing.zipCode),
+            notes: String(b.notes ?? existing.notes),
+          })
+          .where(eq(clients.id, id))
+          .returning();
 
-      await db.insert(auditLogs).values({
-        userId: req.authUser?.id ?? null,
-        userName: req.authUser?.name || 'Sistema',
-        action: 'UPDATE_CLIENT_INLINE',
-        entityType: 'client',
-        entityId: String(id),
-        details: {
-          changes: [{ field: 'Nome / Razão Social', from: existing.fullName, to: updated.fullName }],
-        },
-        unitId: updated.unitId,
+        await tx.insert(auditLogs).values({
+          userId: req.authUser?.id ?? null,
+          userName: req.authUser?.name || 'Sistema',
+          action: 'UPDATE_CLIENT_INLINE',
+          entityType: 'client',
+          entityId: String(id),
+          details: {
+            changes: [{ field: 'Nome / Razão Social', from: existing.fullName, to: row.fullName }],
+          },
+          unitId: row.unitId,
+        });
+        return row;
       });
 
       res.json({ client: updated });
