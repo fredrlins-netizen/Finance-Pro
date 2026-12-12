@@ -1399,3 +1399,66 @@ export async function restoreFullDatabaseBackup(
 ) {
   return restoreFullDatabaseBackupFromStream(createBufferBackupSource(rawBuffer), options);
 }
+
+export const BACKUP_TEMP_PREFIXES = [
+  'fp-backup-export-',
+  'fp-backup-upload-',
+  'fp-backup-restore-',
+] as const;
+
+export const DEFAULT_BACKUP_TEMP_MAX_AGE_MS = 6 * 60 * 60 * 1000; // 6 horas
+
+export interface CleanupStaleBackupTempFilesResult {
+  scanned: number;
+  removed: string[];
+  kept: string[];
+  errors: number;
+}
+
+/**
+ * Remove sobras antigas de exportação, upload e staging de restauração em `os.tmpdir()`
+ * deixadas após reinícios abruptos (ex.: SIGKILL), preservando entradas recentes em uso.
+ */
+export async function cleanupStaleBackupTempFiles(options?: {
+  tmpDir?: string;
+  maxAgeMs?: number;
+  nowMs?: number;
+}): Promise<CleanupStaleBackupTempFilesResult> {
+  const dir = options?.tmpDir || os.tmpdir();
+  const maxAgeMs = options?.maxAgeMs ?? DEFAULT_BACKUP_TEMP_MAX_AGE_MS;
+  const nowMs = options?.nowMs ?? Date.now();
+  const cutoffMs = nowMs - Math.max(0, maxAgeMs);
+
+  const result: CleanupStaleBackupTempFilesResult = {
+    scanned: 0,
+    removed: [],
+    kept: [],
+    errors: 0,
+  };
+
+  let entries: string[];
+  try {
+    entries = await fs.promises.readdir(dir);
+  } catch {
+    return result;
+  }
+
+  for (const name of entries) {
+    if (!BACKUP_TEMP_PREFIXES.some((prefix) => name.startsWith(prefix))) continue;
+    result.scanned += 1;
+    const fullPath = path.join(dir, name);
+    try {
+      const stat = await fs.promises.lstat(fullPath);
+      if (stat.mtimeMs < cutoffMs) {
+        await fs.promises.rm(fullPath, { recursive: true, force: true });
+        result.removed.push(name);
+      } else {
+        result.kept.push(name);
+      }
+    } catch {
+      result.errors += 1;
+    }
+  }
+
+  return result;
+}

@@ -29,6 +29,7 @@ const { registerBackupRoutes } = await import('../../routes/backupRoutes.ts');
 const { openDecodedBackupStream, parseBackupJsonStream } = await import('../backupJsonStream.ts');
 const { putBucketObject } = await import('../bucketStorage.ts');
 const {
+  cleanupStaleBackupTempFiles,
   createBucketBackupSource,
   createBufferBackupSource,
   createFileBackupSource,
@@ -1064,4 +1065,71 @@ test('POST /api/admin/backup/export remove o arquivo temporário mesmo quando o 
       'nenhum arquivo fp-backup-export-* deve permanecer em os.tmpdir() após interrupção antecipada da conexão'
     );
   });
+});
+
+test('cleanupStaleBackupTempFiles remove sobras antigas de backup (export, upload e restore) e preserva recentes e alheios', async () => {
+  const sweepDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fp-backup-sweep-test-'));
+  try {
+    const nowMs = Date.now();
+    const maxAgeMs = 6 * 60 * 60 * 1000;
+    const oldTime = new Date(nowMs - 8 * 60 * 60 * 1000);
+    const recentTime = new Date(nowMs - 5 * 60 * 1000);
+    const veryOldTime = new Date(nowMs - 48 * 60 * 60 * 1000);
+
+    // Entradas antigas (órfãs) — devem ser removidas
+    const oldExport = path.join(sweepDir, 'fp-backup-export-stale.fpbackup.json.gz');
+    const oldUpload = path.join(sweepDir, 'fp-backup-upload-stale');
+    const oldRestoreDir = path.join(sweepDir, 'fp-backup-restore-stale');
+    fs.writeFileSync(oldExport, 'old-export');
+    fs.writeFileSync(oldUpload, 'old-upload');
+    fs.mkdirSync(oldRestoreDir);
+    fs.writeFileSync(path.join(oldRestoreDir, 'units.ndjson'), '{"id":1}\n');
+    fs.utimesSync(oldExport, oldTime, oldTime);
+    fs.utimesSync(oldUpload, oldTime, oldTime);
+    fs.utimesSync(oldRestoreDir, oldTime, oldTime);
+
+    // Entradas recentes (em uso) — devem ser preservadas
+    const recentExport = path.join(sweepDir, 'fp-backup-export-active.fpbackup.json.gz');
+    const recentUpload = path.join(sweepDir, 'fp-backup-upload-active');
+    const recentRestoreDir = path.join(sweepDir, 'fp-backup-restore-active');
+    fs.writeFileSync(recentExport, 'active-export');
+    fs.writeFileSync(recentUpload, 'active-upload');
+    fs.mkdirSync(recentRestoreDir);
+    fs.utimesSync(recentExport, recentTime, recentTime);
+    fs.utimesSync(recentUpload, recentTime, recentTime);
+    fs.utimesSync(recentRestoreDir, recentTime, recentTime);
+
+    // Arquivo antigo alheio — nunca pode ser tocado
+    const unrelatedFile = path.join(sweepDir, 'unrelated-temp-file.txt');
+    fs.writeFileSync(unrelatedFile, 'keep-me');
+    fs.utimesSync(unrelatedFile, veryOldTime, veryOldTime);
+
+    const result = await cleanupStaleBackupTempFiles({
+      tmpDir: sweepDir,
+      maxAgeMs,
+      nowMs,
+    });
+
+    assert.equal(result.scanned, 6);
+    assert.equal(result.errors, 0);
+    assert.deepEqual(
+      result.removed.sort(),
+      ['fp-backup-export-stale.fpbackup.json.gz', 'fp-backup-restore-stale', 'fp-backup-upload-stale']
+    );
+    assert.deepEqual(
+      result.kept.sort(),
+      ['fp-backup-export-active.fpbackup.json.gz', 'fp-backup-restore-active', 'fp-backup-upload-active']
+    );
+
+    assert.equal(fs.existsSync(oldExport), false);
+    assert.equal(fs.existsSync(oldUpload), false);
+    assert.equal(fs.existsSync(oldRestoreDir), false);
+
+    assert.equal(fs.existsSync(recentExport), true);
+    assert.equal(fs.existsSync(recentUpload), true);
+    assert.equal(fs.existsSync(recentRestoreDir), true);
+    assert.equal(fs.existsSync(unrelatedFile), true);
+  } finally {
+    fs.rmSync(sweepDir, { recursive: true, force: true });
+  }
 });

@@ -92,6 +92,7 @@ import { dispatchIviSectorNotification } from './src/services/internalMessaging.
 import { autoAuditRequestMiddleware, ensureSecuritySchemaAndAutoAudit } from './src/services/autoAudit.ts';
 import { getEntityTypeAliases, normalizeAuditLogRecord } from './src/utils/auditDiff.ts';
 import { startBackupScheduler } from './src/services/backupScheduler.ts';
+import { cleanupStaleBackupTempFiles } from './src/services/databaseBackup.ts';
 import {
   consultSenatranPossuidorDetalhes,
   getInfosimplesSafeStatus,
@@ -12986,6 +12987,16 @@ async function startServer() {
   registerTrainingDocsRoutes(app);
   registerSantanderRoutes(app, broadcast);
   void startupInitPromise.then(() => {
+    void cleanupStaleBackupTempFiles()
+      .then((res) => {
+        if (res.removed.length > 0) {
+          console.log(`[Backup] Limpeza de temporários órfãos: ${res.removed.length} entrada(s) removida(s).`);
+        }
+      })
+      .catch((err) => console.warn('[Backup] Falha ao limpar temporários antigos:', err));
+    setInterval(() => {
+      void cleanupStaleBackupTempFiles().catch(() => {});
+    }, 6 * 60 * 60 * 1000).unref();
     startBackupScheduler(broadcast, ensureSqlHostProxySocket);
     startUazapiWatchdogPoller();
     setTimeout(() => {
