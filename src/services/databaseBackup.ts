@@ -1,7 +1,114 @@
 import crypto from 'node:crypto';
+import { once } from 'node:events';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import readline from 'node:readline';
 import zlib from 'node:zlib';
 import { pool } from '../db/index.ts';
-import { putBucketObject } from './bucketStorage.ts';
+import { openDecodedBackupStream, parseBackupJsonStream } from './backupJsonStream.ts';
+import {
+  isChunkEncryptedStorageUri,
+  openBucketObjectReader,
+  openChunkEncryptedObject,
+  putBucketObject,
+  readChunkEncryptedRange,
+} from './bucketStorage.ts';
+
+export interface BackupByteSource {
+  sizeBytes: number;
+  openStream: (signal?: AbortSignal) => AsyncIterable<Buffer>;
+}
+
+/**
+ * Abre um snapshot de backup armazenado no bucket (R2 ou disco local cifrado) para leitura
+ * autenticada em streaming (valida tag GCM e SHA-256 antes do último pedaço), sem carregar
+ * o objeto inteiro na memória. Retorna null se o objeto não existir.
+ */
+export async function createBucketBackupSource(
+  sha256Hash: string,
+  storageUri?: string | null
+): Promise<BackupByteSource | null> {
+  if (isChunkEncryptedStorageUri(storageUri)) {
+    const handle = await openChunkEncryptedObject(sha256Hash, String(storageUri));
+    if (!handle) return null;
+    return {
+      sizeBytes: handle.plainSize,
+      openStream: (signal?: AbortSignal) =>
+        (async function* () {
+          if (handle.plainSize === 0) {
+            for await (const _ of readChunkEncryptedRange(handle, 0, 0, signal)) {
+              /* autentica tag do bloco vazio */
+            }
+            return;
+          }
+          const hasher = crypto.createHash('sha256');
+          for await (const { data, isLast } of readChunkEncryptedRange(handle, 0, handle.plainSize - 1, signal)) {
+            hasher.update(data);
+            if (isLast && hasher.digest('hex') !== handle.sha256Hash) {
+              throw new Error('Integridade do arquivo de backup não confirmada (SHA-256 divergente).');
+            }
+            if (data.length > 0) yield data;
+          }
+        })(),
+    };
+  }
+
+  const reader = await openBucketObjectReader(sha256Hash, storageUri);
+  if (!reader) return null;
+  return {
+    sizeBytes: reader.plainSize,
+    openStream: (signal?: AbortSignal) =>
+      (async function* () {
+        if (reader.plainSize === 0) return;
+        const hasher = crypto.createHash('sha256');
+        for await (const { data, isLast } of reader.readRange(0, reader.plainSize - 1, {
+          signal,
+          authenticate: true,
+        })) {
+          hasher.update(data);
+          if (isLast && hasher.digest('hex') !== reader.sha256Hash) {
+            throw new Error('Integridade do arquivo de backup não confirmada (SHA-256 divergente).');
+          }
+          if (data.length > 0) yield data;
+        }
+      })(),
+  };
+}
+
+/** Cria uma fonte de leitura em streaming a partir de um arquivo em disco (ex.: upload temporário). */
+export function createFileBackupSource(filePath: string, sizeBytes?: number): BackupByteSource {
+  const resolvedSize = sizeBytes ?? fs.statSync(filePath).size;
+  return {
+    sizeBytes: resolvedSize,
+    openStream: (signal?: AbortSignal) =>
+      (async function* () {
+        const stream = fs.createReadStream(filePath, { highWaterMark: 256 * 1024 });
+        try {
+          for await (const chunk of stream) {
+            if (signal?.aborted) return;
+            yield Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          }
+        } finally {
+          stream.destroy();
+        }
+      })(),
+  };
+}
+
+/** Cria uma fonte de leitura em streaming a partir de um Buffer em memória (compatibilidade). */
+export function createBufferBackupSource(rawBuffer: Buffer): BackupByteSource {
+  return {
+    sizeBytes: rawBuffer.length,
+    openStream: () =>
+      (async function* () {
+        const CHUNK = 256 * 1024;
+        for (let offset = 0; offset < rawBuffer.length; offset += CHUNK) {
+          yield rawBuffer.subarray(offset, Math.min(rawBuffer.length, offset + CHUNK));
+        }
+      })(),
+  };
+}
 
 export interface ColumnTypeMeta {
   dataType: string;
@@ -297,6 +404,9 @@ export async function createFullDatabaseBackup(options?: {
   }
 
   const tables: Record<string, Array<Record<string, unknown>>> = {};
+  for (const t of tableOrder) {
+    tables[t] = [];
+  }
   const tableRowCounts: Record<string, number> = {};
   const sequences: BackupSequenceMeta[] = [];
 
@@ -442,6 +552,280 @@ export function decodeBackupBuffer(rawBuffer: Buffer): FullDatabaseBackupPayload
   return parsed;
 }
 
+interface ScannedBackupMetadata {
+  format: string;
+  version: string;
+  createdAt: string;
+  createdBy: string;
+  databaseName: string;
+  includesUsersAndGroups: boolean;
+  includesAuditLogs: boolean;
+  tableOrder: string[];
+  checksumSha256: string;
+  computedChecksum: string;
+  observedRowCounts: Map<string, number>;
+  stagedTables: Map<string, { filePath: string; rowCount: number }>;
+}
+
+async function closeWriteStream(ws: fs.WriteStream): Promise<void> {
+  if (ws.closed) return;
+  await new Promise<void>((resolve, reject) => {
+    const onFinish = () => {
+      ws.off('error', onError);
+      resolve();
+    };
+    const onError = (err: Error) => {
+      ws.off('finish', onFinish);
+      reject(err);
+    };
+    ws.once('finish', onFinish);
+    ws.once('error', onError);
+    ws.end();
+  });
+}
+
+/**
+ * Percorre o backup em streaming (gunzip + parser JSON incremental) calculando o checksum SHA-256
+ * canônico e contagens por tabela sem manter `tables` em memória. Opcionalmente grava cada tabela
+ * elegível em arquivos NDJSON temporários (1 arquivo aberto por vez) para restauração em ordem topológica.
+ */
+async function scanBackupStream(
+  source: BackupByteSource,
+  opts?: {
+    stagingDir?: string;
+    stageableTables?: Set<string>;
+    knownTableOrder?: string[];
+  }
+): Promise<ScannedBackupMetadata> {
+  let format = '';
+  let version = '';
+  let createdAt = '';
+  let createdBy = '';
+  let databaseName = '';
+  let includesUsersAndGroups = false;
+  let includesAuditLogs = false;
+  let tableOrder: string[] | null = opts?.knownTableOrder ?? null;
+  let checksumSha256 = '';
+  let hasTablesObject = false;
+
+  const observedRowCounts = new Map<string, number>();
+  const stagedTables = new Map<string, { filePath: string; rowCount: number }>();
+
+  let hasher: crypto.Hash | null = null;
+  let needsChecksumSecondPass = false;
+  let tableIndexInJson = 0;
+  let rowIndexInTable = 0;
+
+  let activeWriteStream: fs.WriteStream | null = null;
+  let activeStagePath = '';
+  let activeStageCount = 0;
+
+  const stageable = opts?.stagingDir && opts?.stageableTables ? opts.stageableTables : null;
+
+  try {
+    await parseBackupJsonStream(openDecodedBackupStream(source.openStream()), {
+      onRootField(key, value) {
+        switch (key) {
+          case 'format':
+            format = typeof value === 'string' ? value : '';
+            break;
+          case 'version':
+            version = typeof value === 'string' ? value : '';
+            break;
+          case 'createdAt':
+            createdAt = typeof value === 'string' ? value : '';
+            break;
+          case 'createdBy':
+            createdBy = typeof value === 'string' ? value : '';
+            break;
+          case 'databaseName':
+            databaseName = typeof value === 'string' ? value : '';
+            break;
+          case 'includesUsersAndGroups':
+            includesUsersAndGroups = Boolean(value);
+            break;
+          case 'includesAuditLogs':
+            includesAuditLogs = Boolean(value);
+            break;
+          case 'tableOrder':
+            if (Array.isArray(value)) {
+              tableOrder = value.map((v) => String(v));
+            }
+            break;
+          case 'checksumSha256':
+            checksumSha256 = typeof value === 'string' ? value : '';
+            break;
+        }
+      },
+      onTablesStart() {
+        hasTablesObject = true;
+        tableIndexInJson = 0;
+        if (tableOrder !== null) {
+          hasher = crypto.createHash('sha256');
+          hasher.update(`{"tableOrder":${JSON.stringify(tableOrder)},"tables":{`, 'utf8');
+        } else {
+          // Caso raro em que `tables` aparece antes de `tableOrder` no JSON.
+          needsChecksumSecondPass = true;
+        }
+      },
+      onTableStart(tableName) {
+        observedRowCounts.set(tableName, 0);
+        rowIndexInTable = 0;
+        if (hasher) {
+          if (tableIndexInJson > 0) hasher.update(',', 'utf8');
+          hasher.update(`${JSON.stringify(tableName)}:[`, 'utf8');
+        }
+        tableIndexInJson++;
+
+        if (stageable && opts?.stagingDir && stageable.has(tableName) && /^[a-zA-Z_][a-zA-Z0-9_]*$/.test(tableName)) {
+          activeStagePath = path.join(opts.stagingDir, `${tableName}.ndjson`);
+          activeStageCount = 0;
+          activeWriteStream = fs.createWriteStream(activeStagePath, { encoding: 'utf8' });
+        }
+      },
+      async onTableRow(tableName, row) {
+        observedRowCounts.set(tableName, (observedRowCounts.get(tableName) || 0) + 1);
+        const serialized = JSON.stringify(row);
+        if (hasher) {
+          if (rowIndexInTable > 0) hasher.update(',', 'utf8');
+          hasher.update(serialized, 'utf8');
+        }
+        rowIndexInTable++;
+
+        if (activeWriteStream) {
+          activeStageCount++;
+          if (!activeWriteStream.write(`${serialized}\n`)) {
+            await once(activeWriteStream, 'drain');
+          }
+        }
+      },
+      async onTableEnd(tableName) {
+        if (hasher) {
+          hasher.update(']', 'utf8');
+        }
+        if (activeWriteStream) {
+          const ws = activeWriteStream;
+          const stagePath = activeStagePath;
+          const count = activeStageCount;
+          activeWriteStream = null;
+          activeStagePath = '';
+          activeStageCount = 0;
+          await closeWriteStream(ws);
+          if (count > 0) {
+            stagedTables.set(tableName, { filePath: stagePath, rowCount: count });
+          } else {
+            await fs.promises.unlink(stagePath).catch(() => {});
+          }
+        }
+      },
+      onTableNonArray(tableName, value) {
+        if (hasher) {
+          if (tableIndexInJson > 0) hasher.update(',', 'utf8');
+          hasher.update(`${JSON.stringify(tableName)}:${JSON.stringify(value)}`, 'utf8');
+        }
+        tableIndexInJson++;
+      },
+      onTablesEnd() {
+        if (hasher) {
+          hasher.update('}}', 'utf8');
+        }
+      },
+    });
+  } catch (err) {
+    const ws = activeWriteStream as fs.WriteStream | null;
+    if (ws) {
+      ws.destroy();
+      activeWriteStream = null;
+    }
+    throw err;
+  }
+
+  if (format !== 'financepro-full-db-backup' || !hasTablesObject || !Array.isArray(tableOrder)) {
+    throw new Error('Arquivo de backup inválido ou incompatível com o formato FinancePro.');
+  }
+
+  const finalHasher = hasher as crypto.Hash | null;
+  let computedChecksum = finalHasher ? finalHasher.digest('hex') : '';
+  if (needsChecksumSecondPass) {
+    const second = await scanBackupStream(source, { knownTableOrder: tableOrder });
+    computedChecksum = second.computedChecksum;
+  }
+
+  return {
+    format,
+    version,
+    createdAt,
+    createdBy,
+    databaseName,
+    includesUsersAndGroups,
+    includesAuditLogs,
+    tableOrder,
+    checksumSha256,
+    computedChecksum,
+    observedRowCounts,
+    stagedTables,
+  };
+}
+
+function buildInspectionResult(
+  scanned: ScannedBackupMetadata,
+  existingTables: Set<string>
+): BackupInspectionResult {
+  const checksumValid = Boolean(scanned.checksumSha256 && scanned.checksumSha256 === scanned.computedChecksum);
+  const missingInTargetSchema = scanned.tableOrder.filter((t) => !existingTables.has(t));
+
+  const tableRowCounts: Record<string, number> = {};
+  let totalRows = 0;
+  for (const t of scanned.tableOrder) {
+    const count = scanned.observedRowCounts.get(t) ?? 0;
+    tableRowCounts[t] = count;
+    totalRows += count;
+  }
+
+  const usersCount = tableRowCounts.users || 0;
+  const userGroupsCount = tableRowCounts.user_groups || 0;
+
+  const warnings: string[] = [];
+  if (!checksumValid) {
+    warnings.push('O checksum SHA-256 interno do backup não confere. O arquivo pode ter sido alterado.');
+  }
+  if (missingInTargetSchema.length > 0) {
+    warnings.push(`Tabelas ausentes no schema atual (serão ignoradas): ${missingInTargetSchema.join(', ')}`);
+  }
+  if (!scanned.includesUsersAndGroups || (usersCount === 0 && userGroupsCount === 0)) {
+    warnings.push('Este backup não contém registros de usuários ou grupos RBAC.');
+  }
+
+  return {
+    valid: checksumValid && scanned.tableOrder.length > 0,
+    format: scanned.format,
+    version: scanned.version,
+    createdAt: scanned.createdAt,
+    createdBy: scanned.createdBy,
+    databaseName: scanned.databaseName,
+    includesUsersAndGroups: scanned.includesUsersAndGroups,
+    includesAuditLogs: scanned.includesAuditLogs,
+    checksumValid,
+    checksumSha256: scanned.checksumSha256,
+    totalTables: scanned.tableOrder.length,
+    totalRows,
+    usersCount,
+    userGroupsCount,
+    tableRowCounts,
+    missingInTargetSchema,
+    warnings,
+  };
+}
+
+/**
+ * Valida um arquivo de backup em streaming (gunzip + parser JSON incremental),
+ * calculando o checksum SHA-256 canônico e o resumo por tabela com memória constante.
+ */
+export async function inspectBackupStream(source: BackupByteSource): Promise<BackupInspectionResult> {
+  const [scanned, existingTableList] = await Promise.all([scanBackupStream(source), getPublicBaseTables()]);
+  return buildInspectionResult(scanned, new Set(existingTableList));
+}
+
 export async function inspectBackupBuffer(rawBuffer: Buffer): Promise<{
   payload: FullDatabaseBackupPayload;
   inspection: BackupInspectionResult;
@@ -536,8 +920,70 @@ function buildInsertSqlAndParams(
   return { sql, values };
 }
 
-export async function restoreFullDatabaseBackup(
-  rawBuffer: Buffer,
+async function insertRowsInBatches(
+  client: { query: (sql: string, values?: unknown[]) => Promise<unknown> },
+  tableName: string,
+  cols: string[],
+  rows: Array<Record<string, unknown>>,
+  colMeta: Record<string, ColumnTypeMeta>
+): Promise<void> {
+  if (rows.length === 0 || cols.length === 0) return;
+  const maxRowsPerBatch = Math.max(1, Math.min(200, Math.floor(25000 / cols.length)));
+  for (let i = 0; i < rows.length; i += maxRowsPerBatch) {
+    const chunk = rows.slice(i, i + maxRowsPerBatch);
+    const { sql, values } = buildInsertSqlAndParams(tableName, cols, chunk, colMeta);
+    await client.query(sql, values);
+  }
+}
+
+async function insertStagedTableFromNdjson(
+  client: { query: (sql: string, values?: unknown[]) => Promise<unknown> },
+  tableName: string,
+  filePath: string,
+  colMeta: Record<string, ColumnTypeMeta>
+): Promise<number> {
+  const rs = fs.createReadStream(filePath, { encoding: 'utf8', highWaterMark: 256 * 1024 });
+  const rl = readline.createInterface({ input: rs, crlfDelay: Infinity });
+
+  let cols: string[] | null = null;
+  let maxRowsPerBatch = 100;
+  let batch: Array<Record<string, unknown>> = [];
+  let inserted = 0;
+
+  try {
+    for await (const line of rl) {
+      if (!line) continue;
+      const row = JSON.parse(line) as Record<string, unknown>;
+      if (cols === null) {
+        const sampleKeys = Object.keys(row || {});
+        cols = sampleKeys.filter((c) => c in colMeta);
+        if (cols.length === 0) return 0;
+        maxRowsPerBatch = Math.max(1, Math.min(200, Math.floor(25000 / cols.length)));
+      }
+      batch.push(row);
+      if (batch.length >= maxRowsPerBatch) {
+        const { sql, values } = buildInsertSqlAndParams(tableName, cols, batch, colMeta);
+        await client.query(sql, values);
+        inserted += batch.length;
+        batch = [];
+      }
+    }
+
+    if (batch.length > 0 && cols && cols.length > 0) {
+      const { sql, values } = buildInsertSqlAndParams(tableName, cols, batch, colMeta);
+      await client.query(sql, values);
+      inserted += batch.length;
+    }
+
+    return inserted;
+  } finally {
+    rl.close();
+    rs.destroy();
+  }
+}
+
+export async function restoreFullDatabaseBackupFromStream(
+  source: BackupByteSource,
   options: {
     actorName: string;
     actorUserId?: number | null;
@@ -557,221 +1003,236 @@ export async function restoreFullDatabaseBackup(
   const restoreUsersAndGroups = options.restoreUsersAndGroups !== false;
   const preserveBackupConfig = options.preserveBackupConfig !== false;
 
-  const { payload, inspection } = await inspectBackupBuffer(rawBuffer);
-  if (!inspection.checksumValid) {
-    throw new Error('Restauração abortada: falha na verificação de integridade SHA-256 do arquivo de backup.');
-  }
-
-  // 1. Automatic pre-restore safety snapshot before altering any table
-  const safetySnapshot = await createFullDatabaseBackup({
-    createdBy: `${options.actorName} (Pré-Restore Automático)`,
-    includeUsersAndGroups: true,
-    includeAuditLogs: true,
-    compressGzip: true,
-    saveToLocalVault: true,
-    fileNamePrefix: 'financepro_pre_restore_snapshot',
-  });
-
-  const currentTables = await getPublicBaseTables();
+  const [currentTables, currentColumnsByTable] = await Promise.all([
+    getPublicBaseTables(),
+    getColumnsMetadataByTable(),
+  ]);
   const currentTableSet = new Set(currentTables);
-  const currentColumnsByTable = await getColumnsMetadataByTable();
   const currentTopoOrder = await resolveTopologicalTableOrder(currentTables);
 
-  // Preserve backup_schedules / backup_executions and optionally users/user_groups if requested
-  const client = await pool.connect();
-  try {
-    let preservedSchedules: Array<Record<string, unknown>> = [];
-    let preservedExecutions: Array<Record<string, unknown>> = [];
-    let preservedGroups: Array<Record<string, unknown>> = [];
-    let preservedUsers: Array<Record<string, unknown>> = [];
-
-    if (preserveBackupConfig) {
-      if (currentTableSet.has('backup_schedules')) {
-        preservedSchedules = (await client.query('SELECT * FROM "backup_schedules" ORDER BY id ASC')).rows;
-      }
-      if (currentTableSet.has('backup_executions')) {
-        preservedExecutions = (await client.query('SELECT * FROM "backup_executions" ORDER BY id ASC')).rows;
-      }
-    }
-
-    if (!restoreUsersAndGroups) {
-      if (currentTableSet.has('user_groups')) {
-        preservedGroups = (await client.query('SELECT * FROM "user_groups" ORDER BY id ASC')).rows;
-      }
-      if (currentTableSet.has('users')) {
-        preservedUsers = (await client.query('SELECT * FROM "users" ORDER BY id ASC')).rows;
-      }
-    }
-
-    await client.query('BEGIN');
-    await client.query(`SELECT set_config('app.audit_skip', '1', true);`);
-
-    // Delete in reverse topological order (children before parents) using DELETE FROM
-    // so non-owner Cloud SQL runtime roles (which lack TRUNCATE privilege) can restore cleanly.
-    const deleteOrder = [...currentTopoOrder].reverse();
-    if (deleteOrder.length > 0) {
-      const deleteStatements = deleteOrder.map((t) => `DELETE FROM ${quoteIdent(t)};`).join('\n        ');
-      await client.query(`DO $$\n      BEGIN\n        ${deleteStatements}\n      END $$;`);
-    }
-
-    // Build insertion order: prefer current DB topological order intersected with backup tables
-    const backupTableSet = new Set(payload.tableOrder);
-    const insertOrder = currentTopoOrder.filter((t) => backupTableSet.has(t));
-
-    let restoredTables = 0;
-    let restoredRows = 0;
-    let usersRestored = 0;
-    let userGroupsRestored = 0;
-
-    for (const tableName of insertOrder) {
-      if (preserveBackupConfig && (tableName === 'backup_schedules' || tableName === 'backup_executions')) {
-        continue;
-      }
-      if (!restoreUsersAndGroups && (tableName === 'users' || tableName === 'user_groups')) {
-        continue;
-      }
-
-      const rows = Array.isArray(payload.tables[tableName]) ? payload.tables[tableName] : [];
-      const colMeta = currentColumnsByTable[tableName] || {};
-      const validCols = Object.keys(colMeta);
-      if (validCols.length === 0) continue;
-
-      restoredTables++;
-      if (rows.length === 0) continue;
-
-      // Keep only columns that exist in current DB table
-      const sampleKeys = Object.keys(rows[0] || {});
-      const cols = sampleKeys.filter((c) => c in colMeta);
-      if (cols.length === 0) continue;
-
-      const maxRowsPerBatch = Math.max(1, Math.min(200, Math.floor(25000 / cols.length)));
-      for (let i = 0; i < rows.length; i += maxRowsPerBatch) {
-        const chunk = rows.slice(i, i + maxRowsPerBatch);
-        const { sql, values } = buildInsertSqlAndParams(tableName, cols, chunk, colMeta);
-        await client.query(sql, values);
-      }
-
-      restoredRows += rows.length;
-      if (tableName === 'users') usersRestored = rows.length;
-      if (tableName === 'user_groups') userGroupsRestored = rows.length;
-    }
-
-    // Re-insert preserved user_groups & users if restoreUsersAndGroups === false
-    if (!restoreUsersAndGroups) {
-      const restoredUnitsRes = await client.query<{ id: number }>('SELECT id FROM "units" ORDER BY id ASC');
-      const unitIds = new Set(restoredUnitsRes.rows.map((r) => r.id));
-      const fallbackUnitId = restoredUnitsRes.rows[0]?.id ?? null;
-
-      if (preservedGroups.length > 0 && currentColumnsByTable.user_groups) {
-        const cols = Object.keys(currentColumnsByTable.user_groups);
-        const { sql, values } = buildInsertSqlAndParams('user_groups', cols, preservedGroups, currentColumnsByTable.user_groups);
-        await client.query(sql, values);
-        userGroupsRestored = preservedGroups.length;
-      }
-      if (preservedUsers.length > 0 && currentColumnsByTable.users) {
-        const groupIdsRes = await client.query<{ id: number }>('SELECT id FROM "user_groups"');
-        const validGroupIds = new Set(groupIdsRes.rows.map((r) => r.id));
-        const sanitizedUsers = preservedUsers.map((u) => ({
-          ...u,
-          group_id: u.group_id && validGroupIds.has(Number(u.group_id)) ? u.group_id : null,
-          default_unit_id:
-            u.default_unit_id && unitIds.has(Number(u.default_unit_id)) ? u.default_unit_id : fallbackUnitId,
-        }));
-        const cols = Object.keys(currentColumnsByTable.users);
-        const { sql, values } = buildInsertSqlAndParams('users', cols, sanitizedUsers, currentColumnsByTable.users);
-        await client.query(sql, values);
-        usersRestored = sanitizedUsers.length;
-      }
-    }
-
-    // Re-insert preserved backup_schedules & backup_executions if preserveBackupConfig === true
-    if (preserveBackupConfig) {
-      const validUsersRes = await client.query<{ id: number }>('SELECT id FROM "users"');
-      const validUserIds = new Set(validUsersRes.rows.map((r) => r.id));
-
-      if (preservedSchedules.length > 0 && currentColumnsByTable.backup_schedules) {
-        const sanitizedSchedules = preservedSchedules.map((s) => ({
-          ...s,
-          created_by_user_id:
-            s.created_by_user_id && validUserIds.has(Number(s.created_by_user_id))
-              ? s.created_by_user_id
-              : null,
-        }));
-        const cols = Object.keys(currentColumnsByTable.backup_schedules);
-        const { sql, values } = buildInsertSqlAndParams(
-          'backup_schedules',
-          cols,
-          sanitizedSchedules,
-          currentColumnsByTable.backup_schedules
-        );
-        await client.query(sql, values);
-      }
-
-      if (preservedExecutions.length > 0 && currentColumnsByTable.backup_executions) {
-        const validSchedsRes = await client.query<{ id: number }>('SELECT id FROM "backup_schedules"');
-        const validSchedIds = new Set(validSchedsRes.rows.map((r) => r.id));
-        const sanitizedExecs = preservedExecutions.map((e) => ({
-          ...e,
-          schedule_id:
-            e.schedule_id && validSchedIds.has(Number(e.schedule_id)) ? e.schedule_id : null,
-          executed_by_user_id:
-            e.executed_by_user_id && validUserIds.has(Number(e.executed_by_user_id))
-              ? e.executed_by_user_id
-              : null,
-        }));
-        const cols = Object.keys(currentColumnsByTable.backup_executions);
-        const { sql, values } = buildInsertSqlAndParams(
-          'backup_executions',
-          cols,
-          sanitizedExecs,
-          currentColumnsByTable.backup_executions
-        );
-        await client.query(sql, values);
-      }
-    }
-
-    // Reset all serial/identity sequences across public schema in a single server-side block
-    await client.query(`
-      DO $$
-      DECLARE
-        rec RECORD;
-        max_val BIGINT;
-      BEGIN
-        FOR rec IN
-          SELECT
-            table_name,
-            column_name,
-            pg_get_serial_sequence(quote_ident(table_schema) || '.' || quote_ident(table_name), column_name) AS seq_name
-          FROM information_schema.columns
-          WHERE table_schema = 'public'
-            AND pg_get_serial_sequence(quote_ident(table_schema) || '.' || quote_ident(table_name), column_name) IS NOT NULL
-        LOOP
-          EXECUTE format('SELECT COALESCE(MAX(%I), 0) FROM %I', rec.column_name, rec.table_name) INTO max_val;
-          IF max_val > 0 THEN
-            PERFORM setval(rec.seq_name, max_val, true);
-          ELSE
-            PERFORM setval(rec.seq_name, 1, false);
-          END IF;
-        END LOOP;
-      END $$;
-    `);
-
-    await client.query('COMMIT');
-
-    return {
-      restoredTables,
-      restoredRows,
-      usersRestored,
-      userGroupsRestored,
-      preRestoreSnapshotFileName: safetySnapshot.fileName,
-      preRestoreSnapshotSha256: safetySnapshot.sha256Hash,
-      preRestoreSnapshotUri: safetySnapshot.localVaultUri,
-      warnings: inspection.warnings,
-    };
-  } catch (err) {
-    await client.query('ROLLBACK').catch(() => {});
-    throw err;
-  } finally {
-    client.release();
+  // Seleciona apenas tabelas que realmente serão restauradas para staging em disco temporário
+  const stageableTables = new Set<string>();
+  for (const t of currentTables) {
+    if (preserveBackupConfig && (t === 'backup_schedules' || t === 'backup_executions')) continue;
+    if (!restoreUsersAndGroups && (t === 'users' || t === 'user_groups')) continue;
+    stageableTables.add(t);
   }
+
+  const stagingDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'fp-backup-restore-'));
+  try {
+    const scanned = await scanBackupStream(source, { stagingDir, stageableTables });
+    const inspection = buildInspectionResult(scanned, currentTableSet);
+    if (!inspection.checksumValid) {
+      throw new Error('Restauração abortada: falha na verificação de integridade SHA-256 do arquivo de backup.');
+    }
+
+    // 1. Automatic pre-restore safety snapshot before altering any table
+    const safetySnapshot = await createFullDatabaseBackup({
+      createdBy: `${options.actorName} (Pré-Restore Automático)`,
+      includeUsersAndGroups: true,
+      includeAuditLogs: true,
+      compressGzip: true,
+      saveToLocalVault: true,
+      fileNamePrefix: 'financepro_pre_restore_snapshot',
+    });
+
+    // Preserve backup_schedules / backup_executions and optionally users/user_groups if requested
+    const client = await pool.connect();
+    try {
+      let preservedSchedules: Array<Record<string, unknown>> = [];
+      let preservedExecutions: Array<Record<string, unknown>> = [];
+      let preservedGroups: Array<Record<string, unknown>> = [];
+      let preservedUsers: Array<Record<string, unknown>> = [];
+
+      if (preserveBackupConfig) {
+        if (currentTableSet.has('backup_schedules')) {
+          preservedSchedules = (await client.query('SELECT * FROM "backup_schedules" ORDER BY id ASC')).rows;
+        }
+        if (currentTableSet.has('backup_executions')) {
+          preservedExecutions = (await client.query('SELECT * FROM "backup_executions" ORDER BY id ASC')).rows;
+        }
+      }
+
+      if (!restoreUsersAndGroups) {
+        if (currentTableSet.has('user_groups')) {
+          preservedGroups = (await client.query('SELECT * FROM "user_groups" ORDER BY id ASC')).rows;
+        }
+        if (currentTableSet.has('users')) {
+          preservedUsers = (await client.query('SELECT * FROM "users" ORDER BY id ASC')).rows;
+        }
+      }
+
+      await client.query('BEGIN');
+      await client.query(`SELECT set_config('app.audit_skip', '1', true);`);
+
+      // Delete in reverse topological order (children before parents) using DELETE FROM
+      // so non-owner Cloud SQL runtime roles (which lack TRUNCATE privilege) can restore cleanly.
+      const deleteOrder = [...currentTopoOrder].reverse();
+      if (deleteOrder.length > 0) {
+        const deleteStatements = deleteOrder.map((t) => `DELETE FROM ${quoteIdent(t)};`).join('\n        ');
+        await client.query(`DO $$\n      BEGIN\n        ${deleteStatements}\n      END $$;`);
+      }
+
+      // Build insertion order: prefer current DB topological order intersected with backup tables
+      const backupTableSet = new Set(scanned.tableOrder);
+      const insertOrder = currentTopoOrder.filter((t) => backupTableSet.has(t));
+
+      let restoredTables = 0;
+      let restoredRows = 0;
+      let usersRestored = 0;
+      let userGroupsRestored = 0;
+
+      for (const tableName of insertOrder) {
+        if (preserveBackupConfig && (tableName === 'backup_schedules' || tableName === 'backup_executions')) {
+          continue;
+        }
+        if (!restoreUsersAndGroups && (tableName === 'users' || tableName === 'user_groups')) {
+          continue;
+        }
+
+        const colMeta = currentColumnsByTable[tableName] || {};
+        const validCols = Object.keys(colMeta);
+        if (validCols.length === 0) continue;
+
+        restoredTables++;
+        const staged = scanned.stagedTables.get(tableName);
+        if (!staged || staged.rowCount === 0) continue;
+
+        const inserted = await insertStagedTableFromNdjson(client, tableName, staged.filePath, colMeta);
+        restoredRows += inserted;
+        if (tableName === 'users') usersRestored = inserted;
+        if (tableName === 'user_groups') userGroupsRestored = inserted;
+      }
+
+      // Re-insert preserved user_groups & users if restoreUsersAndGroups === false
+      if (!restoreUsersAndGroups) {
+        const restoredUnitsRes = await client.query<{ id: number }>('SELECT id FROM "units" ORDER BY id ASC');
+        const unitIds = new Set(restoredUnitsRes.rows.map((r) => r.id));
+        const fallbackUnitId = restoredUnitsRes.rows[0]?.id ?? null;
+
+        if (preservedGroups.length > 0 && currentColumnsByTable.user_groups) {
+          const cols = Object.keys(currentColumnsByTable.user_groups);
+          await insertRowsInBatches(client, 'user_groups', cols, preservedGroups, currentColumnsByTable.user_groups);
+          userGroupsRestored = preservedGroups.length;
+        }
+        if (preservedUsers.length > 0 && currentColumnsByTable.users) {
+          const groupIdsRes = await client.query<{ id: number }>('SELECT id FROM "user_groups"');
+          const validGroupIds = new Set(groupIdsRes.rows.map((r) => r.id));
+          const sanitizedUsers = preservedUsers.map((u) => ({
+            ...u,
+            group_id: u.group_id && validGroupIds.has(Number(u.group_id)) ? u.group_id : null,
+            default_unit_id:
+              u.default_unit_id && unitIds.has(Number(u.default_unit_id)) ? u.default_unit_id : fallbackUnitId,
+          }));
+          const cols = Object.keys(currentColumnsByTable.users);
+          await insertRowsInBatches(client, 'users', cols, sanitizedUsers, currentColumnsByTable.users);
+          usersRestored = sanitizedUsers.length;
+        }
+      }
+
+      // Re-insert preserved backup_schedules & backup_executions if preserveBackupConfig === true
+      if (preserveBackupConfig) {
+        const validUsersRes = await client.query<{ id: number }>('SELECT id FROM "users"');
+        const validUserIds = new Set(validUsersRes.rows.map((r) => r.id));
+
+        if (preservedSchedules.length > 0 && currentColumnsByTable.backup_schedules) {
+          const sanitizedSchedules = preservedSchedules.map((s) => ({
+            ...s,
+            created_by_user_id:
+              s.created_by_user_id && validUserIds.has(Number(s.created_by_user_id))
+                ? s.created_by_user_id
+                : null,
+          }));
+          const cols = Object.keys(currentColumnsByTable.backup_schedules);
+          await insertRowsInBatches(
+            client,
+            'backup_schedules',
+            cols,
+            sanitizedSchedules,
+            currentColumnsByTable.backup_schedules
+          );
+        }
+
+        if (preservedExecutions.length > 0 && currentColumnsByTable.backup_executions) {
+          const validSchedsRes = await client.query<{ id: number }>('SELECT id FROM "backup_schedules"');
+          const validSchedIds = new Set(validSchedsRes.rows.map((r) => r.id));
+          const sanitizedExecs = preservedExecutions.map((e) => ({
+            ...e,
+            schedule_id:
+              e.schedule_id && validSchedIds.has(Number(e.schedule_id)) ? e.schedule_id : null,
+            executed_by_user_id:
+              e.executed_by_user_id && validUserIds.has(Number(e.executed_by_user_id))
+                ? e.executed_by_user_id
+                : null,
+          }));
+          const cols = Object.keys(currentColumnsByTable.backup_executions);
+          await insertRowsInBatches(
+            client,
+            'backup_executions',
+            cols,
+            sanitizedExecs,
+            currentColumnsByTable.backup_executions
+          );
+        }
+      }
+
+      // Reset all serial/identity sequences across public schema in a single server-side block
+      await client.query(`
+        DO $$
+        DECLARE
+          rec RECORD;
+          max_val BIGINT;
+        BEGIN
+          FOR rec IN
+            SELECT
+              table_name,
+              column_name,
+              pg_get_serial_sequence(quote_ident(table_schema) || '.' || quote_ident(table_name), column_name) AS seq_name
+            FROM information_schema.columns
+            WHERE table_schema = 'public'
+              AND pg_get_serial_sequence(quote_ident(table_schema) || '.' || quote_ident(table_name), column_name) IS NOT NULL
+          LOOP
+            EXECUTE format('SELECT COALESCE(MAX(%I), 0) FROM %I', rec.column_name, rec.table_name) INTO max_val;
+            IF max_val > 0 THEN
+              PERFORM setval(rec.seq_name, max_val, true);
+            ELSE
+              PERFORM setval(rec.seq_name, 1, false);
+            END IF;
+          END LOOP;
+        END $$;
+      `);
+
+      await client.query('COMMIT');
+
+      return {
+        restoredTables,
+        restoredRows,
+        usersRestored,
+        userGroupsRestored,
+        preRestoreSnapshotFileName: safetySnapshot.fileName,
+        preRestoreSnapshotSha256: safetySnapshot.sha256Hash,
+        preRestoreSnapshotUri: safetySnapshot.localVaultUri,
+        warnings: inspection.warnings,
+      };
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw err;
+    } finally {
+      client.release();
+    }
+  } finally {
+    await fs.promises.rm(stagingDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+export async function restoreFullDatabaseBackup(
+  rawBuffer: Buffer,
+  options: {
+    actorName: string;
+    actorUserId?: number | null;
+    restoreUsersAndGroups?: boolean;
+    preserveBackupConfig?: boolean;
+  }
+) {
+  return restoreFullDatabaseBackupFromStream(createBufferBackupSource(rawBuffer), options);
 }

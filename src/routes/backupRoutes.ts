@@ -1,10 +1,12 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
 import type { Express } from 'express';
 import { asc, desc, eq } from 'drizzle-orm';
 import multer from 'multer';
 import { db } from '../db/index.ts';
 import { auditLogs, backupExecutions, backupSchedules } from '../db/schema.ts';
 import { type AuthRequest, requireAdmin, requireAuth } from '../middleware/auth.ts';
-import { getBucketObjectBuffer } from '../services/bucketStorage.ts';
 import { streamBucketObject } from '../services/bucketObjectStream.ts';
 import {
   computeNextRunAt,
@@ -12,15 +14,21 @@ import {
   getNowInSaoPaulo,
 } from '../services/backupScheduler.ts';
 import {
+  type BackupByteSource,
+  createBucketBackupSource,
+  createFileBackupSource,
   createFullDatabaseBackup,
   getDatabaseInventory,
-  inspectBackupBuffer,
-  restoreFullDatabaseBackup,
+  inspectBackupStream,
+  restoreFullDatabaseBackupFromStream,
 } from '../services/databaseBackup.ts';
 import { parsePositiveIntId, sanitizeErrorMessage } from '../utils/validation.ts';
 
 const backupUpload = multer({
-  storage: multer.memoryStorage(),
+  storage: multer.diskStorage({
+    destination: (_req, _file, cb) => cb(null, os.tmpdir()),
+    filename: (_req, _file, cb) => cb(null, `fp-backup-upload-${crypto.randomUUID()}`),
+  }),
   limits: { fileSize: 100 * 1024 * 1024 },
 });
 
@@ -216,7 +224,7 @@ export function registerBackupRoutes(
     }
   );
 
-  // 5. Inspect backup file (dry-run validation before restore)
+  // 5. Inspect backup file (dry-run validation before restore, in streaming)
   app.post(
     '/api/admin/backup/inspect',
     requireAuth,
@@ -224,9 +232,9 @@ export function registerBackupRoutes(
     backupUpload.single('file'),
     async (req: AuthRequest, res) => {
       try {
-        let buffer: Buffer | null = null;
-        if (req.file?.buffer) {
-          buffer = req.file.buffer;
+        let source: BackupByteSource | null = null;
+        if (req.file?.path) {
+          source = createFileBackupSource(req.file.path, req.file.size);
         } else if (req.body?.executionId) {
           const execId = parsePositiveIntId(req.body.executionId);
           if (!execId) return res.status(400).json({ error: 'ID de execução inválido.' });
@@ -238,22 +246,29 @@ export function registerBackupRoutes(
           if (!exec?.localVaultSha256) {
             return res.status(404).json({ error: 'Snapshot não encontrado no servidor.' });
           }
-          buffer = await getBucketObjectBuffer(exec.localVaultSha256, exec.localVaultUri);
+          source = await createBucketBackupSource(exec.localVaultSha256, exec.localVaultUri);
+          if (!source) {
+            return res.status(404).json({ error: 'Arquivo físico do snapshot não localizado no cofre.' });
+          }
         }
 
-        if (!buffer) {
+        if (!source) {
           return res.status(400).json({ error: 'Envie um arquivo de backup (.fpbackup.json ou .json.gz) para validação.' });
         }
 
-        const { inspection } = await inspectBackupBuffer(buffer);
+        const inspection = await inspectBackupStream(source);
         res.json({ inspection });
       } catch (error) {
         res.status(400).json({ error: sanitizeErrorMessage(error, 'Arquivo de backup inválido ou corrompido.') });
+      } finally {
+        if (req.file?.path) {
+          await fs.promises.unlink(req.file.path).catch(() => {});
+        }
       }
     }
   );
 
-  // 6. Execute Full Transactional Restore
+  // 6. Execute Full Transactional Restore (streaming)
   app.post(
     '/api/admin/backup/restore',
     requireAuth,
@@ -261,13 +276,13 @@ export function registerBackupRoutes(
     backupUpload.single('file'),
     async (req: AuthRequest, res) => {
       try {
-        let buffer: Buffer | null = null;
+        let source: BackupByteSource | null = null;
         let sourceLabel = String(req.body?.sourceLabel || 'Arquivo enviado');
         let fileName = req.file?.originalname || String(req.body?.fileName || 'restore_backup.fpbackup.json.gz');
         let driveFileId = String(req.body?.driveFileId || '');
 
-        if (req.file?.buffer) {
-          buffer = req.file.buffer;
+        if (req.file?.path) {
+          source = createFileBackupSource(req.file.path, req.file.size);
         } else if (req.body?.executionId) {
           const execId = parsePositiveIntId(req.body.executionId);
           if (!execId) return res.status(400).json({ error: 'ID de execução inválido.' });
@@ -279,12 +294,15 @@ export function registerBackupRoutes(
           if (!exec?.localVaultSha256) {
             return res.status(404).json({ error: 'Snapshot não encontrado no cofre do servidor.' });
           }
-          buffer = await getBucketObjectBuffer(exec.localVaultSha256, exec.localVaultUri);
+          source = await createBucketBackupSource(exec.localVaultSha256, exec.localVaultUri);
+          if (!source) {
+            return res.status(404).json({ error: 'Arquivo físico do snapshot não localizado no cofre.' });
+          }
           fileName = exec.fileName;
           sourceLabel = 'Snapshot do Servidor';
         }
 
-        if (!buffer) {
+        if (!source) {
           return res.status(400).json({ error: 'Nenhum arquivo de backup foi fornecido para restauração.' });
         }
 
@@ -297,7 +315,7 @@ export function registerBackupRoutes(
             ? true
             : String(req.body.preserveBackupConfig) !== 'false';
 
-        const result = await restoreFullDatabaseBackup(buffer, {
+        const result = await restoreFullDatabaseBackupFromStream(source, {
           actorName: req.authUser!.name,
           actorUserId: req.authUser!.id,
           restoreUsersAndGroups,
@@ -312,7 +330,7 @@ export function registerBackupRoutes(
             cloudProvider: driveFileId ? 'google_drive' : 'local_download',
             fileName,
             driveFileId,
-            sizeBytes: buffer.length,
+            sizeBytes: source.sizeBytes,
             totalTables: result.restoredTables,
             totalRows: result.restoredRows,
             usersCount: result.usersRestored,
@@ -357,6 +375,10 @@ export function registerBackupRoutes(
         });
       } catch (error) {
         res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao executar restauração da base de dados.') });
+      } finally {
+        if (req.file?.path) {
+          await fs.promises.unlink(req.file.path).catch(() => {});
+        }
       }
     }
   );
