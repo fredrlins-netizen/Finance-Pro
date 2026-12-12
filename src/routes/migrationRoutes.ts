@@ -37,12 +37,14 @@ import {
   getBucketObjectBuffer,
   getBucketRuntimeStats,
   initiateR2MultipartUpload,
+  isChunkEncryptedStorageUri,
   purgeAllBucketObjects,
   putBucketObject,
   R2_CHUNK_ENCRYPTED_SCHEME,
   sanitizeFileName,
   validateUploadFile,
 } from '../services/bucketStorage.ts';
+import { streamChunkEncryptedObject } from '../services/bucketObjectStream.ts';
 import {
   assignIntegrativeCodesBatch,
   extractClientNameFromFolder,
@@ -2075,11 +2077,40 @@ export function registerMigrationRoutes(
         return res.status(403).json({ error: 'Permissão de download negada para este usuário ou grupo.' });
       }
 
-      const buf = await getBucketObjectBuffer(doc.sha256Hash, doc.storageUri);
-      if (!buf) return res.status(404).json({ error: 'Conteúdo binário não localizado no bucket.' });
-
       const safeName = sanitizeFileName(doc.fileName);
       const disposition = isPreview && canPreviewInline(doc.mimeType) ? 'inline' : 'attachment';
+
+      // Documentos migrados (criptografia por bloco): streaming com Range, sem carregar o arquivo inteiro.
+      if (isChunkEncryptedStorageUri(doc.storageUri)) {
+        const found = await streamChunkEncryptedObject(req, res, {
+          sha256Hash: doc.sha256Hash,
+          storageUri: doc.storageUri!,
+          expectedSizeBytes: Number(doc.sizeBytes) > 0 ? Number(doc.sizeBytes) : null,
+          headers: {
+            'Content-Type': doc.mimeType || 'application/octet-stream',
+            'Cache-Control': 'no-store, no-cache, must-revalidate, private',
+            'X-Content-Type-Options': 'nosniff',
+            'X-Integrative-Code': code,
+            'Content-Disposition': `${disposition}; filename="${safeName}"`,
+          },
+          onIntegrityFailure: async (detail) => {
+            await db.insert(auditLogs).values({
+              userId: req.authUser?.id ?? null,
+              userName: req.authUser?.name || 'Sistema',
+              action: 'DOCUMENT_INTEGRITY_FAILURE',
+              entityType: 'document',
+              entityId: String(doc.id),
+              details: { integrativeCode: code, detail },
+              unitId: doc.unitId ?? null,
+            });
+          },
+        });
+        if (!found) return res.status(404).json({ error: 'Conteúdo binário não localizado no bucket.' });
+        return;
+      }
+
+      const buf = await getBucketObjectBuffer(doc.sha256Hash, doc.storageUri);
+      if (!buf) return res.status(404).json({ error: 'Conteúdo binário não localizado no bucket.' });
       res.setHeader('Content-Type', doc.mimeType || 'application/octet-stream');
       res.setHeader('Content-Length', String(buf.length));
       res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');

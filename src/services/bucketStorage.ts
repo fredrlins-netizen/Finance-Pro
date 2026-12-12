@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { decryptR2MigrationPart, R2_MIGRATION_PART_BYTES } from './r2MigrationSecurity.ts';
+import { decryptR2MigrationPart, r2MigrationCipherSize, R2_MIGRATION_PART_BYTES } from './r2MigrationSecurity.ts';
 
 /** Esquema de URI para objetos enviados pela migração com criptografia por bloco (AES-256-GCM). */
 export const R2_CHUNK_ENCRYPTED_SCHEME = 'r2-enc-v1://';
@@ -424,7 +424,8 @@ async function fetchR2Signed(
   bucketName: string,
   objectKey?: string,
   body?: Buffer,
-  extraHeaders?: Record<string, string>
+  extraHeaders?: Record<string, string>,
+  signal?: AbortSignal
 ): Promise<Response> {
   const pathSuffix = objectKey ? `/${bucketName}/${objectKey.replace(/^\/+/, '')}` : `/${bucketName}`;
   const signed = signR2Request({
@@ -449,7 +450,7 @@ async function fetchR2Signed(
     method,
     headers: reqHeaders,
     body: body ? new Uint8Array(body) : undefined,
-    signal: AbortSignal.timeout(30000),
+    signal: signal ? AbortSignal.any([AbortSignal.timeout(30000), signal]) : AbortSignal.timeout(30000),
   });
 }
 
@@ -516,6 +517,137 @@ async function r2GetObjectBuffer(cfg: CloudflareR2Config, bucketName: string, ob
   }
   const arr = await res.arrayBuffer();
   return Buffer.from(arr);
+}
+
+async function r2HeadObjectSize(cfg: CloudflareR2Config, bucketName: string, objectKey: string): Promise<number | null> {
+  const res = await fetchR2Signed(cfg, 'HEAD', bucketName, objectKey);
+  if (res.status === 404) return null;
+  if (!res.ok) throw new Error(`Erro no HeadObject Cloudflare R2 (HTTP ${res.status}).`);
+  const rawLen = (res.headers.get('content-length') || '').trim();
+  const len = Number(rawLen);
+  if (!/^\d+$/.test(rawLen) || !Number.isSafeInteger(len)) throw new Error('Cloudflare R2 não informou o tamanho do objeto.');
+  return len;
+}
+
+/** Lê apenas o intervalo [start, end] (inclusivo) de um objeto do R2. */
+async function r2GetObjectRange(
+  cfg: CloudflareR2Config,
+  bucketName: string,
+  objectKey: string,
+  start: number,
+  end: number,
+  signal?: AbortSignal
+): Promise<Buffer> {
+  const res = await fetchR2Signed(cfg, 'GET', bucketName, objectKey, undefined, { range: `bytes=${start}-${end}` }, signal);
+  if (res.status !== 206 && res.status !== 200) {
+    throw new Error(`Erro no GetObject (Range) Cloudflare R2 (HTTP ${res.status}).`);
+  }
+  const buf = Buffer.from(await res.arrayBuffer());
+  // Se o R2 ignorar o Range (HTTP 200), recorta localmente para não corromper o bloco.
+  const slice = res.status === 200 ? buf.subarray(start, end + 1) : buf;
+  if (slice.length !== end - start + 1) {
+    throw new Error('Cloudflare R2 devolveu um bloco com tamanho inesperado.');
+  }
+  return slice;
+}
+
+/** Referência aberta de um objeto r2-enc-v1:// com o tamanho original já calculado. */
+export interface ChunkEncryptedObjectHandle {
+  cfg: CloudflareR2Config;
+  bucketName: string;
+  objectKey: string;
+  sha256Hash: string;
+  plainSize: number;
+  partCount: number;
+}
+
+export function isChunkEncryptedStorageUri(storageUri?: string | null): boolean {
+  return Boolean(storageUri && storageUri.startsWith(R2_CHUNK_ENCRYPTED_SCHEME));
+}
+
+/**
+ * Consulta o tamanho do objeto criptografado por bloco (HEAD) sem baixar o conteúdo.
+ * Retorna null se o objeto não existir no R2.
+ */
+export async function openChunkEncryptedObject(
+  sha256Hash: string,
+  storageUri: string,
+  expectedPlainSize?: number | null
+): Promise<ChunkEncryptedObjectHandle | null> {
+  const cleanHash = String(sha256Hash || '').replace(/[^a-f0-9]/gi, '').toLowerCase();
+  if (!/^[a-f0-9]{64}$/.test(cleanHash)) throw new Error('SHA-256 inválido para abrir o documento criptografado.');
+  if (!isChunkEncryptedStorageUri(storageUri)) throw new Error('Documento não usa criptografia por bloco.');
+  const cfg = getCloudflareR2Config();
+  if (!cfg) throw new Error('Cloudflare R2 não configurado para abrir o documento criptografado.');
+  const raw = storageUri.slice(R2_CHUNK_ENCRYPTED_SCHEME.length);
+  const slash = raw.indexOf('/');
+  if (slash <= 0) throw new Error('Referência de objeto criptografado inválida.');
+  const bucketName = raw.slice(0, slash);
+  const objectKey = raw.slice(slash + 1);
+
+  const cipherSize = await r2HeadObjectSize(cfg, bucketName, objectKey);
+  if (cipherSize === null) return null;
+  const sealedPart = R2_MIGRATION_PART_BYTES + 16;
+  const partCount = Math.max(1, Math.ceil(cipherSize / sealedPart));
+  const plainSize = cipherSize - partCount * 16;
+  const lastSealed = cipherSize - (partCount - 1) * sealedPart;
+  if (plainSize < 0 || lastSealed < 16 || r2MigrationCipherSize(plainSize) !== cipherSize) {
+    throw new Error('Integridade do documento R2 não confirmada (tamanho criptografado inválido).');
+  }
+  if (expectedPlainSize != null && Number(expectedPlainSize) !== plainSize) {
+    throw new Error('Integridade do documento R2 não confirmada (tamanho divergente do cadastro).');
+  }
+  return { cfg, bucketName, objectKey, sha256Hash: cleanHash, plainSize, partCount };
+}
+
+/**
+ * Descriptografa em streaming o intervalo [start, end] (inclusivo, em bytes do arquivo original).
+ * Cada bloco é lido do R2 com Range (8 MB + 16 bytes de tag GCM), autenticado e recortado.
+ * Mantém no máximo dois blocos em memória (o atual e o próximo, pré-carregado).
+ */
+export async function* readChunkEncryptedRange(
+  handle: ChunkEncryptedObjectHandle,
+  start: number,
+  end: number,
+  signal?: AbortSignal
+): AsyncGenerator<{ data: Buffer; partNumber: number; isLast: boolean }> {
+  const P = R2_MIGRATION_PART_BYTES;
+  const sealedPart = P + 16;
+  // Arquivo vazio: ainda existe 1 bloco (só a tag) que precisa ser autenticado.
+  const firstPart = handle.plainSize === 0 ? 1 : Math.floor(start / P) + 1;
+  const lastPart = handle.plainSize === 0 ? 1 : Math.floor(end / P) + 1;
+  if (handle.plainSize > 0 && (start < 0 || end < start || end >= handle.plainSize)) {
+    throw new Error('Intervalo solicitado fora do documento.');
+  }
+
+  const fetchPart = async (part: number): Promise<Buffer> => {
+    const plainLen = Math.min(P, handle.plainSize - (part - 1) * P);
+    const cipherStart = (part - 1) * sealedPart;
+    const sealed = await r2GetObjectRange(
+      handle.cfg,
+      handle.bucketName,
+      handle.objectKey,
+      cipherStart,
+      cipherStart + Math.max(0, plainLen) + 16 - 1,
+      signal
+    );
+    return decryptR2MigrationPart(sealed, handle.sha256Hash, part);
+  };
+
+  let next: Promise<Buffer> | null = fetchPart(firstPart);
+  for (let part = firstPart; part <= lastPart; part++) {
+    if (signal?.aborted) {
+      next?.catch(() => {});
+      return;
+    }
+    const current = await next!;
+    next = part < lastPart ? fetchPart(part + 1) : null;
+    next?.catch(() => {}); // evita rejeição não tratada se o consumidor parar antes
+    const partStart = (part - 1) * P;
+    const from = part === firstPart ? start - partStart : 0;
+    const to = part === lastPart ? end - partStart + 1 : current.length;
+    yield { data: handle.plainSize === 0 ? current : current.subarray(from, to), partNumber: part, isLast: part === lastPart };
+  }
 }
 
 async function r2DeleteObject(cfg: CloudflareR2Config, bucketName: string, objectKey: string): Promise<void> {
@@ -718,20 +850,23 @@ export async function getBucketObjectBuffer(
 
   // 0. Objetos da migração criptografados por bloco: só o servidor (com a chave mestra) os abre.
   if (storageUri && storageUri.startsWith(R2_CHUNK_ENCRYPTED_SCHEME)) {
-    const r2Cfg = getCloudflareR2Config();
-    if (!r2Cfg) throw new Error('Cloudflare R2 não configurado para abrir o documento criptografado.');
-    const raw = storageUri.slice(R2_CHUNK_ENCRYPTED_SCHEME.length);
-    const slash = raw.indexOf('/');
-    if (slash <= 0) throw new Error('Referência de objeto criptografado inválida.');
-    const sealed = await r2GetObjectBuffer(r2Cfg, raw.slice(0, slash), raw.slice(slash + 1));
-    if (!sealed) return null;
-    const sealedPart = R2_MIGRATION_PART_BYTES + 16;
-    const plainParts: Buffer[] = [];
-    for (let offset = 0, part = 1; offset < sealed.length; offset += sealedPart, part++) {
-      plainParts.push(decryptR2MigrationPart(sealed.subarray(offset, offset + sealedPart), cleanHash, part));
+    // Uso interno (ex.: análise por IA) que precisa do arquivo inteiro; leitura por bloco evita
+    // manter ao mesmo tempo o objeto criptografado e o texto puro na memória.
+    const handle = await openChunkEncryptedObject(cleanHash, storageUri);
+    if (!handle) return null;
+    const plain = Buffer.allocUnsafe(handle.plainSize);
+    const hasher = crypto.createHash('sha256');
+    let written = 0;
+    if (handle.plainSize === 0) {
+      for await (const _ of readChunkEncryptedRange(handle, 0, 0)) { /* autentica a tag do bloco vazio */ }
+    } else {
+      for await (const { data } of readChunkEncryptedRange(handle, 0, handle.plainSize - 1)) {
+        data.copy(plain, written);
+        hasher.update(data);
+        written += data.length;
+      }
     }
-    const plain = Buffer.concat(plainParts);
-    if (crypto.createHash('sha256').update(plain).digest('hex') !== cleanHash) {
+    if (hasher.digest('hex') !== cleanHash) {
       throw new Error('Integridade do documento R2 não confirmada (SHA-256 divergente).');
     }
     return plain;

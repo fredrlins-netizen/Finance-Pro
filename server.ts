@@ -208,11 +208,13 @@ import {
   deletePhysicalBucketObjectIfUnreferenced,
   getBucketObjectBuffer,
   getBucketRuntimeStats,
+  isChunkEncryptedStorageUri,
   putBucketObject,
   sanitizeFileName,
   tryProvisionCloudBucket,
   validateUploadFile,
 } from './src/services/bucketStorage.ts';
+import { streamChunkEncryptedObject } from './src/services/bucketObjectStream.ts';
 import { and, asc, count, desc, eq, inArray, isNull, or, sql } from 'drizzle-orm';
 
 const upload = multer({
@@ -557,6 +559,23 @@ async function ensureSqlHostProxySocket(force = false): Promise<void> {
   })();
 
   return ensureProxyPromise;
+}
+
+/** Registra na auditoria um documento r2-enc-v1 que falhou na conferência de integridade. */
+async function logDocumentIntegrityFailure(
+  req: AuthRequest,
+  doc: { id: number; unitId: number | null; fileName?: string | null } | undefined,
+  detail: string
+): Promise<void> {
+  await db.insert(auditLogs).values({
+    userId: req.authUser?.id ?? null,
+    userName: req.authUser?.name || 'Sistema',
+    action: 'DOCUMENT_INTEGRITY_FAILURE',
+    entityType: 'document_object',
+    entityId: doc ? String(doc.id) : 'desconhecido',
+    details: { detail, fileName: doc?.fileName || null },
+    unitId: doc?.unitId ?? null,
+  });
 }
 
 async function startServer() {
@@ -4834,8 +4853,9 @@ async function startServer() {
         return res.status(304).end();
       }
 
-      const buf = await getBucketObjectBuffer(cleanHash, storageUri);
-      if (!buf) return res.status(404).json({ error: 'Objeto não localizado no bucket.' });
+      const isChunkEncrypted = isChunkEncryptedStorageUri(storageUri);
+      const buf = isChunkEncrypted ? null : await getBucketObjectBuffer(cleanHash, storageUri);
+      if (!isChunkEncrypted && !buf) return res.status(404).json({ error: 'Objeto não localizado no bucket.' });
 
       const rawMime =
         permittedDoc?.mimeType ||
@@ -4859,8 +4879,26 @@ async function startServer() {
       );
       const disposition = !isDangerousActiveMime && req.query.preview === '1' && canPreviewInline(mime) ? 'inline' : 'attachment';
 
+      if (isChunkEncrypted) {
+        // Só documentos migrados usam r2-enc-v1://, então permittedDoc está definido aqui.
+        const found = await streamChunkEncryptedObject(req, res, {
+          sha256Hash: cleanHash,
+          storageUri: storageUri!,
+          expectedSizeBytes: Number(permittedDoc?.sizeBytes) > 0 ? Number(permittedDoc?.sizeBytes) : null,
+          headers: {
+            'Content-Type': mime,
+            'Cache-Control': 'no-store, no-cache, must-revalidate, private',
+            'X-Content-Type-Options': 'nosniff',
+            'Content-Disposition': `${disposition}; filename="${fileName}"`,
+          },
+          onIntegrityFailure: (detail) => logDocumentIntegrityFailure(req, permittedDoc, detail),
+        });
+        if (!found) return res.status(404).json({ error: 'Objeto não localizado no bucket.' });
+        return;
+      }
+
       res.setHeader('Content-Type', mime);
-      res.setHeader('Content-Length', String(buf.length));
+      res.setHeader('Content-Length', String(buf!.length));
       res.setHeader('ETag', etag);
       res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
       res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -5245,7 +5283,8 @@ async function startServer() {
         return res.status(304).end();
       }
 
-      const buf = await getBucketObjectBuffer(doc.sha256Hash, doc.storageUri);
+      const isChunkEncrypted = isChunkEncryptedStorageUri(doc.storageUri);
+      const buf = isChunkEncrypted ? null : await getBucketObjectBuffer(doc.sha256Hash, doc.storageUri);
       const safeName = sanitizeFileName(doc.fileName);
       const disposition =
         isPrintMode || (isPreview && canPreviewInline(doc.mimeType)) ? 'inline' : 'attachment';
@@ -5277,6 +5316,22 @@ async function startServer() {
       res.setHeader('X-Content-Type-Options', 'nosniff');
       res.setHeader('X-Document-Print-Allowed', eff.print ? '1' : '0');
       res.setHeader('X-Document-Download-Allowed', eff.download ? '1' : '0');
+
+      // Documentos migrados (r2-enc-v1://): streaming por bloco com suporte a Range, sem carregar o arquivo inteiro.
+      if (isChunkEncrypted) {
+        const found = await streamChunkEncryptedObject(req, res, {
+          sha256Hash: doc.sha256Hash,
+          storageUri: doc.storageUri,
+          expectedSizeBytes: Number(doc.sizeBytes) > 0 ? Number(doc.sizeBytes) : null,
+          headers: {
+            'Content-Type': doc.mimeType || 'application/octet-stream',
+            'Content-Disposition': `${disposition}; filename="${safeName}"`,
+          },
+          onIntegrityFailure: (detail) => logDocumentIntegrityFailure(req, doc, detail),
+        });
+        if (!found) return res.status(404).json({ error: 'Conteúdo binário não localizado no bucket.' });
+        return;
+      }
 
       if (buf) {
         res.setHeader('Content-Type', doc.mimeType || 'application/octet-stream');
