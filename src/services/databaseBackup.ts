@@ -7,6 +7,7 @@ import readline from 'node:readline';
 import { Transform, type Writable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import zlib from 'node:zlib';
+import type { Pool } from 'pg';
 import { pool } from '../db/index.ts';
 import { openDecodedBackupStream, parseBackupJsonStream } from './backupJsonStream.ts';
 import {
@@ -434,7 +435,10 @@ export async function createFullDatabaseBackup(options?: {
   keepTempFile?: boolean;
   /** Quantidade de linhas lidas por lote via cursor PostgreSQL (padrão: 250). */
   batchSize?: number;
+  /** Pool PostgreSQL alternativo (usado em testes isolados; padrão: pool da aplicação). */
+  dbPool?: Pool;
 }): Promise<CreatedBackupArtifact> {
+  const activePool = options?.dbPool ?? pool;
   const createdBy = options?.createdBy || 'Sistema';
   const includeUsersAndGroups = options?.includeUsersAndGroups !== false;
   const includeAuditLogs = options?.includeAuditLogs !== false;
@@ -497,7 +501,7 @@ export async function createFullDatabaseBackup(options?: {
   let writerEnded = false;
 
   try {
-    const client = await pool.connect();
+    const client = await activePool.connect();
     let inTx = false;
     try {
       await client.query('BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY');
@@ -969,8 +973,15 @@ function buildInspectionResult(
  * Valida um arquivo de backup em streaming (gunzip + parser JSON incremental),
  * calculando o checksum SHA-256 canônico e o resumo por tabela com memória constante.
  */
-export async function inspectBackupStream(source: BackupByteSource): Promise<BackupInspectionResult> {
-  const [scanned, existingTableList] = await Promise.all([scanBackupStream(source), getPublicBaseTables()]);
+export async function inspectBackupStream(
+  source: BackupByteSource,
+  options?: { dbPool?: Pool }
+): Promise<BackupInspectionResult> {
+  const activePool = options?.dbPool ?? pool;
+  const [scanned, existingTableList] = await Promise.all([
+    scanBackupStream(source),
+    getPublicBaseTables(activePool),
+  ]);
   return buildInspectionResult(scanned, new Set(existingTableList));
 }
 
@@ -1137,6 +1148,8 @@ export async function restoreFullDatabaseBackupFromStream(
     actorUserId?: number | null;
     restoreUsersAndGroups?: boolean;
     preserveBackupConfig?: boolean;
+    /** Pool PostgreSQL alternativo (usado em testes isolados; padrão: pool da aplicação). */
+    dbPool?: Pool;
   }
 ): Promise<{
   restoredTables: number;
@@ -1148,15 +1161,16 @@ export async function restoreFullDatabaseBackupFromStream(
   preRestoreSnapshotUri: string;
   warnings: string[];
 }> {
+  const activePool = options.dbPool ?? pool;
   const restoreUsersAndGroups = options.restoreUsersAndGroups !== false;
   const preserveBackupConfig = options.preserveBackupConfig !== false;
 
   const [currentTables, currentColumnsByTable] = await Promise.all([
-    getPublicBaseTables(),
-    getColumnsMetadataByTable(),
+    getPublicBaseTables(activePool),
+    getColumnsMetadataByTable(activePool),
   ]);
   const currentTableSet = new Set(currentTables);
-  const currentTopoOrder = await resolveTopologicalTableOrder(currentTables);
+  const currentTopoOrder = await resolveTopologicalTableOrder(currentTables, activePool);
 
   // Seleciona apenas tabelas que realmente serão restauradas para staging em disco temporário
   const stageableTables = new Set<string>();
@@ -1182,10 +1196,11 @@ export async function restoreFullDatabaseBackupFromStream(
       compressGzip: true,
       saveToLocalVault: true,
       fileNamePrefix: 'financepro_pre_restore_snapshot',
+      dbPool: activePool,
     });
 
     // Preserve backup_schedules / backup_executions and optionally users/user_groups if requested
-    const client = await pool.connect();
+    const client = await activePool.connect();
     try {
       let preservedSchedules: Array<Record<string, unknown>> = [];
       let preservedExecutions: Array<Record<string, unknown>> = [];

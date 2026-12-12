@@ -9,6 +9,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
+import { Pool } from 'pg';
 
 // Isola o bucket local numa pasta temporária sem R2 e com chave efêmera
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'backup-stream-test-'));
@@ -17,6 +18,7 @@ process.chdir(tmpDir);
 for (const k of ['R2_ACCOUNT_ID', 'R2_ENDPOINT', 'CLOUDFLARE_ACCOUNT_ID']) delete process.env[k];
 process.env.ENCRYPTION_KEY = crypto.randomBytes(32).toString('hex');
 
+const { pool } = await import('../../db/index.ts');
 const { openDecodedBackupStream, parseBackupJsonStream } = await import('../backupJsonStream.ts');
 const { putBucketObject } = await import('../bucketStorage.ts');
 const {
@@ -407,4 +409,475 @@ test('createFullDatabaseBackup com keepTempFile=false (padrão) salva no bucket 
   assert.equal(inspection.checksumValid, true);
   assert.equal(inspection.usersCount, 0);
   assert.equal(inspection.userGroupsCount, 0);
+});
+
+function createPoolForDatabase(dbName: string): Pool {
+  const connectionString = process.env.DATABASE_URL?.trim();
+  if (connectionString) {
+    const url = new URL(connectionString);
+    url.pathname = `/${dbName}`;
+    return new Pool({ connectionString: url.toString(), max: 5 });
+  }
+  return new Pool({
+    host: process.env.SQL_HOST,
+    user: process.env.SQL_USER,
+    password: process.env.SQL_PASSWORD,
+    database: dbName,
+    max: 5,
+  });
+}
+
+async function withIsolatedTempDatabase(fn: (tempPool: Pool, dbName: string) => Promise<void>): Promise<void> {
+  const dbName = `fp_restore_test_${crypto.randomBytes(6).toString('hex')}`;
+  await pool.query(`CREATE DATABASE "${dbName}"`);
+  const tempPool = createPoolForDatabase(dbName);
+  try {
+    await fn(tempPool, dbName);
+  } finally {
+    await tempPool.end().catch(() => {});
+    await pool.query(`DROP DATABASE IF EXISTS "${dbName}" WITH (FORCE)`).catch(() => {});
+  }
+}
+
+async function setupIsolatedRestoreSchema(tempPool: Pool): Promise<void> {
+  await tempPool.query(`
+    CREATE TABLE units (
+      id SERIAL PRIMARY KEY,
+      name TEXT NOT NULL,
+      settings JSONB NOT NULL DEFAULT '{}'::jsonb
+    );
+
+    CREATE TABLE user_groups (
+      id SERIAL PRIMARY KEY,
+      name TEXT NOT NULL UNIQUE,
+      module_permissions JSONB NOT NULL DEFAULT '{}'::jsonb
+    );
+
+    CREATE TABLE users (
+      id SERIAL PRIMARY KEY,
+      email TEXT NOT NULL UNIQUE,
+      name TEXT NOT NULL,
+      group_id INTEGER REFERENCES user_groups(id),
+      default_unit_id INTEGER REFERENCES units(id)
+    );
+
+    CREATE TABLE clients (
+      id SERIAL PRIMARY KEY,
+      unit_id INTEGER NOT NULL REFERENCES units(id),
+      name TEXT NOT NULL,
+      metadata JSONB
+    );
+
+    CREATE TABLE client_documents (
+      id SERIAL PRIMARY KEY,
+      client_id INTEGER NOT NULL REFERENCES clients(id),
+      title TEXT NOT NULL,
+      file_bytes BYTEA,
+      tags JSONB NOT NULL DEFAULT '[]'::jsonb
+    );
+
+    CREATE TABLE empty_notes (
+      id SERIAL PRIMARY KEY,
+      note TEXT NOT NULL
+    );
+
+    CREATE TABLE backup_schedules (
+      id SERIAL PRIMARY KEY,
+      name TEXT NOT NULL,
+      days_of_week JSONB NOT NULL DEFAULT '[]'::jsonb,
+      created_by_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL
+    );
+
+    CREATE TABLE backup_executions (
+      id SERIAL PRIMARY KEY,
+      schedule_id INTEGER REFERENCES backup_schedules(id) ON DELETE SET NULL,
+      file_name TEXT NOT NULL,
+      tables_summary_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+      executed_by_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL
+    );
+  `);
+}
+
+async function seedIsolatedInitialData(tempPool: Pool): Promise<{ initialBinary: Buffer }> {
+  const initialBinary = Buffer.from([0xde, 0xad, 0xbe, 0xef, 0x00, 0x42]);
+  await tempPool.query(
+    `INSERT INTO units (id, name, settings) VALUES
+      (10, 'Unidade Mantida Pré-Restore', '{"region":"sudeste"}'::jsonb),
+      (99, 'Unidade Antiga Removida', '{"region":"norte"}'::jsonb)`
+  );
+  await tempPool.query(
+    `INSERT INTO user_groups (id, name, module_permissions) VALUES
+      (7, 'Grupo Preservado', '{"backup":true,"admin":true}'::jsonb)`
+  );
+  await tempPool.query(
+    `INSERT INTO users (id, email, name, group_id, default_unit_id) VALUES
+      (50, 'admin@preservado.local', 'Admin Preservado', 7, 10),
+      (51, 'operador@preservado.local', 'Operador Unidade Antiga', 7, 99)`
+  );
+  await tempPool.query(
+    `INSERT INTO clients (id, unit_id, name, metadata) VALUES
+      (1, 99, 'Cliente Original Pré-Restore', '{"origin":"pre_restore"}'::jsonb)`
+  );
+  await tempPool.query(
+    `INSERT INTO client_documents (id, client_id, title, file_bytes, tags) VALUES
+      (1, 1, 'Documento Original', $1, '["original"]'::jsonb)`,
+    [initialBinary]
+  );
+  await tempPool.query(`INSERT INTO empty_notes (id, note) VALUES (15, 'Nota que será limpa')`);
+  await tempPool.query(`SELECT setval(pg_get_serial_sequence('public.empty_notes', 'id'), 15, true)`);
+  await tempPool.query(
+    `INSERT INTO backup_schedules (id, name, days_of_week, created_by_user_id) VALUES
+      (30, 'Agendamento Diário Preservado', '[1,3,5]'::jsonb, 50)`
+  );
+  await tempPool.query(
+    `INSERT INTO backup_executions (id, schedule_id, file_name, tables_summary_json, executed_by_user_id) VALUES
+      (40, 30, 'snapshot_anterior.fpbackup.json.gz', '{"units":2,"clients":1}'::jsonb, 50)`
+  );
+  return { initialBinary };
+}
+
+function buildGzBackupFile(
+  filePath: string,
+  tableOrder: string[],
+  tables: Record<string, Array<Record<string, unknown>>>
+): void {
+  const canonical = JSON.stringify({ tableOrder, tables });
+  const checksumSha256 = crypto.createHash('sha256').update(canonical, 'utf8').digest('hex');
+  const tableRowCounts: Record<string, number> = {};
+  for (const t of tableOrder) {
+    tableRowCounts[t] = Array.isArray(tables[t]) ? tables[t].length : 0;
+  }
+
+  const payload = {
+    format: 'financepro-full-db-backup',
+    version: '1.0',
+    createdAt: '2026-12-12T12:00:00.000Z',
+    createdBy: 'Teste Integração Isolado',
+    databaseName: 'isolated_test_db',
+    includesUsersAndGroups: true,
+    includesAuditLogs: false,
+    tableOrder,
+    sequences: [],
+    tableRowCounts,
+    columnTypes: {},
+    tables,
+    checksumSha256,
+  };
+
+  fs.writeFileSync(filePath, zlib.gzipSync(Buffer.from(JSON.stringify(payload), 'utf8')));
+}
+
+test('restoreFullDatabaseBackupFromStream executa COMMIT em banco temporário isolado com FKs fora de ordem, lotes, bytea/jsonb, preservação e sequences', async () => {
+  await withIsolatedTempDatabase(async (tempPool) => {
+    await setupIsolatedRestoreSchema(tempPool);
+    await seedIsolatedInitialData(tempPool);
+
+    // 225 clientes (> 200) para forçar múltiplos lotes em insertStagedTableFromNdjson,
+    // com o último ID em 500 para validar o reajuste de sequence acima de lacunas.
+    const restoredClients = Array.from({ length: 225 }, (_, i) => {
+      const id = i === 224 ? 500 : i + 1;
+      return {
+        id,
+        unit_id: i % 2 === 0 ? 10 : 20,
+        name: `Cliente Restaurado #${id}`,
+        metadata:
+          i === 0
+            ? null
+            : {
+                tier: i % 3 === 0 ? 'ouro' : 'prata',
+                scores: [i, i + 1],
+                note: `ação "especial" \\ #${id}`,
+              },
+      };
+    });
+
+    const expectedBinary = Buffer.concat([
+      Buffer.from([0x00, 0x01, 0x02, 0x7f, 0x80, 0xfe, 0xff]),
+      Buffer.from('conteudo-binario-com-acento-çãé', 'utf8'),
+    ]);
+
+    // Chaves em `tables` deliberadamente fora da ordem topológica (filhas e netas antes dos pais)
+    const tables: Record<string, Array<Record<string, unknown>>> = {
+      client_documents: [
+        {
+          id: 77,
+          client_id: 500,
+          title: 'Contrato Assinado PDF',
+          file_bytes: { __fpByteaBase64: expectedBinary.toString('base64') },
+          tags: ['contrato', 'assinado', 'café "2026" \\ ok'],
+        },
+        {
+          id: 12,
+          client_id: 1,
+          title: 'Ficha Sem Anexo',
+          file_bytes: null,
+          tags: [],
+        },
+      ],
+      clients: restoredClients,
+      backup_executions: [
+        {
+          id: 999,
+          schedule_id: 888,
+          file_name: 'nao_deve_sobrescrever.fpbackup.json.gz',
+          tables_summary_json: { units: 999 },
+          executed_by_user_id: 777,
+        },
+      ],
+      backup_schedules: [
+        {
+          id: 888,
+          name: 'Agendamento do Backup (Ignorado)',
+          days_of_week: [0],
+          created_by_user_id: 777,
+        },
+      ],
+      users: [
+        {
+          id: 777,
+          email: 'backup@ignorado.local',
+          name: 'Usuário do Backup (Ignorado)',
+          group_id: 666,
+          default_unit_id: 20,
+        },
+      ],
+      user_groups: [
+        {
+          id: 666,
+          name: 'Grupo do Backup (Ignorado)',
+          module_permissions: { all: false },
+        },
+      ],
+      empty_notes: [],
+      units: [
+        {
+          id: 10,
+          name: 'Unidade São Paulo — Restaurada',
+          settings: { timezone: 'America/Sao_Paulo', quotas: { maxDocs: 500 } },
+        },
+        {
+          id: 20,
+          name: 'Unidade Curitiba — Restaurada',
+          settings: { timezone: 'America/Sao_Paulo', active: true },
+        },
+      ],
+    };
+
+    const tableOrder = Object.keys(tables);
+    const gzPath = path.join(tmpDir, 'isolated_e2e_restore.fpbackup.json.gz');
+    buildGzBackupFile(gzPath, tableOrder, tables);
+
+    const beforeStaging = fs.readdirSync(os.tmpdir()).filter((d) => d.startsWith('fp-backup-restore-'));
+
+    const result = await restoreFullDatabaseBackupFromStream(createFileBackupSource(gzPath), {
+      actorName: 'Teste E2E Isolado',
+      restoreUsersAndGroups: false,
+      preserveBackupConfig: true,
+      dbPool: tempPool,
+    });
+
+    const afterStaging = fs.readdirSync(os.tmpdir()).filter((d) => d.startsWith('fp-backup-restore-'));
+    assert.deepEqual(afterStaging, beforeStaging, 'diretório de staging deve ser limpo após COMMIT');
+
+    // Contagens retornadas
+    assert.equal(result.restoredTables, 4); // units, clients, client_documents, empty_notes
+    assert.equal(result.restoredRows, 2 + 225 + 2);
+    assert.equal(result.usersRestored, 2);
+    assert.equal(result.userGroupsRestored, 1);
+    assert.ok(result.preRestoreSnapshotSha256.length === 64);
+    assert.ok(result.preRestoreSnapshotUri.startsWith('bucket://'));
+
+    // Snapshot pré-restore automático está salvo no cofre e válido
+    const preRestoreSource = await createBucketBackupSource(
+      result.preRestoreSnapshotSha256,
+      result.preRestoreSnapshotUri
+    );
+    assert.ok(preRestoreSource);
+    const preRestoreInspection = await inspectBackupStream(preRestoreSource, { dbPool: tempPool });
+    assert.equal(preRestoreInspection.valid, true);
+    assert.equal(preRestoreInspection.checksumValid, true);
+    assert.equal(preRestoreInspection.tableRowCounts.units, 2);
+    assert.equal(preRestoreInspection.tableRowCounts.clients, 1);
+
+    // Verifica dados restaurados (units, clients, client_documents, empty_notes)
+    const unitsRes = await tempPool.query('SELECT id, name, settings FROM units ORDER BY id ASC');
+    assert.deepEqual(unitsRes.rows, [
+      {
+        id: 10,
+        name: 'Unidade São Paulo — Restaurada',
+        settings: { timezone: 'America/Sao_Paulo', quotas: { maxDocs: 500 } },
+      },
+      {
+        id: 20,
+        name: 'Unidade Curitiba — Restaurada',
+        settings: { timezone: 'America/Sao_Paulo', active: true },
+      },
+    ]);
+
+    const clientsCountRes = await tempPool.query<{ cnt: string }>('SELECT COUNT(*)::text AS cnt FROM clients');
+    assert.equal(Number(clientsCountRes.rows[0].cnt), 225);
+
+    const sampleClientsRes = await tempPool.query(
+      'SELECT id, unit_id, name, metadata FROM clients WHERE id IN (1, 2, 500) ORDER BY id ASC'
+    );
+    assert.equal(sampleClientsRes.rows[0].metadata, null);
+    assert.deepEqual(sampleClientsRes.rows[1].metadata, {
+      tier: 'prata',
+      scores: [1, 2],
+      note: 'ação "especial" \\ #2',
+    });
+    assert.equal(sampleClientsRes.rows[2].id, 500);
+    assert.equal(sampleClientsRes.rows[2].unit_id, 10);
+
+    const docsRes = await tempPool.query(
+      'SELECT id, client_id, title, file_bytes, tags FROM client_documents ORDER BY id ASC'
+    );
+    assert.equal(docsRes.rows.length, 2);
+    assert.equal(docsRes.rows[0].id, 12);
+    assert.equal(docsRes.rows[0].file_bytes, null);
+    assert.deepEqual(docsRes.rows[0].tags, []);
+    assert.equal(docsRes.rows[1].id, 77);
+    assert.equal(docsRes.rows[1].client_id, 500);
+    assert.ok(Buffer.isBuffer(docsRes.rows[1].file_bytes));
+    assert.equal(Buffer.compare(docsRes.rows[1].file_bytes, expectedBinary), 0);
+    assert.deepEqual(docsRes.rows[1].tags, ['contrato', 'assinado', 'café "2026" \\ ok']);
+
+    const emptyNotesRes = await tempPool.query('SELECT * FROM empty_notes');
+    assert.equal(emptyNotesRes.rows.length, 0);
+
+    // Verifica preservação de user_groups, users, backup_schedules e backup_executions
+    const groupsRes = await tempPool.query('SELECT id, name, module_permissions FROM user_groups ORDER BY id ASC');
+    assert.deepEqual(groupsRes.rows, [
+      { id: 7, name: 'Grupo Preservado', module_permissions: { backup: true, admin: true } },
+    ]);
+
+    const usersRes = await tempPool.query(
+      'SELECT id, email, name, group_id, default_unit_id FROM users ORDER BY id ASC'
+    );
+    assert.deepEqual(usersRes.rows, [
+      { id: 50, email: 'admin@preservado.local', name: 'Admin Preservado', group_id: 7, default_unit_id: 10 },
+      // default_unit_id=99 (unidade removida) deve ter feito fallback para a primeira unidade restaurada (10)
+      { id: 51, email: 'operador@preservado.local', name: 'Operador Unidade Antiga', group_id: 7, default_unit_id: 10 },
+    ]);
+
+    const schedRes = await tempPool.query(
+      'SELECT id, name, days_of_week, created_by_user_id FROM backup_schedules ORDER BY id ASC'
+    );
+    assert.deepEqual(schedRes.rows, [
+      { id: 30, name: 'Agendamento Diário Preservado', days_of_week: [1, 3, 5], created_by_user_id: 50 },
+    ]);
+
+    const execRes = await tempPool.query(
+      'SELECT id, schedule_id, file_name, tables_summary_json, executed_by_user_id FROM backup_executions ORDER BY id ASC'
+    );
+    assert.deepEqual(execRes.rows, [
+      {
+        id: 40,
+        schedule_id: 30,
+        file_name: 'snapshot_anterior.fpbackup.json.gz',
+        tables_summary_json: { units: 2, clients: 1 },
+        executed_by_user_id: 50,
+      },
+    ]);
+
+    // Verifica reajuste de sequences (populada com lacuna e tabela vazia)
+    const nextClient = await tempPool.query<{ id: number }>(
+      `INSERT INTO clients (unit_id, name) VALUES (10, 'Novo Pós-Restore') RETURNING id`
+    );
+    assert.equal(nextClient.rows[0].id, 501);
+
+    const nextDoc = await tempPool.query<{ id: number }>(
+      `INSERT INTO client_documents (client_id, title) VALUES (501, 'Doc Pós-Restore') RETURNING id`
+    );
+    assert.equal(nextDoc.rows[0].id, 78);
+
+    const nextEmptyNote = await tempPool.query<{ id: number }>(
+      `INSERT INTO empty_notes (note) VALUES ('Primeira Nota Após Limpeza') RETURNING id`
+    );
+    assert.equal(nextEmptyNote.rows[0].id, 1);
+  });
+});
+
+test('restoreFullDatabaseBackupFromStream executa ROLLBACK limpo quando ocorre erro no meio da transação', async () => {
+  await withIsolatedTempDatabase(async (tempPool) => {
+    await setupIsolatedRestoreSchema(tempPool);
+    const { initialBinary } = await seedIsolatedInitialData(tempPool);
+
+    // Backup com checksum válido, onde units e clients inserem normalmente,
+    // mas client_documents referencia client_id inexistente (violação de FK no meio da transação).
+    const tables: Record<string, Array<Record<string, unknown>>> = {
+      units: [{ id: 10, name: 'Unidade Que Não Deve Persistir', settings: { temp: true } }],
+      clients: [{ id: 100, unit_id: 10, name: 'Cliente Que Não Deve Persistir', metadata: null }],
+      client_documents: [
+        {
+          id: 200,
+          client_id: 999999, // FK inexistente -> erro 23503 no meio da transação
+          title: 'Documento Órfão',
+          file_bytes: null,
+          tags: [],
+        },
+      ],
+      empty_notes: [],
+      user_groups: [],
+      users: [],
+      backup_schedules: [],
+      backup_executions: [],
+    };
+
+    const gzPath = path.join(tmpDir, 'isolated_rollback_restore.fpbackup.json.gz');
+    buildGzBackupFile(gzPath, Object.keys(tables), tables);
+
+    const beforeStaging = fs.readdirSync(os.tmpdir()).filter((d) => d.startsWith('fp-backup-restore-'));
+
+    await assert.rejects(
+      () =>
+        restoreFullDatabaseBackupFromStream(createFileBackupSource(gzPath), {
+          actorName: 'Teste Rollback',
+          restoreUsersAndGroups: false,
+          preserveBackupConfig: true,
+          dbPool: tempPool,
+        }),
+      (err: unknown) => {
+        const pgErr = err as { code?: string; message?: string };
+        return pgErr?.code === '23503' || /foreign key/i.test(String(pgErr?.message || ''));
+      }
+    );
+
+    const afterStaging = fs.readdirSync(os.tmpdir()).filter((d) => d.startsWith('fp-backup-restore-'));
+    assert.deepEqual(afterStaging, beforeStaging, 'diretório de staging deve ser limpo após ROLLBACK');
+
+    // Todos os dados originais devem continuar intactos após o rollback
+    const unitsRes = await tempPool.query('SELECT id, name FROM units ORDER BY id ASC');
+    assert.deepEqual(unitsRes.rows, [
+      { id: 10, name: 'Unidade Mantida Pré-Restore' },
+      { id: 99, name: 'Unidade Antiga Removida' },
+    ]);
+
+    const clientsRes = await tempPool.query('SELECT id, unit_id, name, metadata FROM clients ORDER BY id ASC');
+    assert.deepEqual(clientsRes.rows, [
+      { id: 1, unit_id: 99, name: 'Cliente Original Pré-Restore', metadata: { origin: 'pre_restore' } },
+    ]);
+
+    const docsRes = await tempPool.query('SELECT id, client_id, title, file_bytes, tags FROM client_documents ORDER BY id ASC');
+    assert.equal(docsRes.rows.length, 1);
+    assert.equal(docsRes.rows[0].id, 1);
+    assert.equal(docsRes.rows[0].title, 'Documento Original');
+    assert.equal(Buffer.compare(docsRes.rows[0].file_bytes, initialBinary), 0);
+    assert.deepEqual(docsRes.rows[0].tags, ['original']);
+
+    const notesRes = await tempPool.query('SELECT id, note FROM empty_notes ORDER BY id ASC');
+    assert.deepEqual(notesRes.rows, [{ id: 15, note: 'Nota que será limpa' }]);
+
+    const usersRes = await tempPool.query('SELECT id, default_unit_id FROM users ORDER BY id ASC');
+    assert.deepEqual(usersRes.rows, [
+      { id: 50, default_unit_id: 10 },
+      { id: 51, default_unit_id: 99 },
+    ]);
+
+    const schedRes = await tempPool.query('SELECT id, name FROM backup_schedules ORDER BY id ASC');
+    assert.deepEqual(schedRes.rows, [{ id: 30, name: 'Agendamento Diário Preservado' }]);
+
+    const execRes = await tempPool.query('SELECT id, file_name FROM backup_executions ORDER BY id ASC');
+    assert.deepEqual(execRes.rows, [{ id: 40, file_name: 'snapshot_anterior.fpbackup.json.gz' }]);
+  });
 });
