@@ -588,3 +588,163 @@ test('releaseReencryptLeaseOnShutdown libera a concessão na hora e permite reto
     __testing.resetInstanceId();
   }
 });
+
+test('queda com objetos compartilhados na mesma página não infla processed nem desrespeita limit', async () => {
+  r2Log.length = 0;
+  const code = `${TAG}-e2e-shared-dup`;
+  let unitId = 0;
+  const docs: TestDoc[] = [];
+
+  await quiet(async (tx) => {
+    const u = await tx.execute(sql`
+      INSERT INTO units (code, name, city, state)
+      VALUES (${code}, ${code}, 'Teste', 'SP')
+      RETURNING id`);
+    unitId = Number((u.rows[0] as { id: number }).id);
+    createdUnitIds.push(unitId);
+
+    const insertDoc = async (name: string, plain: Buffer, sharedKeyName?: string): Promise<TestDoc> => {
+      const hash = sha(plain);
+      const objectName = sharedKeyName || name;
+      const legacyPath = `/${BUCKET}/legado/${code}/${objectName}`;
+      const legacyUri = `r2-s3://${BUCKET}/legado/${code}/${objectName}`;
+      const encryptedPath = `/${BUCKET}/${migrationObjectKey(hash)}`;
+      if (!objects.has(legacyPath)) objects.set(legacyPath, plain);
+
+      const ins = await tx.execute(sql`
+        INSERT INTO document_objects
+          (scope, folder_path, file_name, doc_category, mime_type, size_bytes, sha256_hash, storage_uri, unit_id)
+        VALUES
+          ('unit', '/teste', ${name}, 'arquivo_unidade', 'application/pdf', ${plain.length}, ${hash}, ${legacyUri}, ${unitId})
+        RETURNING id`);
+      const id = Number((ins.rows[0] as { id: number }).id);
+      return { id, name, plain, sha256: hash, legacyUri, legacyPath, encryptedPath };
+    };
+
+    const sharedPlain = crypto.randomBytes(15_000);
+    // d1 próprio, d2 e d3 compartilhando o mesmo storage_uri, d4 próprio (dentro do limit=4), d5 fora do limit=4.
+    docs.push(await insertDoc('doc-1.pdf', crypto.randomBytes(10_500)));
+    docs.push(await insertDoc('doc-2-shared-a.pdf', sharedPlain, 'shared.pdf'));
+    docs.push(await insertDoc('doc-3-shared-b.pdf', sharedPlain, 'shared.pdf'));
+    docs.push(await insertDoc('doc-4.pdf', crypto.randomBytes(12_000)));
+    docs.push(await insertDoc('doc-5-extra.pdf', crypto.randomBytes(8_500)));
+  });
+
+  const [d1, d2, d3, d4, d5] = docs;
+  assert.equal(d2.legacyUri, d3.legacyUri);
+
+  await setJob({ status: 'idle', ownerId: null, heartbeatAt: null, stopRequested: false });
+  __testing.setInstanceId('instancia-DUP-A');
+
+  // Concorrência 2:
+  // - d1 conclui normalmente;
+  // - objeto compartilhado (d2/d3) fica retido no GET de conferência (ainda não atualizou o banco);
+  // - d4 (pego pelo worker que liberou após d1) fica retido no GET legado.
+  const heldResponses: http.ServerResponse[] = [];
+  let sharedHeldAtVerify = false;
+  let d4HeldAtLegacyGet = false;
+  r2Interceptor = (req, res, reqPath) => {
+    if (req.method === 'GET' && reqPath === d2.encryptedPath) {
+      sharedHeldAtVerify = true;
+      heldResponses.push(res);
+      return true;
+    }
+    if (req.method === 'GET' && reqPath === d4.legacyPath) {
+      d4HeldAtLegacyGet = true;
+      heldResponses.push(res);
+      return true;
+    }
+    return false;
+  };
+
+  try {
+    const started = await startReencryptJob({
+      unitId,
+      schemes: ['r2-s3'],
+      limit: 4,
+      concurrency: 2,
+      actor: { id: 0, name: 'Teste' },
+    });
+    assert.equal(started.total, 4);
+
+    await waitFor(
+      () => sharedHeldAtVerify && d4HeldAtLegacyGet && !objects.has(d1.legacyPath),
+      10_000,
+      'd1 concluir enquanto objeto compartilhado (d2/d3) e d4 ficam retidos'
+    );
+
+    await waitFor(
+      async () => {
+        const s = await getReencryptJobState();
+        return s.migrated === 1 && s.oldObjectsDeleted === 1;
+      },
+      5_000,
+      'contadores em memória refletirem d1'
+    );
+
+    await __testing.flushActiveRun();
+
+    const mid = (await __testing.readJob()).job;
+    assert.equal(mid.status, 'running');
+    assert.equal(mid.cursor, d1.id);
+    // d3 compartilha storage_uri com d2, que ainda não concluiu: processed NÃO pode incluir d3.
+    assert.equal(mid.processed, 1, 'registro duplicado na página não pode incrementar processed antes do objeto concluir');
+    assert.equal(mid.migrated, 1);
+    assert.equal(objects.has(d2.legacyPath), true);
+
+    // Derruba a instância A abruptamente e solta as conexões retidas.
+    const dying = __testing.killActiveRun();
+    r2Interceptor = null;
+    for (const res of heldResponses.splice(0)) res.destroy();
+    await dying;
+
+    // Instância B retoma após o vencimento do heartbeat.
+    __testing.setInstanceId('instancia-DUP-B');
+    const { nowMs } = await __testing.readJob();
+    await setJob({ heartbeatAt: nowMs - __testing.LEASE_MS - 1000 });
+
+    assert.equal(await resumeReencryptJobIfOrphaned(), true);
+    await __testing.waitForActiveRun();
+
+    const finalState = await getReencryptJobState();
+    assert.equal(finalState.status, 'finished', JSON.stringify(finalState));
+    assert.equal(finalState.resumeCount, 1);
+    assert.equal(finalState.limit, 4);
+    assert.equal(finalState.total, 4);
+    assert.equal(finalState.processed, 4, 'processed não deve inflar após retomada com duplicados');
+    assert.equal(finalState.migrated, 4, 'todos os 4 registros dentro do limit (d1..d4) devem migrar');
+    assert.equal(finalState.failed, 0);
+    assert.equal(finalState.oldObjectsDeleted, 3, '3 objetos físicos (d1, shared, d4) devem ser apagados');
+    assert.equal(finalState.bytes, d1.plain.length + d2.plain.length + d4.plain.length);
+
+    const rows = (
+      await db.execute(sql`
+        SELECT id, storage_uri, encryption_key_version
+          FROM document_objects
+         WHERE unit_id = ${unitId}
+         ORDER BY id`)
+    ).rows as Array<{ id: number; storage_uri: string; encryption_key_version: number | null }>;
+    assert.equal(rows.length, 5);
+
+    // d1..d4 migrados e íntegros.
+    for (let i = 0; i < 4; i++) {
+      const doc = docs[i];
+      const row = rows[i];
+      assert.equal(row.id, doc.id);
+      assert.ok(row.storage_uri.startsWith('r2-enc-v1://'), `doc ${doc.name}: ${row.storage_uri}`);
+      assert.equal(row.encryption_key_version, 1);
+      assert.equal(objects.has(doc.legacyPath), false, `objeto antigo de ${doc.name} deveria ter sido apagado`);
+      const decrypted = await getBucketObjectBuffer(doc.sha256, row.storage_uri);
+      assert.ok(decrypted && decrypted.equals(doc.plain), `conteúdo descriptografado de ${doc.name} diverge`);
+    }
+
+    // d5 ficou fora de limit=4: permanece intacto em r2-s3://.
+    assert.equal(rows[4].id, d5.id);
+    assert.equal(rows[4].storage_uri, d5.legacyUri, 'd5 não deveria ter sido migrado porque ultrapassa limit=4');
+    assert.equal(objects.has(d5.legacyPath), true, 'objeto antigo de d5 deve permanecer no R2');
+  } finally {
+    r2Interceptor = null;
+    for (const res of heldResponses.splice(0)) res.destroy();
+    __testing.resetInstanceId();
+  }
+});

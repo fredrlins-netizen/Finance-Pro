@@ -731,39 +731,41 @@ async function runJob(cfg: CloudflareR2Config, run: LocalRun) {
     };
 
     // Um único worker por objeto antigo: registros que compartilham o mesmo storage_uri
-    // são migrados juntos (UPDATE por storage_uri em todas as tabelas), então os demais só são contados.
-    const seenUris = new Set<string>();
-    const unique: number[] = [];
+    // são migrados juntos (UPDATE por storage_uri em todas as tabelas), então os demais
+    // só são contados e marcados como concluídos depois que o objeto compartilhado for tratado.
+    const groupsByUri = new Map<string, number[]>();
+    const groups: number[][] = [];
     page.forEach((d, idx) => {
-      if (seenUris.has(d.storageUri)) {
-        job.processed++;
-        job.lastProgressAt = new Date().toISOString();
-        markDone(idx);
+      const existing = groupsByUri.get(d.storageUri);
+      if (existing) {
+        existing.push(idx);
         return;
       }
-      seenUris.add(d.storageUri);
-      unique.push(idx);
+      const group = [idx];
+      groupsByUri.set(d.storageUri, group);
+      groups.push(group);
     });
     let next = 0;
     const worker = async () => {
-      while (!run.stop && next < unique.length) {
-        const idx = unique[next++];
-        const obj = page[idx];
+      while (!run.stop && next < groups.length) {
+        const group = groups[next++];
+        const primaryIdx = group[0];
+        const obj = page[primaryIdx];
         let outcome: ReencryptOutcome;
         try {
           // Outro registro com o mesmo objeto pode já ter sido migrado (nesta página ou em outra tabela).
           const fresh = await currentStorageUri(src, obj.id);
           if (fresh !== obj.storageUri) {
-            job.processed++;
+            job.processed += group.length;
             job.lastProgressAt = new Date().toISOString();
-            markDone(idx);
+            for (const idx of group) markDone(idx);
             continue;
           }
           outcome = await reencryptLegacyObject(cfg, obj);
         } catch (err) {
           outcome = { status: 'failed', error: err instanceof Error ? err.message : String(err) };
         }
-        job.processed++;
+        job.processed += group.length;
         job.lastProgressAt = new Date().toISOString();
         if (outcome.status === 'migrated') {
           job.migrated += outcome.recordsUpdated;
@@ -779,10 +781,10 @@ async function runJob(cfg: CloudflareR2Config, run: LocalRun) {
           job.lastError = outcome.error;
           pushError(job, src.key, obj.id, outcome.error);
         }
-        markDone(idx);
+        for (const idx of group) markDone(idx);
       }
     };
-    await Promise.all(Array.from({ length: Math.min(job.concurrency, unique.length) }, worker));
+    await Promise.all(Array.from({ length: Math.min(job.concurrency, groups.length) }, worker));
     if (run.stop) break;
     // Página inteira tratada: grava já (sem esperar o heartbeat).
     await flush(run);
