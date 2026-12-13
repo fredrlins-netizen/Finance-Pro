@@ -442,7 +442,19 @@ export async function shutdownR2CryptoWorkerPool(): Promise<void> {
   }
 }
 
-export function getR2CryptoWorkerPoolStats() {
+export interface R2CryptoWorkerPoolStats {
+  configuredLimit: number;
+  minWorkerBytes: number;
+  activeWorkers: number;
+  busyWorkers: number;
+  queuedJobs: number;
+  completedInWorkers: number;
+  fallbackCount: number;
+  workerCrashCount: number;
+  circuitOpen: boolean;
+}
+
+export function getR2CryptoWorkerPoolStats(): R2CryptoWorkerPoolStats {
   return {
     configuredLimit: resolveWorkerLimit(),
     minWorkerBytes: resolveMinWorkerBytes(),

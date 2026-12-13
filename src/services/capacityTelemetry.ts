@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { monitorEventLoopDelay, type IntervalHistogram } from 'node:perf_hooks';
 import { pool } from '../db/index.ts';
+import { getR2CryptoWorkerPoolStats, type R2CryptoWorkerPoolStats } from './r2CryptoWorkerPool.ts';
 
 const TEMP_UPLOAD_PREFIXES = [
   'fp-doc-upload-',
@@ -45,6 +46,11 @@ export interface CapacityTelemetrySnapshot {
     peakTempFiles: number;
     peakTempBytes: number;
     sampleFiles: string[];
+  };
+  r2CryptoPool: R2CryptoWorkerPoolStats & {
+    peakActiveWorkers: number;
+    peakBusyWorkers: number;
+    peakQueuedJobs: number;
   };
 }
 
@@ -103,6 +109,9 @@ let peakRssBytes = 0;
 let peakHeapUsedBytes = 0;
 let peakTempFiles = 0;
 let peakTempBytes = 0;
+let peakCryptoActiveWorkers = 0;
+let peakCryptoBusyWorkers = 0;
+let peakCryptoQueuedJobs = 0;
 
 function toMb(bytes: number): number {
   return Math.round((bytes / (1024 * 1024)) * 10) / 10;
@@ -150,6 +159,11 @@ function sampleRuntimeOnce() {
   const tmp = scanUploadTempDir();
   if (tmp.count > peakTempFiles) peakTempFiles = tmp.count;
   if (tmp.bytes > peakTempBytes) peakTempBytes = tmp.bytes;
+
+  const cryptoStats = getR2CryptoWorkerPoolStats();
+  if (cryptoStats.activeWorkers > peakCryptoActiveWorkers) peakCryptoActiveWorkers = cryptoStats.activeWorkers;
+  if (cryptoStats.busyWorkers > peakCryptoBusyWorkers) peakCryptoBusyWorkers = cryptoStats.busyWorkers;
+  if (cryptoStats.queuedJobs > peakCryptoQueuedJobs) peakCryptoQueuedJobs = cryptoStats.queuedJobs;
 }
 
 export function ensureCapacityTelemetryStarted(): void {
@@ -169,12 +183,16 @@ export function resetCapacityTelemetryPeaks(): void {
   histogram?.reset();
   const mem = process.memoryUsage();
   const tmp = scanUploadTempDir();
+  const cryptoStats = getR2CryptoWorkerPoolStats();
   peakTotalCount = pool.totalCount;
   peakWaitingCount = pool.waitingCount;
   peakRssBytes = mem.rss;
   peakHeapUsedBytes = mem.heapUsed;
   peakTempFiles = tmp.count;
   peakTempBytes = tmp.bytes;
+  peakCryptoActiveWorkers = cryptoStats.activeWorkers;
+  peakCryptoBusyWorkers = cryptoStats.busyWorkers;
+  peakCryptoQueuedJobs = cryptoStats.queuedJobs;
 }
 
 export function getCapacityTelemetrySnapshot(resetPeaks = false): CapacityTelemetrySnapshot {
@@ -182,6 +200,7 @@ export function getCapacityTelemetrySnapshot(resetPeaks = false): CapacityTeleme
   sampleRuntimeOnce();
   const mem = process.memoryUsage();
   const tmp = scanUploadTempDir();
+  const cryptoStats = getR2CryptoWorkerPoolStats();
   const h = histogram!;
 
   const snapshot: CapacityTelemetrySnapshot = {
@@ -216,6 +235,12 @@ export function getCapacityTelemetrySnapshot(resetPeaks = false): CapacityTeleme
       peakTempFiles,
       peakTempBytes,
       sampleFiles: tmp.sampleFiles,
+    },
+    r2CryptoPool: {
+      ...cryptoStats,
+      peakActiveWorkers: peakCryptoActiveWorkers,
+      peakBusyWorkers: peakCryptoBusyWorkers,
+      peakQueuedJobs: peakCryptoQueuedJobs,
     },
   };
 

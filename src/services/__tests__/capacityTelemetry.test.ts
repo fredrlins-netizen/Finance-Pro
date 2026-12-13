@@ -1,11 +1,17 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import {
   computeLatencyStats,
   DEFAULT_SLO_THRESHOLDS,
   evaluateStageSlo,
   getCapacityTelemetrySnapshot,
 } from '../capacityTelemetry.ts';
+import {
+  __r2CryptoPoolTesting,
+  runR2CryptoJob,
+  shutdownR2CryptoWorkerPool,
+} from '../r2CryptoWorkerPool.ts';
 
 test('computeLatencyStats calcula p50, p95, p99, média e extremos corretamente', () => {
   const empty = computeLatencyStats([]);
@@ -63,7 +69,7 @@ test('evaluateStageSlo aprova degrau saudável e aponta todas as violações de 
   assert.equal(bad.breaches.length, 8);
 });
 
-test('getCapacityTelemetrySnapshot retorna pool, eventLoop, memória e tempDisk válidos', () => {
+test('getCapacityTelemetrySnapshot retorna pool, eventLoop, memória, tempDisk e r2CryptoPool válidos', () => {
   const snap = getCapacityTelemetrySnapshot(true);
   assert.equal(typeof snap.timestamp, 'string');
   assert.equal(typeof snap.pool.totalCount, 'number');
@@ -72,4 +78,77 @@ test('getCapacityTelemetrySnapshot retorna pool, eventLoop, memória e tempDisk 
   assert.ok(snap.memory.rssMb > 0);
   assert.ok(snap.memory.peakRssMb >= snap.memory.rssMb);
   assert.equal(typeof snap.tempDisk.activeTempFiles, 'number');
+  assert.equal(typeof snap.r2CryptoPool.configuredLimit, 'number');
+  assert.equal(typeof snap.r2CryptoPool.minWorkerBytes, 'number');
+  assert.equal(typeof snap.r2CryptoPool.activeWorkers, 'number');
+  assert.equal(typeof snap.r2CryptoPool.busyWorkers, 'number');
+  assert.equal(typeof snap.r2CryptoPool.queuedJobs, 'number');
+  assert.equal(typeof snap.r2CryptoPool.peakActiveWorkers, 'number');
+  assert.equal(typeof snap.r2CryptoPool.peakBusyWorkers, 'number');
+  assert.equal(typeof snap.r2CryptoPool.peakQueuedJobs, 'number');
+  assert.equal(typeof snap.r2CryptoPool.completedInWorkers, 'number');
+  assert.equal(typeof snap.r2CryptoPool.fallbackCount, 'number');
+  assert.equal(typeof snap.r2CryptoPool.workerCrashCount, 'number');
+  assert.equal(typeof snap.r2CryptoPool.circuitOpen, 'boolean');
+  assert.ok(snap.r2CryptoPool.peakActiveWorkers >= snap.r2CryptoPool.activeWorkers);
+  assert.ok(snap.r2CryptoPool.peakBusyWorkers >= snap.r2CryptoPool.busyWorkers);
+  assert.ok(snap.r2CryptoPool.peakQueuedJobs >= snap.r2CryptoPool.queuedJobs);
+});
+
+test('getCapacityTelemetrySnapshot reflete uso de workers, fallbacks e abertura do disjuntor do pool de criptografia R2', async () => {
+  const key = crypto.randomBytes(32);
+  const iv = crypto.randomBytes(12);
+  const encryptInline = (buf: Buffer) => {
+    const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+    return Buffer.concat([cipher.update(buf), cipher.final(), cipher.getAuthTag()]);
+  };
+
+  await shutdownR2CryptoWorkerPool();
+  __r2CryptoPoolTesting.resetCircuitAndCounters();
+  getCapacityTelemetrySnapshot(true);
+
+  try {
+    // 1. Bloco pequeno (< 128 KiB) usa fallback síncrono na thread principal
+    const smallPayload = crypto.randomBytes(1024);
+    await runR2CryptoJob('encrypt', key, iv, smallPayload, () => encryptInline(smallPayload));
+
+    const afterSmall = getCapacityTelemetrySnapshot(false);
+    assert.equal(afterSmall.r2CryptoPool.fallbackCount, 1);
+    assert.equal(afterSmall.r2CryptoPool.completedInWorkers, 0);
+    assert.equal(afterSmall.r2CryptoPool.circuitOpen, false);
+
+    // 2. Bloco grande (>= 128 KiB) executa em worker_thread e atualiza workers ativos e concluídos
+    const largePayload = crypto.randomBytes(256 * 1024);
+    await runR2CryptoJob('encrypt', key, iv, largePayload, () => encryptInline(largePayload));
+
+    const afterWorker = getCapacityTelemetrySnapshot(false);
+    assert.ok(afterWorker.r2CryptoPool.activeWorkers >= 1);
+    assert.ok(afterWorker.r2CryptoPool.peakActiveWorkers >= 1);
+    assert.equal(afterWorker.r2CryptoPool.completedInWorkers, 1);
+    assert.equal(afterWorker.r2CryptoPool.fallbackCount, 1);
+    assert.equal(afterWorker.r2CryptoPool.circuitOpen, false);
+
+    // 3. Falhas consecutivas de spawn abrem o disjuntor e incrementam falhas/fallbacks
+    await shutdownR2CryptoWorkerPool();
+    __r2CryptoPoolTesting.setForceSpawnFailure(true);
+    for (let i = 0; i < 3; i++) {
+      await runR2CryptoJob('encrypt', key, iv, largePayload, () => encryptInline(largePayload));
+    }
+
+    const afterCircuitOpen = getCapacityTelemetrySnapshot(true);
+    assert.equal(afterCircuitOpen.r2CryptoPool.workerCrashCount, 3);
+    assert.equal(afterCircuitOpen.r2CryptoPool.circuitOpen, true);
+    assert.equal(afterCircuitOpen.r2CryptoPool.fallbackCount, 4);
+    assert.equal(afterCircuitOpen.r2CryptoPool.activeWorkers, 0);
+    assert.ok(afterCircuitOpen.r2CryptoPool.peakActiveWorkers >= 1);
+
+    // Após resetPeaks=true, o pico de workers ativos volta ao valor atual (0)
+    const afterReset = getCapacityTelemetrySnapshot(false);
+    assert.equal(afterReset.r2CryptoPool.peakActiveWorkers, 0);
+    assert.equal(afterReset.r2CryptoPool.peakBusyWorkers, 0);
+    assert.equal(afterReset.r2CryptoPool.peakQueuedJobs, 0);
+  } finally {
+    await shutdownR2CryptoWorkerPool();
+    __r2CryptoPoolTesting.resetCircuitAndCounters();
+  }
 });

@@ -838,6 +838,13 @@ function printSummary(report: FullCapacityReport) {
     const elP99 = s.telemetry ? `${s.telemetry.eventLoop.p99Ms}ms` : '-';
     const rss = s.telemetry ? `${s.telemetry.memory.peakRssMb}MB` : '-';
     const tmp = s.telemetry ? `${s.telemetry.tempDisk.activeTempFiles} ativos (pico ${s.telemetry.tempDisk.peakTempFiles})` : '-';
+    const crypto = s.telemetry?.r2CryptoPool;
+    const cryptoSummary = crypto
+      ? `workers=${crypto.activeWorkers}/${crypto.configuredLimit} (pico ativos=${crypto.peakActiveWorkers}, ocupados=${crypto.peakBusyWorkers}) | ` +
+        `fila=${crypto.queuedJobs} (pico=${crypto.peakQueuedJobs}) | ` +
+        `concluídos=${crypto.completedInWorkers} | fallbacks=${crypto.fallbackCount} | ` +
+        `falhas=${crypto.workerCrashCount} | disjuntor=${crypto.circuitOpen ? 'ABERTO' : 'fechado'}`
+      : '-';
     console.log(
       `[${statusLabel}] ${String(s.users).padStart(3)} VUs | ${s.totalRequests} req (${s.throughputReqPerSec} req/s) | erro ${s.slo.errorRatePct}% ${
         s.errorCount ? JSON.stringify(s.errorsByStatus) : ''
@@ -850,6 +857,7 @@ function printSummary(report: FullCapacityReport) {
         `Upload p95=${s.latencyByCategory.attachment_upload.p95Ms}ms`
     );
     console.log(`           Pool fila pico=${poolWait} | EventLoop p99=${elP99} | RAM pico=${rss} | tmp=${tmp}`);
+    console.log(`           Cripto R2: ${cryptoSummary}`);
     if (!s.slo.passed) {
       console.log(`           Violações: ${s.slo.breaches.join(' ; ')}`);
     }
