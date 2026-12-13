@@ -5104,25 +5104,27 @@ async function startServer() {
         return res.status(403).json({ error: 'Permissão negada: você não possui direito de Excluir definitivamente.' });
       }
 
-      await db.delete(documentObjects).where(eq(documentObjects.id, id));
-      const remainingSameHash = await db
-        .select({ id: documentObjects.id })
-        .from(documentObjects)
-        .where(eq(documentObjects.sha256Hash, doc.sha256Hash))
-        .limit(1);
-      if (remainingSameHash.length === 0) {
+      const shouldDeletePhysical = await db.transaction(async (tx) => {
+        await tx.delete(documentObjects).where(eq(documentObjects.id, id));
+        const remainingSameHash = await tx
+          .select({ id: documentObjects.id })
+          .from(documentObjects)
+          .where(eq(documentObjects.sha256Hash, doc.sha256Hash))
+          .limit(1);
+        await tx.insert(auditLogs).values({
+          userId: req.authUser!.id,
+          userName: req.authUser!.name,
+          action: 'DOCUMENT_PURGED',
+          entityType: 'document_object',
+          entityId: String(id),
+          details: { fileName: doc.fileName, sha256Hash: doc.sha256Hash },
+          unitId: doc.unitId,
+        });
+        return remainingSameHash.length === 0;
+      });
+      if (shouldDeletePhysical) {
         await deletePhysicalBucketObjectIfUnreferenced(doc.sha256Hash, doc.storageUri);
       }
-
-      await db.insert(auditLogs).values({
-        userId: req.authUser!.id,
-        userName: req.authUser!.name,
-        action: 'DOCUMENT_PURGED',
-        entityType: 'document_object',
-        entityId: String(id),
-        details: { fileName: doc.fileName, sha256Hash: doc.sha256Hash },
-        unitId: doc.unitId,
-      });
       res.json({ ok: true });
     } catch (error) {
       res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao excluir definitivamente.') });
@@ -5149,19 +5151,22 @@ async function startServer() {
       if (!eff.view || (!eff.edit && !eff.delete)) {
         return res.status(403).json({ error: 'Permissão negada para restaurar este documento.' });
       }
-      const [updated] = await db
-        .update(documentObjects)
-        .set({ deletedAt: null, deletedBy: null })
-        .where(eq(documentObjects.id, id))
-        .returning();
-      await db.insert(auditLogs).values({
-        userId: req.authUser!.id,
-        userName: req.authUser!.name,
-        action: 'DOCUMENT_RESTORED',
-        entityType: 'document_object',
-        entityId: String(id),
-        details: { fileName: doc.fileName },
-        unitId: doc.unitId,
+      const updated = await db.transaction(async (tx) => {
+        const [restored] = await tx
+          .update(documentObjects)
+          .set({ deletedAt: null, deletedBy: null })
+          .where(eq(documentObjects.id, id))
+          .returning();
+        await tx.insert(auditLogs).values({
+          userId: req.authUser!.id,
+          userName: req.authUser!.name,
+          action: 'DOCUMENT_RESTORED',
+          entityType: 'document_object',
+          entityId: String(id),
+          details: { fileName: doc.fileName },
+          unitId: doc.unitId,
+        });
+        return restored;
       });
       res.json({ document: updated });
     } catch (error) {
@@ -5281,71 +5286,79 @@ async function startServer() {
     const nextActive = Boolean(snapshot.existe_restricao_judicial_renajud);
     const activatedNow = nextActive && (!prevActive || !proc.renajudLastCheckedAt);
 
-    const [updatedProc] = await db
-      .update(legalProcesses)
-      .set({
-        renajudRestrictionActive: nextActive,
-        renajudStatusLabel: snapshot.status,
-        renajudLastCheckedAt: now,
-        renajudDetailsJson: snapshot,
-        hasSearchSeizure: nextActive ? true : proc.hasSearchSeizure,
-        status:
-          activatedNow && proc.status === 'em_acompanhamento'
-            ? 'alerta_movimentacao'
-            : proc.status,
-        hasUnreadMovement: activatedNow ? true : proc.hasUnreadMovement,
-        lastMovementAt: activatedNow ? now : proc.lastMovementAt,
-      })
-      .where(eq(legalProcesses.id, proc.id))
-      .returning();
-
-    if (resolved.linkedAdm) {
-      await db
-        .update(admissions)
+    const { updatedProc, createdMovement, iviNotification } = await db.transaction(async (tx) => {
+      const [procRow] = await tx
+        .update(legalProcesses)
         .set({
-          senatranRenajudActive: nextActive,
-          senatranRenajudStatus: snapshot.status,
-          senatranLastCheckedAt: now,
-          senatranResultJson: snapshot,
-          escavadorAlert: nextActive ? true : resolved.linkedAdm.escavadorAlert,
-          ...(placa && !resolved.linkedAdm.vehiclePlate ? { vehiclePlate: placa } : {}),
-          ...(renavam && !resolved.linkedAdm.vehicleRenavam ? { vehicleRenavam: renavam } : {}),
+          renajudRestrictionActive: nextActive,
+          renajudStatusLabel: snapshot.status,
+          renajudLastCheckedAt: now,
+          renajudDetailsJson: snapshot,
+          hasSearchSeizure: nextActive ? true : proc.hasSearchSeizure,
+          status:
+            activatedNow && proc.status === 'em_acompanhamento'
+              ? 'alerta_movimentacao'
+              : proc.status,
+          hasUnreadMovement: activatedNow ? true : proc.hasUnreadMovement,
+          lastMovementAt: activatedNow ? now : proc.lastMovementAt,
         })
-        .where(eq(admissions.id, resolved.linkedAdm.id));
-    }
-
-    let createdMovement = null;
-    if (activatedNow || (snapshot.status === 'sem_restricao' && prevActive)) {
-      const [mov] = await db
-        .insert(legalMovements)
-        .values({
-          processId: proc.id,
-          source: 'senatran_renajud',
-          originalDispatch: snapshot.iviAnnotationPtBr,
-          iviTranslationPtBr: nextActive
-            ? `Verificação ${isAutoSweep ? 'automática periódica' : 'manual'} SENATRAN/Possuidor identificou tag existe_restricao_judicial_renajud = ATIVA (${placa || 'sem placa'}).`
-            : `Verificação ${isAutoSweep ? 'automática periódica' : 'manual'} SENATRAN/Possuidor confirmou baixa/inexistência de restrição RENAJUD (${placa || 'sem placa'}).`,
-          lawyerId: actorUserId,
-        })
+        .where(eq(legalProcesses.id, proc.id))
         .returning();
-      createdMovement = mov;
 
-      if (activatedNow) {
-        const [clientRow] = await db.select().from(clients).where(eq(clients.id, proc.clientId)).limit(1);
-        await dispatchIviSectorNotification(
-          {
-            targetSector: 'juridico',
-            targetUnitId: proc.unitId,
-            relatedEntityType: 'legal_process',
-            relatedEntityId: proc.id,
-            senderName: `Ivi IA · SENATRAN (${actorName})`,
-            subject: `[RENAJUD ATIVA] Processo ${proc.processNumber}`,
-            body: `Tag existe_restricao_judicial_renajud detectada como ATIVA para ${clientRow?.fullName || `Cliente #${proc.clientId}`} (Placa ${placa || 'N/D'}).`,
-          },
-          db,
-          broadcast
-        );
+      if (resolved.linkedAdm) {
+        await tx
+          .update(admissions)
+          .set({
+            senatranRenajudActive: nextActive,
+            senatranRenajudStatus: snapshot.status,
+            senatranLastCheckedAt: now,
+            senatranResultJson: snapshot,
+            escavadorAlert: nextActive ? true : resolved.linkedAdm.escavadorAlert,
+            ...(placa && !resolved.linkedAdm.vehiclePlate ? { vehiclePlate: placa } : {}),
+            ...(renavam && !resolved.linkedAdm.vehicleRenavam ? { vehicleRenavam: renavam } : {}),
+          })
+          .where(eq(admissions.id, resolved.linkedAdm.id));
       }
+
+      let movRow = null;
+      let notification: Awaited<ReturnType<typeof dispatchIviSectorNotification>> | null = null;
+      if (activatedNow || (snapshot.status === 'sem_restricao' && prevActive)) {
+        const [mov] = await tx
+          .insert(legalMovements)
+          .values({
+            processId: proc.id,
+            source: 'senatran_renajud',
+            originalDispatch: snapshot.iviAnnotationPtBr,
+            iviTranslationPtBr: nextActive
+              ? `Verificação ${isAutoSweep ? 'automática periódica' : 'manual'} SENATRAN/Possuidor identificou tag existe_restricao_judicial_renajud = ATIVA (${placa || 'sem placa'}).`
+              : `Verificação ${isAutoSweep ? 'automática periódica' : 'manual'} SENATRAN/Possuidor confirmou baixa/inexistência de restrição RENAJUD (${placa || 'sem placa'}).`,
+            lawyerId: actorUserId,
+          })
+          .returning();
+        movRow = mov;
+
+        if (activatedNow) {
+          const [clientRow] = await tx.select().from(clients).where(eq(clients.id, proc.clientId)).limit(1);
+          notification = await dispatchIviSectorNotification(
+            {
+              targetSector: 'juridico',
+              targetUnitId: proc.unitId,
+              relatedEntityType: 'legal_process',
+              relatedEntityId: proc.id,
+              senderName: `Ivi IA · SENATRAN (${actorName})`,
+              subject: `[RENAJUD ATIVA] Processo ${proc.processNumber}`,
+              body: `Tag existe_restricao_judicial_renajud detectada como ATIVA para ${clientRow?.fullName || `Cliente #${proc.clientId}`} (Placa ${placa || 'N/D'}).`,
+            },
+            tx
+          );
+        }
+      }
+
+      return { updatedProc: procRow, createdMovement: movRow, iviNotification: notification };
+    });
+
+    if (iviNotification) {
+      broadcastIviSectorNotification(iviNotification, broadcast);
     }
 
     return { updatedProc: updatedProc || proc, snapshot, createdMovement };
@@ -5555,42 +5568,49 @@ async function startServer() {
       }
 
       const tr = await iviTranslateLegalDispatch(dispatchText);
-      const [movement] = await db
-        .insert(legalMovements)
-        .values({
-          processId: parsedProcId,
-          source: source || 'escavador_webhook',
-          originalDispatch: dispatchText,
-          iviTranslationPtBr: tr.text,
-          lawyerId: req.authUser!.id,
-        })
-        .returning();
+      const { movement, proc, iviNotification } = await db.transaction(async (tx) => {
+        const [mov] = await tx
+          .insert(legalMovements)
+          .values({
+            processId: parsedProcId,
+            source: source || 'escavador_webhook',
+            originalDispatch: dispatchText,
+            iviTranslationPtBr: tr.text,
+            lawyerId: req.authUser!.id,
+          })
+          .returning();
 
-      const [proc] = await db
-        .update(legalProcesses)
-        .set({
-          hasUnreadMovement: true,
-          lastMovementAt: new Date(),
-          status: isSeized ? 'apreendido' : 'alerta_movimentacao',
-          vehicleSeized: Boolean(isSeized),
-        })
-        .where(eq(legalProcesses.id, parsedProcId))
-        .returning();
+        const [updatedProc] = await tx
+          .update(legalProcesses)
+          .set({
+            hasUnreadMovement: true,
+            lastMovementAt: new Date(),
+            status: isSeized ? 'apreendido' : 'alerta_movimentacao',
+            vehicleSeized: Boolean(isSeized),
+          })
+          .where(eq(legalProcesses.id, parsedProcId))
+          .returning();
+
+        const notification = await dispatchIviSectorNotification(
+          {
+            targetSector: 'juridico',
+            targetUnitId: targetProc.unitId,
+            relatedEntityType: 'legal_process',
+            relatedEntityId: parsedProcId,
+            senderName: 'Ivi IA · Escavador',
+            subject: `${isSeized ? '[URGENTE BUSCA/APREENSÃO] ' : ''}Nova movimentação Escavador · ${updatedProc?.processNumber || ''}`,
+            body: `Cliente ${procClient?.fullName || `#${targetProc.clientId}`}: ${tr.text.slice(0, 220)}`,
+          },
+          tx
+        );
+
+        return { movement: mov, proc: updatedProc, iviNotification: notification };
+      });
 
       broadcast('legal:update', { processId: parsedProcId, processNumber: proc?.processNumber });
-      await dispatchIviSectorNotification(
-        {
-          targetSector: 'juridico',
-          targetUnitId: targetProc.unitId,
-          relatedEntityType: 'legal_process',
-          relatedEntityId: parsedProcId,
-          senderName: 'Ivi IA · Escavador',
-          subject: `${isSeized ? '[URGENTE BUSCA/APREENSÃO] ' : ''}Nova movimentação Escavador · ${proc?.processNumber || ''}`,
-          body: `Cliente ${procClient?.fullName || `#${targetProc.clientId}`}: ${tr.text.slice(0, 220)}`,
-        },
-        db,
-        broadcast
-      );
+      if (iviNotification) {
+        broadcastIviSectorNotification(iviNotification, broadcast);
+      }
       res.json({ movement, process: proc, providerUsed: tr.provider });
     } catch (error) {
       console.error('Escavador sync error:', error);
@@ -5625,14 +5645,17 @@ async function startServer() {
       if (!existing) return res.status(404).json({ error: 'Movimentação não encontrada.' });
       const [proc] = await db.select({ unitId: legalProcesses.unitId }).from(legalProcesses).where(eq(legalProcesses.id, existing.processId)).limit(1);
       if (proc && !isUnitPermitted(req, proc.unitId)) return res.status(403).json({ error: 'Unidade do processo não autorizada.' });
-      const [updated] = await db
-        .update(legalMovements)
-        .set({ readCompletedAt: new Date(), lawyerId: req.authUser!.id })
-        .where(eq(legalMovements.id, id))
-        .returning();
-      if (updated) {
-        await db.update(legalProcesses).set({ hasUnreadMovement: false }).where(eq(legalProcesses.id, updated.processId));
-      }
+      const updated = await db.transaction(async (tx) => {
+        const [mov] = await tx
+          .update(legalMovements)
+          .set({ readCompletedAt: new Date(), lawyerId: req.authUser!.id })
+          .where(eq(legalMovements.id, id))
+          .returning();
+        if (mov) {
+          await tx.update(legalProcesses).set({ hasUnreadMovement: false }).where(eq(legalProcesses.id, mov.processId));
+        }
+        return mov;
+      });
       res.json({ movement: updated });
     } catch (error) {
       console.error('Legal read-complete error:', error);
