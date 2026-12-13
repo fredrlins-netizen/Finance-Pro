@@ -27,11 +27,15 @@ import {
   auditLogs,
   banks,
   clients,
+  communicationArchives,
   documentObjects,
   internalMessages,
+  negotiations,
   units,
   userGroups,
   users,
+  whatsappMessages,
+  whatsappThreads,
 } from '../../db/schema.ts';
 import { autoAuditRequestMiddleware, ensureSecuritySchemaAndAutoAudit } from '../../services/autoAudit.ts';
 import { signCorporateToken } from '../../middleware/auth.ts';
@@ -53,6 +57,10 @@ let negBaseUrl = '';
 let broadcastEvents: Array<{ event: string; payload: unknown }> = [];
 let externalSendCheck: (() => void) | null = null;
 let externalSendCallCount = 0;
+let externalMediaCheck: (() => void) | null = null;
+let externalMediaCallCount = 0;
+let externalHsmCheck: (() => void) | null = null;
+let externalHsmCallCount = 0;
 
 let admProc: ChildProcess | null = null;
 let admBaseUrl = '';
@@ -146,13 +154,14 @@ before(async () => {
       sessionVersion: usr.sessionVersion,
     });
 
+    const uniquePhone = `119${String(Math.floor(10000000 + Math.random() * 89999999))}`;
     const [c] = await tx
       .insert(clients)
       .values({
         fullName: `Cliente Neg ${TAG}`,
         cpfCnpj: `NEG-${TAG}`,
-        phone: '11988887777',
-        whatsapp: '11988887777',
+        phone: uniquePhone,
+        whatsapp: uniquePhone,
         unitId,
         status: 'ativo',
       })
@@ -184,6 +193,26 @@ before(async () => {
         provider: 'uazapi_mock',
         externalMessageId: `mock-msg-${Date.now()}`,
         detail: 'Mock Uazapi OK',
+      };
+    },
+    sendUazapiMediaWithFallback: async (_opts, _media) => {
+      externalMediaCallCount += 1;
+      if (externalMediaCheck) externalMediaCheck();
+      return {
+        dispatched: true,
+        provider: 'uazapi_media_mock',
+        externalMessageId: `mock-media-${Date.now()}`,
+        detail: 'Mock Uazapi Media OK',
+      };
+    },
+    sendGotalkActiveNotification: async (_params) => {
+      externalHsmCallCount += 1;
+      if (externalHsmCheck) externalHsmCheck();
+      return {
+        dispatched: true,
+        provider: 'gotalk_hsm_mock',
+        externalMessageId: `mock-hsm-${Date.now()}`,
+        detail: 'Mock GoTalk HSM OK',
       };
     },
   });
@@ -231,8 +260,9 @@ after(async () => {
   await db.transaction(async (tx) => {
     await tx.execute(sql`SELECT set_config('app.audit_skip', '1', true)`);
     await tx.execute(sql`DELETE FROM internal_messages WHERE target_unit_id = ${unitId}`);
-    await tx.execute(sql`DELETE FROM whatsapp_messages WHERE thread_id IN (SELECT id FROM whatsapp_threads WHERE unit_id = ${unitId})`);
-    await tx.execute(sql`DELETE FROM whatsapp_threads WHERE unit_id = ${unitId}`);
+    await tx.execute(sql`DELETE FROM communication_archives WHERE unit_id = ${unitId} OR thread_id IN (SELECT id FROM whatsapp_threads WHERE unit_id = ${unitId} OR assigned_operator_id = ${userId})`);
+    await tx.execute(sql`DELETE FROM whatsapp_messages WHERE thread_id IN (SELECT id FROM whatsapp_threads WHERE unit_id = ${unitId} OR assigned_operator_id = ${userId})`);
+    await tx.execute(sql`DELETE FROM whatsapp_threads WHERE unit_id = ${unitId} OR assigned_operator_id = ${userId}`);
     await tx.execute(sql`DELETE FROM negotiations WHERE unit_id = ${unitId}`);
     await tx.execute(sql`DELETE FROM document_objects WHERE unit_id = ${unitId}`);
     await tx.execute(sql`DELETE FROM admissions WHERE unit_id = ${unitId}`);
@@ -611,5 +641,171 @@ test('admissões (server.ts): criação, atualização, transição por impress�
   assert.ok(
     admNotifs.some((n) => n.relatedEntityId === String(pendAdm.id) && n.targetSector === 'auditoria'),
     'notificação IVI de atualização de admissão para auditoria ausente'
+  );
+});
+
+test('negociações WhatsApp: send-file e send-hsm executam chamadas externas fora da transação e gravam em transação única', async () => {
+  // Cria negociação dedicada para os testes de anexo e HSM
+  const createRes = await fetch(`${negBaseUrl}/api/negotiations`, {
+    method: 'POST',
+    headers: authHeaders(),
+    body: JSON.stringify({
+      clientId: seedClientId,
+      bankId: seedBankId,
+      bankName: seedBankName,
+      unitId,
+      debtValue: '32000.00',
+      targetReductionPct: 50,
+      notes: `Negociação Mídia/HSM ${TAG}`,
+    }),
+  });
+  assert.equal(createRes.status, 201);
+  const createdNeg = (await createRes.json()) as { id: number };
+
+  // 1) POST /api/negotiations/:id/whatsapp/send-file
+  broadcastEvents = [];
+  externalMediaCallCount = 0;
+  let mediaMutationsAtExternalCall = -1;
+  let mediaBroadcastsAtExternalCall = -1;
+  externalMediaCheck = () => {
+    mediaMutationsAtExternalCall = getAuditPoolHookStats().trackedMutations;
+    mediaBroadcastsAtExternalCall = broadcastEvents.length;
+  };
+  resetAuditPoolHookStats();
+
+  const pdfBytes = Buffer.from(`%PDF-1.4\n% Teste anexo negociação ${TAG}\n%%EOF\n`, 'utf8');
+  const form = new FormData();
+  form.append('file', new Blob([pdfBytes], { type: 'application/pdf' }), `proposta-${TAG}.pdf`);
+  form.append('target', 'CLIENTE');
+  form.append('provider', 'uazapi');
+  form.append('caption', `Proposta em anexo ${TAG}`);
+
+  const sendFileRes = await fetch(`${negBaseUrl}/api/negotiations/${createdNeg.id}/whatsapp/send-file`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'x-unit-id': String(unitId),
+    },
+    body: form,
+  });
+  externalMediaCheck = null;
+  assert.equal(sendFileRes.status, 201, `send-file falhou: ${await sendFileRes.clone().text()}`);
+  const sendFileJson = (await sendFileRes.json()) as {
+    ok: boolean;
+    threadId: number;
+    message: { id: number; mediaSha256: string };
+  };
+  assert.equal(sendFileJson.ok, true);
+  assert.equal(externalMediaCallCount, 1, 'provedor externo de mídia deve ser acionado exatamente 1 vez');
+  assert.equal(mediaBroadcastsAtExternalCall, 0, 'nenhum broadcast deve ocorrer antes da conclusão do envio externo');
+  assert.ok(
+    mediaMutationsAtExternalCall <= 1,
+    `antes da chamada externa de mídia só pode existir criação inicial da thread (<= 1), obteve ${mediaMutationsAtExternalCall}`
+  );
+
+  const fileStats = getAuditPoolHookStats();
+  assert.equal(fileStats.implicitTxWrapped, 0, 'send-file não deve usar transações implícitas avulsas');
+  assert.ok(
+    fileStats.trackedMutations >= 5,
+    `esperado >= 5 mutações na transação única (document_objects + whatsapp_messages + communication_archives + whatsapp_threads + negotiations), obteve ${fileStats.trackedMutations}`
+  );
+  assert.ok(broadcastEvents.some((e) => e.event === 'whatsapp:message'));
+  assert.ok(broadcastEvents.some((e) => e.event === 'negotiations_updated'));
+
+  // Confirma persistência consistente nas 5 tabelas
+  const docs = await db
+    .select()
+    .from(documentObjects)
+    .where(and(eq(documentObjects.unitId, unitId), eq(documentObjects.fileName, `proposta-${TAG}.pdf`)));
+  assert.equal(docs.length, 1, 'document_objects deve conter o anexo salvo');
+  const msgs = await db.select().from(whatsappMessages).where(eq(whatsappMessages.id, sendFileJson.message.id));
+  assert.equal(msgs.length, 1, 'whatsapp_messages deve conter a mensagem de mídia');
+  const archives = await db
+    .select()
+    .from(communicationArchives)
+    .where(and(eq(communicationArchives.unitId, unitId), eq(communicationArchives.fileName, `proposta-${TAG}.pdf`)));
+  assert.equal(archives.length, 1, 'communication_archives deve conter o arquivo arquivado');
+  const threadsAfterFile = await db.select().from(whatsappThreads).where(eq(whatsappThreads.id, sendFileJson.threadId));
+  assert.equal(threadsAfterFile.length, 1);
+  assert.ok((threadsAfterFile[0].lastMessagePreview || '').includes(`Proposta em anexo ${TAG}`));
+  const [negAfterFile] = await db.select().from(negotiations).where(eq(negotiations.id, createdNeg.id)).limit(1);
+  assert.ok(
+    Array.isArray(negAfterFile?.contactsJson) &&
+      negAfterFile.contactsJson.some((c) => String(c.description || '').includes(`proposta-${TAG}.pdf`)),
+    'negotiations.contactsJson deve registrar o contato do anexo enviado'
+  );
+
+  // 2) POST /api/negotiations/:id/whatsapp/send-hsm
+  broadcastEvents = [];
+  externalHsmCallCount = 0;
+  let hsmMutationsAtExternalCall = -1;
+  let hsmBroadcastsAtExternalCall = -1;
+  externalHsmCheck = () => {
+    hsmMutationsAtExternalCall = getAuditPoolHookStats().trackedMutations;
+    hsmBroadcastsAtExternalCall = broadcastEvents.length;
+  };
+  resetAuditPoolHookStats();
+
+  const hsmText = `Aviso oficial de acordo ${TAG}`;
+  const sendHsmRes = await fetch(`${negBaseUrl}/api/negotiations/${createdNeg.id}/whatsapp/send-hsm`, {
+    method: 'POST',
+    headers: authHeaders(),
+    body: JSON.stringify({
+      target: 'CLIENTE',
+      renderedText: hsmText,
+    }),
+  });
+  externalHsmCheck = null;
+  assert.equal(sendHsmRes.status, 201, `send-hsm falhou: ${await sendHsmRes.clone().text()}`);
+  const sendHsmJson = (await sendHsmRes.json()) as {
+    ok: boolean;
+    threadId: number;
+    message: { id: number; body: string };
+  };
+  assert.equal(sendHsmJson.ok, true);
+  assert.equal(externalHsmCallCount, 1, 'provedor externo GoTalk HSM deve ser acionado exatamente 1 vez');
+  assert.equal(hsmBroadcastsAtExternalCall, 0, 'nenhum broadcast deve ocorrer antes do envio HSM concluir');
+  assert.ok(
+    hsmMutationsAtExternalCall <= 1,
+    `mutações antes da chamada externa HSM devem ser <= 1, obteve ${hsmMutationsAtExternalCall}`
+  );
+
+  const hsmStats = getAuditPoolHookStats();
+  assert.equal(hsmStats.implicitTxWrapped, 0, 'send-hsm não deve usar transações implícitas avulsas');
+  assert.ok(
+    hsmStats.trackedMutations >= 2,
+    `esperado >= 2 mutações na transação única (whatsapp_messages + whatsapp_threads), obteve ${hsmStats.trackedMutations}`
+  );
+  assert.ok(broadcastEvents.some((e) => e.event === 'whatsapp:message'));
+  assert.ok(broadcastEvents.some((e) => e.event === 'negotiations_updated'));
+
+  const hsmMsgs = await db.select().from(whatsappMessages).where(eq(whatsappMessages.id, sendHsmJson.message.id));
+  assert.equal(hsmMsgs.length, 1);
+  assert.ok(hsmMsgs[0].body.includes(hsmText));
+  const [threadAfterHsm] = await db.select().from(whatsappThreads).where(eq(whatsappThreads.id, sendHsmJson.threadId)).limit(1);
+  assert.ok((threadAfterHsm?.lastMessagePreview || '').includes(hsmText));
+
+  // Confirma audit_logs das rotas send-file e send-hsm
+  const audits = await db
+    .select()
+    .from(auditLogs)
+    .where(and(eq(auditLogs.unitId, unitId), eq(auditLogs.userId, userId)));
+  assert.ok(
+    audits.some(
+      (l) =>
+        l.entityType === 'document_objects' &&
+        l.entityId === String(docs[0].id) &&
+        String((l.details as Record<string, unknown>)?.route || '').includes('/whatsapp/send-file')
+    ),
+    'audit_logs deve registrar document_objects da rota send-file'
+  );
+  assert.ok(
+    audits.some(
+      (l) =>
+        l.entityType === 'whatsapp_messages' &&
+        l.entityId === String(sendHsmJson.message.id) &&
+        String((l.details as Record<string, unknown>)?.route || '').includes('/whatsapp/send-hsm')
+    ),
+    'audit_logs deve registrar whatsapp_messages da rota send-hsm'
   );
 });

@@ -70,6 +70,8 @@ import { R2_MIGRATION_KEY_VERSION } from '../services/r2MigrationSecurity.ts';
 export interface NegotiationsRoutesDeps {
   broadcast: (event: string, payload: unknown) => void;
   sendGotalkFile?: typeof sendGotalkFile;
+  sendGotalkTemplateByName?: typeof sendGotalkTemplateByName;
+  sendGotalkActiveNotification?: typeof sendGotalkActiveNotification;
   resolveUazapiCredentials?: (opts?: {
     instanceId?: string | null;
     unitId?: number | null;
@@ -2673,8 +2675,10 @@ export function registerNegotiationsRoutes(app: Express, deps: NegotiationsRoute
         return res.status(400).json({ error: 'Destinatário sem telefone válido para disparo de template HSM.' });
       }
 
+      const dispatchTemplateByName = deps.sendGotalkTemplateByName || sendGotalkTemplateByName;
+      const dispatchActiveNotification = deps.sendGotalkActiveNotification || sendGotalkActiveNotification;
       const delivery = tplRow?.templateName
-        ? await sendGotalkTemplateByName({
+        ? await dispatchTemplateByName({
             phone: targetPhone,
             templateName: tplRow.templateName,
             tag: {
@@ -2682,7 +2686,7 @@ export function registerNegotiationsRoutes(app: Express, deps: NegotiationsRoute
               contractNumber: neg.contractNumber || '',
             },
           })
-        : await sendGotalkActiveNotification({
+        : await dispatchActiveNotification({
             phone: targetPhone,
             contactName: thread.contactName,
             templateId: tplRow?.gotalkTemplateId || undefined,
