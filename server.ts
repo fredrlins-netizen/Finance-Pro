@@ -2698,54 +2698,64 @@ async function startServer() {
         return res.status(400).json({ error: 'Nome / Razão social é obrigatório.' });
       }
       const cpfVal = b.cpfCnpj?.trim() || `CAD-${Date.now()}`;
-      const existing = await db.select().from(clients).where(eq(clients.cpfCnpj, cpfVal)).limit(1);
-      if (existing[0]) {
-        return res.status(409).json({ error: `Já existe um cliente cadastrado com o CPF/CNPJ ${cpfVal}.`, client: existing[0] });
-      }
       const targetUnitId = parsePositiveIntId(b.unitId ?? req.activeUnitId ?? 1) || req.activeUnitId || 1;
       if (!isUnitPermitted(req, targetUnitId)) {
         return res.status(403).json({ error: 'Unidade não autorizada para cadastrar cliente.' });
       }
       const phoneClean = (b.phone || '').replace(/\D/g, '');
-      const created = await db.transaction(async (tx) => {
-        const [row] = await tx
-          .insert(clients)
-          .values({
-            personNature: b.personNature === 'PJ' ? 'PJ' : 'PF',
-            fullName: b.fullName!.trim(),
-            cpfCnpj: cpfVal,
-            rg: b.rg?.trim() || '',
-            birthDate: b.birthDate?.trim() || '',
-            profession: b.profession?.trim() || '',
-            maritalStatus: b.maritalStatus?.trim() || '',
-            phone: b.phone?.trim() || '',
-            whatsapp: b.isWhatsapp === false ? '' : phoneClean,
-            secondaryPhone: b.secondaryPhone?.trim() || '',
-            secondaryIsWhatsapp: Boolean(b.secondaryIsWhatsapp),
-            email: b.email?.trim() || '',
-            zipCode: b.zipCode?.trim() || '',
-            address: b.address?.trim() || '',
-            addressNumber: b.addressNumber?.trim() || '',
-            complement: b.complement?.trim() || '',
-            neighborhood: b.neighborhood?.trim() || '',
-            city: b.city?.trim() || '',
-            state: b.state?.trim().toUpperCase() || '',
-            notes: b.notes?.trim() || '',
-            clientType: b.clientType || 'titular',
-            unitId: targetUnitId,
-          })
-          .returning();
-        await tx.insert(auditLogs).values({
-          userId: req.authUser!.id,
-          userName: req.authUser!.name,
-          action: 'CLIENT_CREATE',
-          entityType: 'client',
-          entityId: String(row.id),
-          details: { fullName: row.fullName, cpfCnpj: row.cpfCnpj, personNature: row.personNature },
-          unitId: row.unitId,
+      let created: typeof clients.$inferSelect;
+      try {
+        created = await db.transaction(async (tx) => {
+          const [row] = await tx
+            .insert(clients)
+            .values({
+              personNature: b.personNature === 'PJ' ? 'PJ' : 'PF',
+              fullName: b.fullName!.trim(),
+              cpfCnpj: cpfVal,
+              rg: b.rg?.trim() || '',
+              birthDate: b.birthDate?.trim() || '',
+              profession: b.profession?.trim() || '',
+              maritalStatus: b.maritalStatus?.trim() || '',
+              phone: b.phone?.trim() || '',
+              whatsapp: b.isWhatsapp === false ? '' : phoneClean,
+              secondaryPhone: b.secondaryPhone?.trim() || '',
+              secondaryIsWhatsapp: Boolean(b.secondaryIsWhatsapp),
+              email: b.email?.trim() || '',
+              zipCode: b.zipCode?.trim() || '',
+              address: b.address?.trim() || '',
+              addressNumber: b.addressNumber?.trim() || '',
+              complement: b.complement?.trim() || '',
+              neighborhood: b.neighborhood?.trim() || '',
+              city: b.city?.trim() || '',
+              state: b.state?.trim().toUpperCase() || '',
+              notes: b.notes?.trim() || '',
+              clientType: b.clientType || 'titular',
+              unitId: targetUnitId,
+            })
+            .returning();
+          await tx.insert(auditLogs).values({
+            userId: req.authUser!.id,
+            userName: req.authUser!.name,
+            action: 'CLIENT_CREATE',
+            entityType: 'client',
+            entityId: String(row.id),
+            details: { fullName: row.fullName, cpfCnpj: row.cpfCnpj, personNature: row.personNature },
+            unitId: row.unitId,
+          });
+          return row;
         });
-        return row;
-      });
+      } catch (insertErr: unknown) {
+        const pgErr = insertErr as { code?: string; cause?: { code?: string } };
+        const code = pgErr?.code || pgErr?.cause?.code;
+        if (code === '23505') {
+          const existing = await db.select().from(clients).where(eq(clients.cpfCnpj, cpfVal)).limit(1);
+          return res.status(409).json({
+            error: `Já existe um cliente cadastrado com o CPF/CNPJ ${cpfVal}.`,
+            client: existing[0] || null,
+          });
+        }
+        throw insertErr;
+      }
       res.json({ client: created });
     } catch (error) {
       res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao cadastrar cliente.') });
@@ -2756,55 +2766,67 @@ async function startServer() {
     try {
       const id = parsePositiveIntId(req.params.id);
       if (!id) return res.status(400).json({ error: 'ID de cliente inválido.' });
-      const rows = await db.select().from(clients).where(eq(clients.id, id)).limit(1);
-      if (!rows[0]) return res.status(404).json({ error: 'Cliente não encontrado.' });
-      if (!isUnitPermitted(req, rows[0].unitId)) {
-        return res.status(403).json({ error: 'Unidade do cliente não autorizada.' });
-      }
       const b = (req.body || {}) as Record<string, string | boolean | undefined>;
       const str = (v: unknown) => (typeof v === 'string' ? v.trim() : '');
-      const updated = await db.transaction(async (tx) => {
-        const [row] = await tx
-          .update(clients)
-          .set({
-            ...(b.personNature !== undefined ? { personNature: b.personNature === 'PJ' ? 'PJ' : 'PF' } : {}),
-            ...(b.fullName !== undefined ? { fullName: str(b.fullName) } : {}),
-            ...(b.cpfCnpj !== undefined ? { cpfCnpj: str(b.cpfCnpj) } : {}),
-            ...(b.rg !== undefined ? { rg: str(b.rg) } : {}),
-            ...(b.birthDate !== undefined ? { birthDate: str(b.birthDate) } : {}),
-            ...(b.profession !== undefined ? { profession: str(b.profession) } : {}),
-            ...(b.maritalStatus !== undefined ? { maritalStatus: str(b.maritalStatus) } : {}),
-            ...(b.phone !== undefined
-              ? {
-                  phone: str(b.phone),
-                  whatsapp: b.isWhatsapp === false ? '' : str(b.phone).replace(/\D/g, ''),
-                }
-              : {}),
-            ...(b.secondaryPhone !== undefined ? { secondaryPhone: str(b.secondaryPhone) } : {}),
-            ...(b.secondaryIsWhatsapp !== undefined ? { secondaryIsWhatsapp: Boolean(b.secondaryIsWhatsapp) } : {}),
-            ...(b.email !== undefined ? { email: str(b.email) } : {}),
-            ...(b.zipCode !== undefined ? { zipCode: str(b.zipCode) } : {}),
-            ...(b.address !== undefined ? { address: str(b.address) } : {}),
-            ...(b.addressNumber !== undefined ? { addressNumber: str(b.addressNumber) } : {}),
-            ...(b.complement !== undefined ? { complement: str(b.complement) } : {}),
-            ...(b.neighborhood !== undefined ? { neighborhood: str(b.neighborhood) } : {}),
-            ...(b.city !== undefined ? { city: str(b.city) } : {}),
-            ...(b.state !== undefined ? { state: str(b.state).toUpperCase() } : {}),
-            ...(b.notes !== undefined ? { notes: str(b.notes) } : {}),
-          })
+      const isAdmin = req.authUser!.role === 'admin';
+      const allowedUnitIds = req.authUser!.allowedUnitIds || [];
+      const updateValues = {
+        ...(b.personNature !== undefined ? { personNature: b.personNature === 'PJ' ? 'PJ' : 'PF' } : {}),
+        ...(b.fullName !== undefined ? { fullName: str(b.fullName) } : {}),
+        ...(b.cpfCnpj !== undefined ? { cpfCnpj: str(b.cpfCnpj) } : {}),
+        ...(b.rg !== undefined ? { rg: str(b.rg) } : {}),
+        ...(b.birthDate !== undefined ? { birthDate: str(b.birthDate) } : {}),
+        ...(b.profession !== undefined ? { profession: str(b.profession) } : {}),
+        ...(b.maritalStatus !== undefined ? { maritalStatus: str(b.maritalStatus) } : {}),
+        ...(b.phone !== undefined
+          ? {
+              phone: str(b.phone),
+              whatsapp: b.isWhatsapp === false ? '' : str(b.phone).replace(/\D/g, ''),
+            }
+          : {}),
+        ...(b.secondaryPhone !== undefined ? { secondaryPhone: str(b.secondaryPhone) } : {}),
+        ...(b.secondaryIsWhatsapp !== undefined ? { secondaryIsWhatsapp: Boolean(b.secondaryIsWhatsapp) } : {}),
+        ...(b.email !== undefined ? { email: str(b.email) } : {}),
+        ...(b.zipCode !== undefined ? { zipCode: str(b.zipCode) } : {}),
+        ...(b.address !== undefined ? { address: str(b.address) } : {}),
+        ...(b.addressNumber !== undefined ? { addressNumber: str(b.addressNumber) } : {}),
+        ...(b.complement !== undefined ? { complement: str(b.complement) } : {}),
+        ...(b.neighborhood !== undefined ? { neighborhood: str(b.neighborhood) } : {}),
+        ...(b.city !== undefined ? { city: str(b.city) } : {}),
+        ...(b.state !== undefined ? { state: str(b.state).toUpperCase() } : {}),
+        ...(b.notes !== undefined ? { notes: str(b.notes) } : {}),
+      };
+
+      const updated =
+        !isAdmin && allowedUnitIds.length === 0
+          ? null
+          : await db.transaction(async (tx) => {
+              const whereClause = isAdmin
+                ? eq(clients.id, id)
+                : and(eq(clients.id, id), inArray(clients.unitId, allowedUnitIds));
+              const [row] = await tx.update(clients).set(updateValues).where(whereClause).returning();
+              if (!row) return null;
+              await tx.insert(auditLogs).values({
+                userId: req.authUser!.id,
+                userName: req.authUser!.name,
+                action: 'CLIENT_UPDATE',
+                entityType: 'client',
+                entityId: String(id),
+                details: { fullName: row.fullName, cpfCnpj: row.cpfCnpj },
+                unitId: row.unitId,
+              });
+              return row;
+            });
+
+      if (!updated) {
+        const exists = await db
+          .select({ id: clients.id, unitId: clients.unitId })
+          .from(clients)
           .where(eq(clients.id, id))
-          .returning();
-        await tx.insert(auditLogs).values({
-          userId: req.authUser!.id,
-          userName: req.authUser!.name,
-          action: 'CLIENT_UPDATE',
-          entityType: 'client',
-          entityId: String(id),
-          details: { fullName: row.fullName, cpfCnpj: row.cpfCnpj },
-          unitId: row.unitId,
-        });
-        return row;
-      });
+          .limit(1);
+        if (!exists[0]) return res.status(404).json({ error: 'Cliente não encontrado.' });
+        return res.status(403).json({ error: 'Unidade do cliente não autorizada.' });
+      }
       res.json({ client: updated });
     } catch (error) {
       res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao atualizar cliente.') });

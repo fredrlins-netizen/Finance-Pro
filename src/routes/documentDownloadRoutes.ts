@@ -186,38 +186,16 @@ export function registerDocumentDownloadRoutes(app: Express) {
       const cleanHash = String(req.params.sha256 || '').replace(/[^a-f0-9]/gi, '').toLowerCase();
       if (cleanHash.length !== 64) return res.status(400).json({ error: 'SHA-256 inválido.' });
 
-      const [matchingDocs, matchingArchives, matchingCallLogs, matchingMsgs] = await Promise.all([
-        db.select().from(documentObjects).where(eq(documentObjects.sha256Hash, cleanHash)),
-        db.select().from(communicationArchives).where(eq(communicationArchives.sha256Hash, cleanHash)),
-        db.select().from(whatsappCallLogs).where(eq(whatsappCallLogs.recordingSha256, cleanHash)),
-        db.select().from(whatsappMessages).where(eq(whatsappMessages.mediaSha256, cleanHash)),
-      ]);
-
       const isAdmin = req.authUser!.role === 'admin';
       const allowedUnits = req.authUser!.allowedUnitIds || [];
+
+      // Verifica primeiro em document_objects (1 conexão) para evitar multiplicar checkouts simultâneos no pool.
+      const matchingDocs = await db
+        .select()
+        .from(documentObjects)
+        .where(eq(documentObjects.sha256Hash, cleanHash));
       const activeDocs = matchingDocs.filter((d) => !d.deletedAt);
-
-      let allowedMsg: (typeof matchingMsgs)[number] | undefined;
-      if (matchingMsgs.length > 0) {
-        if (isAdmin) {
-          allowedMsg = matchingMsgs[0];
-        } else {
-          const threadIds = Array.from(new Set(matchingMsgs.map((m) => m.threadId)));
-          const threads =
-            threadIds.length > 0
-              ? await db
-                  .select({ id: whatsappThreads.id, unitId: whatsappThreads.unitId })
-                  .from(whatsappThreads)
-                  .where(inArray(whatsappThreads.id, threadIds))
-              : [];
-          const allowedThreadIds = new Set(threads.filter((t) => allowedUnits.includes(t.unitId)).map((t) => t.id));
-          allowedMsg = matchingMsgs.find((m) => allowedThreadIds.has(m.threadId));
-        }
-      }
-
       const allowedDoc = activeDocs.find((d) => isAdmin || allowedUnits.includes(d.unitId));
-      const allowedArchive = matchingArchives.find((a) => isAdmin || allowedUnits.includes(a.unitId));
-      const allowedCall = matchingCallLogs.find((c) => isAdmin || allowedUnits.includes(c.unitId));
 
       let docAccessDenied = false;
       let permittedDoc = allowedDoc;
@@ -232,6 +210,53 @@ export function registerDocumentDownloadRoutes(app: Express) {
         if (!eff.view) {
           permittedDoc = undefined;
           docAccessDenied = true;
+        }
+      }
+
+      let matchingArchives: Array<typeof communicationArchives.$inferSelect> = [];
+      let matchingCallLogs: Array<typeof whatsappCallLogs.$inferSelect> = [];
+      let matchingMsgs: Array<typeof whatsappMessages.$inferSelect> = [];
+      let allowedArchive: (typeof communicationArchives.$inferSelect) | undefined;
+      let allowedCall: (typeof whatsappCallLogs.$inferSelect) | undefined;
+      let allowedMsg: (typeof whatsappMessages.$inferSelect) | undefined;
+
+      // Somente consulta as tabelas secundárias se não houver documento permitido (mantendo 1 conexão por vez).
+      if (!permittedDoc) {
+        matchingArchives = await db
+          .select()
+          .from(communicationArchives)
+          .where(eq(communicationArchives.sha256Hash, cleanHash));
+        allowedArchive = matchingArchives.find((a) => isAdmin || allowedUnits.includes(a.unitId));
+
+        if (!allowedArchive) {
+          matchingCallLogs = await db
+            .select()
+            .from(whatsappCallLogs)
+            .where(eq(whatsappCallLogs.recordingSha256, cleanHash));
+          allowedCall = matchingCallLogs.find((c) => isAdmin || allowedUnits.includes(c.unitId));
+        }
+
+        if (!allowedArchive && !allowedCall) {
+          matchingMsgs = await db
+            .select()
+            .from(whatsappMessages)
+            .where(eq(whatsappMessages.mediaSha256, cleanHash));
+          if (matchingMsgs.length > 0) {
+            if (isAdmin) {
+              allowedMsg = matchingMsgs[0];
+            } else {
+              const threadIds = Array.from(new Set(matchingMsgs.map((m) => m.threadId)));
+              const threads =
+                threadIds.length > 0
+                  ? await db
+                      .select({ id: whatsappThreads.id, unitId: whatsappThreads.unitId })
+                      .from(whatsappThreads)
+                      .where(inArray(whatsappThreads.id, threadIds))
+                  : [];
+              const allowedThreadIds = new Set(threads.filter((t) => allowedUnits.includes(t.unitId)).map((t) => t.id));
+              allowedMsg = matchingMsgs.find((m) => allowedThreadIds.has(m.threadId));
+            }
+          }
         }
       }
 

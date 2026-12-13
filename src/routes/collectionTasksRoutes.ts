@@ -107,29 +107,68 @@ function deriveStatusKeyFromTitle(title: string, isFinal: boolean): string {
   return clean || 'PENDENTE';
 }
 
-async function ensureDefaultColumnsForOwner(ownerUserId: number) {
-  const existing = await db
-    .select()
-    .from(coordinatorTaskColumns)
-    .where(eq(coordinatorTaskColumns.ownerUserId, ownerUserId))
-    .orderBy(asc(coordinatorTaskColumns.sortOrder), asc(coordinatorTaskColumns.id));
+const OWNER_COLUMNS_CACHE_TTL_MS = 30_000;
+type TaskColumnRow = typeof coordinatorTaskColumns.$inferSelect;
+const ownerColumnsCache = new Map<number, { expiresAt: number; rows: TaskColumnRow[] }>();
+const ownerColumnsInflight = new Map<number, Promise<TaskColumnRow[]>>();
 
-  if (existing.length > 0) return existing;
+function invalidateOwnerColumnsCache(ownerUserId?: number): void {
+  if (typeof ownerUserId === 'number') {
+    ownerColumnsCache.delete(ownerUserId);
+    ownerColumnsInflight.delete(ownerUserId);
+  } else {
+    ownerColumnsCache.clear();
+    ownerColumnsInflight.clear();
+  }
+}
 
-  const inserted = await db
-    .insert(coordinatorTaskColumns)
-    .values(
-      STATUS_FALLBACK_COLS.map((c) => ({
-        ownerUserId,
-        title: c.title,
-        color: c.color,
-        isFinal: c.isFinal,
-        sortOrder: c.sortOrder,
-      }))
-    )
-    .returning();
+async function ensureDefaultColumnsForOwner(ownerUserId: number): Promise<TaskColumnRow[]> {
+  const now = Date.now();
+  const cached = ownerColumnsCache.get(ownerUserId);
+  if (cached && now < cached.expiresAt) {
+    return cached.rows;
+  }
+  const inflight = ownerColumnsInflight.get(ownerUserId);
+  if (inflight) {
+    return inflight;
+  }
 
-  return inserted.sort((a, b) => a.sortOrder - b.sortOrder || a.id - b.id);
+  const reqPromise = (async () => {
+    const existing = await db
+      .select()
+      .from(coordinatorTaskColumns)
+      .where(eq(coordinatorTaskColumns.ownerUserId, ownerUserId))
+      .orderBy(asc(coordinatorTaskColumns.sortOrder), asc(coordinatorTaskColumns.id));
+
+    const result =
+      existing.length > 0
+        ? existing
+        : (
+            await db
+              .insert(coordinatorTaskColumns)
+              .values(
+                STATUS_FALLBACK_COLS.map((c) => ({
+                  ownerUserId,
+                  title: c.title,
+                  color: c.color,
+                  isFinal: c.isFinal,
+                  sortOrder: c.sortOrder,
+                }))
+              )
+              .returning()
+          ).sort((a, b) => a.sortOrder - b.sortOrder || a.id - b.id);
+
+    if (ownerColumnsCache.size > 500) ownerColumnsCache.clear();
+    ownerColumnsCache.set(ownerUserId, { expiresAt: Date.now() + OWNER_COLUMNS_CACHE_TTL_MS, rows: result });
+    return result;
+  })().finally(() => {
+    if (ownerColumnsInflight.get(ownerUserId) === reqPromise) {
+      ownerColumnsInflight.delete(ownerUserId);
+    }
+  });
+
+  ownerColumnsInflight.set(ownerUserId, reqPromise);
+  return reqPromise;
 }
 
 async function getTaskWithAccess(taskId: number, userId: number) {
@@ -386,6 +425,7 @@ export function registerCollectionTasksRoutes(
         titles: savedCols.map((c) => c.title),
       });
 
+      invalidateOwnerColumnsCache(userId);
       res.json({ columns: savedCols });
     } catch (error) {
       console.error('Update task columns error:', error);
@@ -448,45 +488,50 @@ export function registerCollectionTasksRoutes(
         (body.statusColumnId && columns.find((c) => c.id === Number(body.statusColumnId))) ||
         columns[0];
 
-      let clientName = '';
-      let validClientId: number | null = null;
-      if (body.clientId) {
-        const cid = parsePositiveIntId(body.clientId);
-        if (!cid) return res.status(400).json({ error: 'ID de cliente inválido.' });
-        const cRows = await db.select().from(clients).where(eq(clients.id, cid)).limit(1);
-        if (cRows[0]) {
-          if (!isUnitPermitted(req, cRows[0].unitId)) {
-            return res.status(403).json({ error: 'Sem permissão para vincular clientes desta unidade.' });
-          }
-          validClientId = cRows[0].id;
-          clientName = cRows[0].fullName;
-        }
+      const requestedClientId = body.clientId ? parsePositiveIntId(body.clientId) : null;
+      if (body.clientId && !requestedClientId) {
+        return res.status(400).json({ error: 'ID de cliente inválido.' });
       }
-
-      let collaboratorName = '';
-      let validCollabId: number | null = null;
-      if (body.collaboratorId) {
-        const colId = parsePositiveIntId(body.collaboratorId);
-        if (!colId) return res.status(400).json({ error: 'ID de colaborador inválido.' });
-        const colRows = await db
-          .select()
-          .from(collaborators)
-          .where(eq(collaborators.id, colId))
-          .limit(1);
-        if (colRows[0]) {
-          validCollabId = colRows[0].id;
-          collaboratorName = colRows[0].name;
-        }
+      const requestedCollabId = body.collaboratorId ? parsePositiveIntId(body.collaboratorId) : null;
+      if (body.collaboratorId && !requestedCollabId) {
+        return res.status(400).json({ error: 'ID de colaborador inválido.' });
       }
 
       const validTitleId = body.titleId ? parsePositiveIntId(body.titleId) : null;
+      const needsIviReview = Boolean(body.reviewWithIvi && (body.description?.trim() || title));
 
+      let prefetchedClient: { id: number; fullName: string } | null = null;
+      let prefetchedCollab: { id: number; name: string } | null = null;
       let iviReviewNote = '';
-      if (body.reviewWithIvi && (body.description?.trim() || title)) {
+
+      if (needsIviReview) {
+        if (requestedClientId) {
+          const cRows = await db
+            .select({ id: clients.id, unitId: clients.unitId, fullName: clients.fullName })
+            .from(clients)
+            .where(eq(clients.id, requestedClientId))
+            .limit(1);
+          if (cRows[0]) {
+            if (!isUnitPermitted(req, cRows[0].unitId)) {
+              return res.status(403).json({ error: 'Sem permissão para vincular clientes desta unidade.' });
+            }
+            prefetchedClient = { id: cRows[0].id, fullName: cRows[0].fullName };
+          }
+        }
+        if (requestedCollabId) {
+          const colRows = await db
+            .select({ id: collaborators.id, name: collaborators.name })
+            .from(collaborators)
+            .where(eq(collaborators.id, requestedCollabId))
+            .limit(1);
+          if (colRows[0]) {
+            prefetchedCollab = { id: colRows[0].id, name: colRows[0].name };
+          }
+        }
         try {
           const iviRes = await runIviOrchestrator(
             'Você é Ivi, copiloto da coordenação de cobrança do FinancePro. Avalie em no máximo 2 frases curtas a clareza operacional desta tarefa e sugira 1 critério objetivo de entrega.',
-            `Título: ${title}\nDescrição: ${body.description || '(sem descrição)'}\nCliente: ${clientName || 'Não vinculado'}`
+            `Título: ${title}\nDescrição: ${body.description || '(sem descrição)'}\nCliente: ${prefetchedClient?.fullName || 'Não vinculado'}`
           );
           iviReviewNote = iviRes.text;
         } catch {
@@ -495,7 +540,38 @@ export function registerCollectionTasksRoutes(
       }
 
       const statusKey = deriveStatusKeyFromTitle(targetCol.title, targetCol.isFinal);
-      const { created, iviNotification } = await db.transaction(async (tx) => {
+      const txResult = await db.transaction(async (tx) => {
+        let clientName = prefetchedClient?.fullName || '';
+        let validClientId: number | null = prefetchedClient?.id ?? null;
+        if (!needsIviReview && requestedClientId) {
+          const cRows = await tx
+            .select({ id: clients.id, unitId: clients.unitId, fullName: clients.fullName })
+            .from(clients)
+            .where(eq(clients.id, requestedClientId))
+            .limit(1);
+          if (cRows[0]) {
+            if (!isUnitPermitted(req, cRows[0].unitId)) {
+              return { forbidden: true as const };
+            }
+            validClientId = cRows[0].id;
+            clientName = cRows[0].fullName;
+          }
+        }
+
+        let collaboratorName = prefetchedCollab?.name || '';
+        let validCollabId: number | null = prefetchedCollab?.id ?? null;
+        if (!needsIviReview && requestedCollabId) {
+          const colRows = await tx
+            .select({ id: collaborators.id, name: collaborators.name })
+            .from(collaborators)
+            .where(eq(collaborators.id, requestedCollabId))
+            .limit(1);
+          if (colRows[0]) {
+            validCollabId = colRows[0].id;
+            collaboratorName = colRows[0].name;
+          }
+        }
+
         const [taskRow] = await tx
           .insert(coordinatorTasks)
           .values({
@@ -541,34 +617,40 @@ export function registerCollectionTasksRoutes(
           });
         }
 
-        await logTaskAudit(
-          req,
-          'COORDINATOR_TASK_CREATED',
-          taskRow.id,
-          {
-            title: taskRow.title,
-            ownerUserId: userId,
-            clientName,
-            criticality: taskRow.criticality,
-          },
-          tx
-        );
+        const [, notification] = await Promise.all([
+          logTaskAudit(
+            req,
+            'COORDINATOR_TASK_CREATED',
+            taskRow.id,
+            {
+              title: taskRow.title,
+              ownerUserId: userId,
+              clientName,
+              criticality: taskRow.criticality,
+            },
+            tx
+          ),
+          dispatchIviSectorNotification(
+            {
+              targetSector: 'cobranca',
+              targetUnitId: req.activeUnitId || null,
+              relatedEntityType: 'coordinator_task',
+              relatedEntityId: taskRow.id,
+              senderName: 'Ivi IA · Coordenação Cobrança',
+              subject: `Nova Tarefa de Cobrança · ${taskRow.title}`,
+              body: `${req.authUser!.name} atribuiu a tarefa "${taskRow.title}"${collaboratorName ? ` para ${collaboratorName}` : ''} (${taskRow.criticality.toUpperCase()}).`,
+            },
+            tx
+          ),
+        ]);
 
-        const notification = await dispatchIviSectorNotification(
-          {
-            targetSector: 'cobranca',
-            targetUnitId: req.activeUnitId || null,
-            relatedEntityType: 'coordinator_task',
-            relatedEntityId: taskRow.id,
-            senderName: 'Ivi IA · Coordenação Cobrança',
-            subject: `Nova Tarefa de Cobrança · ${taskRow.title}`,
-            body: `${req.authUser!.name} atribuiu a tarefa "${taskRow.title}"${collaboratorName ? ` para ${collaboratorName}` : ''} (${taskRow.criticality.toUpperCase()}).`,
-          },
-          tx
-        );
-
-        return { created: taskRow, iviNotification: notification };
+        return { forbidden: false as const, created: taskRow, iviNotification: notification };
       });
+
+      if (txResult.forbidden) {
+        return res.status(403).json({ error: 'Sem permissão para vincular clientes desta unidade.' });
+      }
+      const { created, iviNotification } = txResult;
 
       if (iviNotification) {
         broadcastIviSectorNotification(iviNotification, deps.broadcast);
@@ -589,15 +671,6 @@ export function registerCollectionTasksRoutes(
       const taskId = parsePositiveIntId(req.params.id);
       if (!taskId) return res.status(400).json({ error: 'ID de tarefa inválido.' });
       const userId = req.authUser!.id;
-      const access = await getTaskWithAccess(taskId, userId);
-      if (!access.task) {
-        return res.status(404).json({ error: 'Tarefa não encontrada ou sem permissão de acesso.' });
-      }
-      if (access.permission === 'view') {
-        return res.status(403).json({ error: 'Você possui acesso somente de leitura nesta tarefa compartilhada.' });
-      }
-
-      const task = access.task;
       const body = (req.body || {}) as {
         title?: string;
         clientId?: number | null;
@@ -619,12 +692,124 @@ export function registerCollectionTasksRoutes(
         validateClosureWithIvi?: boolean;
       };
 
-      const ownerColumns = await ensureDefaultColumnsForOwner(task.ownerUserId);
       const requestedStatusKey = body.statusKey ? String(body.statusKey).toUpperCase() : null;
       const statusChangeRequested =
         requestedStatusKey !== null ||
         body.statusColumnId !== undefined ||
         body.isCompleted !== undefined;
+
+      // Fast path: edição de campos simples sem mudança de status nem validação externa com IA (1 único checkout no pool)
+      const canUseSingleTxFastPath =
+        !statusChangeRequested &&
+        !body.validateClosureWithIvi &&
+        body.clientId === undefined &&
+        body.collaboratorId === undefined;
+
+      if (canUseSingleTxFastPath) {
+        let parsedDueAt: Date | null | undefined;
+        if (body.dueAt !== undefined) {
+          if (body.dueAt === null || String(body.dueAt).trim() === '') {
+            parsedDueAt = null;
+          } else {
+            const parsed = parseSafeDate(body.dueAt);
+            if (!parsed) return res.status(400).json({ error: 'Data de vencimento inválida.' });
+            parsedDueAt = parsed;
+          }
+        }
+
+        const fastUpdateValues = {
+          ...(body.title !== undefined && body.title.trim() ? { title: body.title.trim() } : {}),
+          ...(body.projectLabel !== undefined ? { projectLabel: String(body.projectLabel).trim() } : {}),
+          ...(body.description !== undefined ? { description: String(body.description) } : {}),
+          ...(body.solutionNotes !== undefined ? { solutionNotes: String(body.solutionNotes) } : {}),
+          ...(body.occurrenceNotes !== undefined ? { occurrenceNotes: String(body.occurrenceNotes) } : {}),
+          ...(body.blockingReason !== undefined ? { blockingReason: String(body.blockingReason || '').trim() } : {}),
+          ...(body.priority !== undefined ? { priority: String(body.priority).toLowerCase() } : {}),
+          ...(body.criticality !== undefined ? { criticality: String(body.criticality).toLowerCase() } : {}),
+          ...(parsedDueAt !== undefined ? { dueAt: parsedDueAt } : {}),
+          ...(body.estimatedMinutes !== undefined
+            ? {
+                estimatedMinutes: body.estimatedMinutes
+                  ? Math.max(1, Math.round(Number(body.estimatedMinutes)))
+                  : null,
+              }
+            : {}),
+          updatedAt: new Date(),
+        };
+
+        const fastResult = await db.transaction(async (tx) => {
+          // Tenta atualizar diretamente como proprietário (1 único round-trip SQL sem SELECT prévio)
+          const [ownedRow] = await tx
+            .update(coordinatorTasks)
+            .set(fastUpdateValues)
+            .where(and(eq(coordinatorTasks.id, taskId), eq(coordinatorTasks.ownerUserId, userId)))
+            .returning();
+
+          let row = ownedRow;
+          if (!row) {
+            const exists = await tx
+              .select({ id: coordinatorTasks.id })
+              .from(coordinatorTasks)
+              .where(eq(coordinatorTasks.id, taskId))
+              .limit(1);
+            if (!exists[0]) {
+              return { status: 404 as const, error: 'Tarefa não encontrada ou sem permissão de acesso.' };
+            }
+            const shares = await tx
+              .select({
+                sharedWithUserId: coordinatorTaskShares.sharedWithUserId,
+                permission: coordinatorTaskShares.permission,
+              })
+              .from(coordinatorTaskShares)
+              .where(eq(coordinatorTaskShares.taskId, taskId));
+            const mine = shares.find((s) => s.sharedWithUserId === userId);
+            if (!mine) {
+              return { status: 404 as const, error: 'Tarefa não encontrada ou sem permissão de acesso.' };
+            }
+            if (mine.permission === 'view') {
+              return { status: 403 as const, error: 'Você possui acesso somente de leitura nesta tarefa compartilhada.' };
+            }
+            const [sharedRow] = await tx
+              .update(coordinatorTasks)
+              .set(fastUpdateValues)
+              .where(eq(coordinatorTasks.id, taskId))
+              .returning();
+            row = sharedRow;
+          }
+
+          await logTaskAudit(
+            req,
+            'COORDINATOR_TASK_UPDATED',
+            row.id,
+            {
+              statusKey: row.statusKey,
+              statusLabel: row.statusLabel,
+              isCompleted: row.isCompleted,
+              dueAt: row.dueAt,
+            },
+            tx
+          );
+
+          return { status: 200 as const, task: row };
+        });
+
+        if (fastResult.status !== 200) {
+          return res.status(fastResult.status).json({ error: fastResult.error });
+        }
+        deps.broadcast('collection:payment', { type: 'task_updated', taskId: fastResult.task.id });
+        return res.json({ task: fastResult.task });
+      }
+
+      const access = await getTaskWithAccess(taskId, userId);
+      if (!access.task) {
+        return res.status(404).json({ error: 'Tarefa não encontrada ou sem permissão de acesso.' });
+      }
+      if (access.permission === 'view') {
+        return res.status(403).json({ error: 'Você possui acesso somente de leitura nesta tarefa compartilhada.' });
+      }
+
+      const task = access.task;
+      const ownerColumns = statusChangeRequested ? await ensureDefaultColumnsForOwner(task.ownerUserId) : [];
 
       let nextCol = body.statusColumnId
         ? ownerColumns.find((c) => c.id === Number(body.statusColumnId)) || null

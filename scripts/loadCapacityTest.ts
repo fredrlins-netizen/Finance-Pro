@@ -36,6 +36,7 @@ import {
 } from '../src/services/capacityTelemetry.ts';
 
 type OpCategory = 'attachment_open' | 'attachment_download' | 'attachment_upload' | 'modal_form';
+type ModalEndpointKey = 'clients_post' | 'clients_patch' | 'tasks_post' | 'tasks_patch';
 type IpMode = 'distributed' | 'nat';
 type LoadProfile = 'mixed' | 'heavy-uploads';
 
@@ -63,6 +64,7 @@ interface StageReport {
   integrityChecks: number;
   integrityFailures: number;
   latencyByCategory: Record<OpCategory, LatencyStats>;
+  modalLatencyByEndpoint?: Record<ModalEndpointKey, LatencyStats>;
   telemetry: CapacityTelemetrySnapshot | null;
   slo: StageSloResult;
 }
@@ -571,6 +573,12 @@ async function runStage(
     attachment_upload: [],
     modal_form: [],
   };
+  const modalLatencies: Record<ModalEndpointKey, number[]> = {
+    clients_post: [],
+    clients_patch: [],
+    tasks_post: [],
+    tasks_patch: [],
+  };
   const errorsByStatus: Record<string, number> = {};
   let totalRequests = 0;
   let errorCount = 0;
@@ -613,6 +621,7 @@ async function runStage(
     while (Date.now() < stageEndAt) {
       const seq = ++opSeq;
       const category = pickCategory((seq * 0.61803398875) % 1);
+      let modalKey: ModalEndpointKey | null = null;
       const t0 = performance.now();
       totalRequests++;
 
@@ -695,6 +704,7 @@ async function runStage(
           // Formulários modais concorrentes (clientes e tarefas da coordenação)
           const modalKind = seq % 4;
           if (modalKind === 0) {
+            modalKey = 'clients_post';
             const res = await fetch(`${baseUrl}/api/clients`, {
               method: 'POST',
               headers: { ...baseHeaders, 'Content-Type': 'application/json' },
@@ -711,6 +721,7 @@ async function runStage(
             await res.text();
             if (res.status !== 200 && res.status !== 201) recordError(String(res.status));
           } else if (modalKind === 1) {
+            modalKey = 'clients_patch';
             const targetClientId = seed.seedClientIds[seq % seed.seedClientIds.length];
             const res = await fetch(`${baseUrl}/api/clients/${targetClientId}`, {
               method: 'PATCH',
@@ -723,6 +734,7 @@ async function runStage(
             await res.text();
             if (res.status !== 200) recordError(String(res.status));
           } else if (modalKind === 2) {
+            modalKey = 'tasks_post';
             const targetClientId = seed.seedClientIds[seq % seed.seedClientIds.length];
             const res = await fetch(`${baseUrl}/api/collection/coordinator/tasks`, {
               method: 'POST',
@@ -738,6 +750,7 @@ async function runStage(
             await res.text();
             if (res.status !== 200 && res.status !== 201) recordError(String(res.status));
           } else {
+            modalKey = 'tasks_patch';
             const targetTaskId = seed.seedTaskIdsByVu[vuIdx % seed.seedTaskIdsByVu.length];
             const res = await fetch(`${baseUrl}/api/collection/coordinator/tasks/${targetTaskId}`, {
               method: 'PATCH',
@@ -755,7 +768,11 @@ async function runStage(
         const name = err instanceof Error ? err.name : 'Error';
         recordError(name === 'TimeoutError' || name === 'AbortError' ? 'timeout' : 'network');
       } finally {
-        latencies[category].push(performance.now() - t0);
+        const elapsedMs = performance.now() - t0;
+        latencies[category].push(elapsedMs);
+        if (modalKey) {
+          modalLatencies[modalKey].push(elapsedMs);
+        }
       }
 
       if (config.thinkMs > 0 && Date.now() < stageEndAt) {
@@ -792,6 +809,12 @@ async function runStage(
     attachment_upload: computeLatencyStats(latencies.attachment_upload),
     modal_form: computeLatencyStats(latencies.modal_form),
   };
+  const modalLatencyByEndpoint: Record<ModalEndpointKey, LatencyStats> = {
+    clients_post: computeLatencyStats(modalLatencies.clients_post),
+    clients_patch: computeLatencyStats(modalLatencies.clients_patch),
+    tasks_post: computeLatencyStats(modalLatencies.tasks_post),
+    tasks_patch: computeLatencyStats(modalLatencies.tasks_patch),
+  };
 
   const slo = evaluateStageSlo(
     {
@@ -821,6 +844,7 @@ async function runStage(
     integrityChecks,
     integrityFailures,
     latencyByCategory,
+    modalLatencyByEndpoint,
     telemetry,
     slo,
   };
@@ -856,6 +880,12 @@ function printSummary(report: FullCapacityReport) {
         `Download p95=${s.latencyByCategory.attachment_download.p95Ms}ms | ` +
         `Upload p95=${s.latencyByCategory.attachment_upload.p95Ms}ms`
     );
+    if (s.modalLatencyByEndpoint) {
+      const m = s.modalLatencyByEndpoint;
+      console.log(
+        `           Modais detalhe p95: POST /clients=${m.clients_post.p95Ms}ms | PATCH /clients=${m.clients_patch.p95Ms}ms | POST /tasks=${m.tasks_post.p95Ms}ms | PATCH /tasks=${m.tasks_patch.p95Ms}ms`
+      );
+    }
     console.log(`           Pool fila pico=${poolWait} | EventLoop p99=${elP99} | RAM pico=${rss} | tmp=${tmp}`);
     console.log(`           Cripto R2: ${cryptoSummary}`);
     if (!s.slo.passed) {

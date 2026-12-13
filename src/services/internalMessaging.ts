@@ -186,6 +186,44 @@ export interface DispatchIviNotificationParams {
 
 type DbExecutor = Pick<typeof db, 'select' | 'insert'>;
 
+const LABEL_CACHE_TTL_MS = 30_000;
+const unitLabelCache = new Map<number, { expiresAt: number; label: string | null }>();
+const groupLabelCache = new Map<number, { expiresAt: number; label: string | null }>();
+
+async function resolveUnitLabelCached(unitId: number, exec: DbExecutor): Promise<string | null> {
+  const now = Date.now();
+  const cached = unitLabelCache.get(unitId);
+  if (cached && now < cached.expiresAt) {
+    return cached.label;
+  }
+  const uRows = await exec
+    .select({ code: units.code, name: units.name })
+    .from(units)
+    .where(eq(units.id, unitId))
+    .limit(1);
+  const label = uRows[0] ? `${uRows[0].code} · ${uRows[0].name}` : null;
+  if (unitLabelCache.size > 200) unitLabelCache.clear();
+  unitLabelCache.set(unitId, { expiresAt: Date.now() + LABEL_CACHE_TTL_MS, label });
+  return label;
+}
+
+async function resolveGroupLabelCached(groupId: number, exec: DbExecutor): Promise<string | null> {
+  const now = Date.now();
+  const cached = groupLabelCache.get(groupId);
+  if (cached && now < cached.expiresAt) {
+    return cached.label;
+  }
+  const gRows = await exec
+    .select({ name: userGroups.name })
+    .from(userGroups)
+    .where(eq(userGroups.id, groupId))
+    .limit(1);
+  const label = gRows[0]?.name || null;
+  if (groupLabelCache.size > 200) groupLabelCache.clear();
+  groupLabelCache.set(groupId, { expiresAt: Date.now() + LABEL_CACHE_TTL_MS, label });
+  return label;
+}
+
 export function broadcastIviSectorNotification(
   created: { targetSector?: string | null; subject?: string | null } & Record<string, unknown>,
   broadcastFn?: (event: string, payload: unknown) => void
@@ -211,18 +249,14 @@ export async function dispatchIviSectorNotification(
 
   let resolvedUnitName = params.targetUnitName || '';
   if (params.targetUnitId && !resolvedUnitName) {
-    const uRows = await exec.select().from(units).where(eq(units.id, params.targetUnitId)).limit(1);
-    if (uRows[0]) {
-      resolvedUnitName = `${uRows[0].code} · ${uRows[0].name}`;
-    }
+    const label = await resolveUnitLabelCached(params.targetUnitId, exec);
+    if (label) resolvedUnitName = label;
   }
 
   let resolvedGroupName = params.targetGroupName || '';
   if (params.targetGroupId && !resolvedGroupName) {
-    const gRows = await exec.select().from(userGroups).where(eq(userGroups.id, params.targetGroupId)).limit(1);
-    if (gRows[0]) {
-      resolvedGroupName = gRows[0].name;
-    }
+    const label = await resolveGroupLabelCached(params.targetGroupId, exec);
+    if (label) resolvedGroupName = label;
   }
   if (!resolvedGroupName) {
     resolvedGroupName = `Setor: ${sectorMeta.label}`;

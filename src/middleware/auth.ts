@@ -22,17 +22,22 @@ const revokedSessionTokens = new Map<string, number>();
 
 const AUTH_METADATA_CACHE_TTL_MS = 10_000;
 let workSchedulesCache: { expiresAt: number; rows: Array<typeof workSchedules.$inferSelect> } | null = null;
+let workSchedulesInflight: Promise<Array<typeof workSchedules.$inferSelect>> | null = null;
 const userGroupCache = new Map<number, { expiresAt: number; row: typeof userGroups.$inferSelect | null }>();
+const userGroupInflight = new Map<number, Promise<typeof userGroups.$inferSelect | null>>();
 
 export function invalidateWorkSchedulesCache(): void {
   workSchedulesCache = null;
+  workSchedulesInflight = null;
 }
 
 export function invalidateUserGroupCache(groupId?: number): void {
   if (typeof groupId === 'number') {
     userGroupCache.delete(groupId);
+    userGroupInflight.delete(groupId);
   } else {
     userGroupCache.clear();
+    userGroupInflight.clear();
   }
 }
 
@@ -41,9 +46,24 @@ async function getActiveWorkSchedulesCached(): Promise<Array<typeof workSchedule
   if (workSchedulesCache && now < workSchedulesCache.expiresAt) {
     return workSchedulesCache.rows;
   }
-  const rows = await db.select().from(workSchedules).where(eq(workSchedules.active, true));
-  workSchedulesCache = { expiresAt: now + AUTH_METADATA_CACHE_TTL_MS, rows };
-  return rows;
+  if (workSchedulesInflight) {
+    return workSchedulesInflight;
+  }
+  const reqPromise = db
+    .select()
+    .from(workSchedules)
+    .where(eq(workSchedules.active, true))
+    .then((rows) => {
+      workSchedulesCache = { expiresAt: Date.now() + AUTH_METADATA_CACHE_TTL_MS, rows };
+      return rows;
+    })
+    .finally(() => {
+      if (workSchedulesInflight === reqPromise) {
+        workSchedulesInflight = null;
+      }
+    });
+  workSchedulesInflight = reqPromise;
+  return reqPromise;
 }
 
 async function getUserGroupCached(groupId: number): Promise<typeof userGroups.$inferSelect | null> {
@@ -52,12 +72,48 @@ async function getUserGroupCached(groupId: number): Promise<typeof userGroups.$i
   if (cached && now < cached.expiresAt) {
     return cached.row;
   }
-  const rows = await db.select().from(userGroups).where(eq(userGroups.id, groupId)).limit(1);
-  const row = rows[0] || null;
-  if (userGroupCache.size > 500) userGroupCache.clear();
-  userGroupCache.set(groupId, { expiresAt: now + AUTH_METADATA_CACHE_TTL_MS, row });
-  return row;
+  const inflight = userGroupInflight.get(groupId);
+  if (inflight) {
+    return inflight;
+  }
+  const reqPromise = db
+    .select()
+    .from(userGroups)
+    .where(eq(userGroups.id, groupId))
+    .limit(1)
+    .then((rows) => {
+      const row = rows[0] || null;
+      if (userGroupCache.size > 500) userGroupCache.clear();
+      userGroupCache.set(groupId, { expiresAt: Date.now() + AUTH_METADATA_CACHE_TTL_MS, row });
+      return row;
+    })
+    .finally(() => {
+      if (userGroupInflight.get(groupId) === reqPromise) {
+        userGroupInflight.delete(groupId);
+      }
+    });
+  userGroupInflight.set(groupId, reqPromise);
+  return reqPromise;
 }
+
+const AUTH_USER_PROJECTION = {
+  id: users.id,
+  uid: users.uid,
+  email: users.email,
+  name: users.name,
+  role: users.role,
+  groupId: users.groupId,
+  defaultUnitId: users.defaultUnitId,
+  allowedUnitIds: users.allowedUnitIds,
+  mustChangePassword: users.mustChangePassword,
+  points: users.points,
+  themePreference: users.themePreference,
+  documentPermissionOverrides: users.documentPermissionOverrides,
+  active: users.active,
+  suspended: users.suspended,
+  suspendedReason: users.suspendedReason,
+  sessionVersion: users.sessionVersion,
+};
 
 function getTokenDigest(token: string): string {
   return crypto.createHash('sha256').update(token).digest('hex');
@@ -125,7 +181,18 @@ export async function verifySocketSessionToken(token: string): Promise<{
       const verified = verifyCorporateToken(token);
       if (!verified) return null;
       tokenSessionVersion = verified.sessionVersion;
-      const rows = await db.select().from(users).where(eq(users.id, verified.userId)).limit(1);
+      const rows = await db
+        .select({
+          id: users.id,
+          role: users.role,
+          allowedUnitIds: users.allowedUnitIds,
+          active: users.active,
+          suspended: users.suspended,
+          sessionVersion: users.sessionVersion,
+        })
+        .from(users)
+        .where(eq(users.id, verified.userId))
+        .limit(1);
       dbUser = rows[0];
     } else {
       const decoded = await adminAuth.verifyIdToken(token);
@@ -429,16 +496,25 @@ export const requireAuth = async (req: AuthRequest, res: Response, next: NextFun
 
   const token = authHeader.split('Bearer ')[1];
   const isPassiveRequest = req.headers['x-fp-passive'] === '1';
+  const tokenDigest = getTokenDigest(token);
+  const now = Date.now();
 
-  if (isSessionTokenRevoked(token)) {
-    return res.status(401).json({
-      error: 'Sessão encerrada. Faça login novamente.',
-      code: 'SESSION_REVOKED',
-    });
+  const revokedExp = revokedSessionTokens.get(tokenDigest);
+  if (revokedExp) {
+    if (now > revokedExp) {
+      revokedSessionTokens.delete(tokenDigest);
+    } else {
+      return res.status(401).json({
+        error: 'Sessão encerrada. Faça login novamente.',
+        code: 'SESSION_REVOKED',
+      });
+    }
   }
 
-  if (isSessionIdleExpired(token)) {
-    revokeSessionToken(token);
+  const lastSeen = sessionLastActivity.get(tokenDigest);
+  if (lastSeen !== undefined && now - lastSeen > SESSION_IDLE_TIMEOUT_MS) {
+    sessionLastActivity.delete(tokenDigest);
+    revokedSessionTokens.set(tokenDigest, now + SESSION_TOKEN_MAX_TTL_MS);
     return res.status(401).json({
       error: 'Sessão encerrada automaticamente após 3 horas sem interação para proteção de dados (LGPD).',
       code: 'SESSION_IDLE_TIMEOUT',
@@ -457,7 +533,7 @@ export const requireAuth = async (req: AuthRequest, res: Response, next: NextFun
         return res.status(401).json({ error: 'Sessão corporativa expirada ou inválida.' });
       }
       tokenSessionVersion = verified.sessionVersion;
-      const rows = await db.select().from(users).where(eq(users.id, verified.userId)).limit(1);
+      const rows = await db.select(AUTH_USER_PROJECTION).from(users).where(eq(users.id, verified.userId)).limit(1);
       dbUser = rows[0];
     } else {
       const decodedToken = await adminAuth.verifyIdToken(token);
@@ -485,8 +561,9 @@ export const requireAuth = async (req: AuthRequest, res: Response, next: NextFun
       return res.status(401).json({ error: 'Sessão revogada por alteração de senha ou comando administrativo.' });
     }
 
-    if (!isPassiveRequest || !sessionLastActivity.has(getTokenDigest(token))) {
-      recordSessionActivity(token);
+    if (!isPassiveRequest || lastSeen === undefined) {
+      pruneSessionStores(now);
+      sessionLastActivity.set(tokenDigest, now);
     }
 
     const headerUnit = req.headers['x-unit-id'];

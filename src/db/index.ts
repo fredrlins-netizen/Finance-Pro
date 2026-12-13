@@ -362,7 +362,7 @@ export function attachAuditPoolHooks(pool: Pool) {
 export const createPool = () => {
   if (!global._postgresPool) {
     const connectionString = process.env.DATABASE_URL?.trim();
-    const poolMax = Math.min(50, Math.max(10, Number(process.env.DB_POOL_MAX) || 25));
+    const poolMax = Math.min(60, Math.max(10, Number(process.env.DB_POOL_MAX) || 40));
     const statementTimeoutMs = Math.max(5_000, Number(process.env.DB_STATEMENT_TIMEOUT_MS) || 30_000);
     const sharedPoolOpts = {
       max: poolMax,

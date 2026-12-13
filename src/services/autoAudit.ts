@@ -79,6 +79,17 @@ export async function ensureSecuritySchemaAndAutoAudit(): Promise<void> {
           ADD COLUMN IF NOT EXISTS unit_id integer,
           ADD COLUMN IF NOT EXISTS group_id integer,
           ADD COLUMN IF NOT EXISTS closing_warning_message text NOT NULL DEFAULT '';
+
+        CREATE INDEX IF NOT EXISTS idx_document_objects_sha256_hash
+          ON public.document_objects (sha256_hash);
+        CREATE INDEX IF NOT EXISTS idx_communication_archives_sha256_hash
+          ON public.communication_archives (sha256_hash);
+        CREATE INDEX IF NOT EXISTS idx_whatsapp_call_logs_recording_sha256
+          ON public.whatsapp_call_logs (recording_sha256);
+        CREATE INDEX IF NOT EXISTS idx_whatsapp_messages_media_sha256
+          ON public.whatsapp_messages (media_sha256);
+        CREATE INDEX IF NOT EXISTS idx_coordinator_task_columns_owner_user_id
+          ON public.coordinator_task_columns (owner_user_id, sort_order, id);
       `);
 
       // 2. Helper value formatter for PostgreSQL field-level audit diffs (masks secrets cleanly)

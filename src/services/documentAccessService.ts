@@ -272,13 +272,17 @@ export function evaluateDocumentAccess(params: {
 
 const FOLDER_RULES_CACHE_TTL_MS = 10_000;
 const folderRulesCache = new Map<string, { expiresAt: number; rows: FolderRuleRow[] }>();
+const folderRulesInflight = new Map<string, Promise<FolderRuleRow[]>>();
 
 export function invalidateFolderRulesCache(unitId?: number | null): void {
   if (unitId && Number.isFinite(unitId)) {
     folderRulesCache.delete(`u:${unitId}`);
     folderRulesCache.delete('all');
+    folderRulesInflight.delete(`u:${unitId}`);
+    folderRulesInflight.delete('all');
   } else {
     folderRulesCache.clear();
+    folderRulesInflight.clear();
   }
 }
 
@@ -289,13 +293,27 @@ export async function loadFolderRulesForUser(unitId?: number | null): Promise<Fo
   if (cached && now < cached.expiresAt) {
     return cached.rows;
   }
-  const rows =
+  const inflight = folderRulesInflight.get(key);
+  if (inflight) {
+    return inflight;
+  }
+  const reqPromise = (
     unitId && Number.isFinite(unitId)
-      ? await db.select().from(folderPermissionRules).where(eq(folderPermissionRules.unitId, unitId))
-      : await db.select().from(folderPermissionRules);
-  if (folderRulesCache.size > 200) folderRulesCache.clear();
-  folderRulesCache.set(key, { expiresAt: now + FOLDER_RULES_CACHE_TTL_MS, rows });
-  return rows;
+      ? db.select().from(folderPermissionRules).where(eq(folderPermissionRules.unitId, unitId))
+      : db.select().from(folderPermissionRules)
+  )
+    .then((rows) => {
+      if (folderRulesCache.size > 200) folderRulesCache.clear();
+      folderRulesCache.set(key, { expiresAt: Date.now() + FOLDER_RULES_CACHE_TTL_MS, rows });
+      return rows;
+    })
+    .finally(() => {
+      if (folderRulesInflight.get(key) === reqPromise) {
+        folderRulesInflight.delete(key);
+      }
+    });
+  folderRulesInflight.set(key, reqPromise);
+  return reqPromise;
 }
 
 export function buildUserPermissionSummary(
