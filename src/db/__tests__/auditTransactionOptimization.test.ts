@@ -1345,3 +1345,277 @@ test('concorrência sob pooler (DB_AUDIT_FORCE_LOCAL_TX=1): 44 salvamentos paral
     await concPool.end();
   }
 });
+
+test('alta contenção no pool em conexão direta (max: 2, sem DB_AUDIT_FORCE_LOCAL_TX): 48 escritas concorrentes nunca misturam usuários na auditoria', async () => {
+  const prevForceLocalTx = process.env.DB_AUDIT_FORCE_LOCAL_TX;
+  delete process.env.DB_AUDIT_FORCE_LOCAL_TX;
+
+  assert.equal(
+    isTransactionPooledDatabase(),
+    false,
+    'o teste de alta contenção em conexão direta requer modo direto (sem pooler)'
+  );
+
+  // Cria uma segunda unidade para validar isolamento real de unitId (A -> unitId, B -> unitBId, sem contexto -> unitId do registro)
+  let unitBId = 0;
+  await db.transaction(async (tx) => {
+    await tx.execute(sql`SELECT set_config('app.audit_skip', '1', true)`);
+    const [uB] = await tx
+      .insert(units)
+      .values({ code: `B_${TAG}`.slice(0, 18), name: `Unidade B ${TAG}`, city: 'Campinas', state: 'SP' })
+      .returning();
+    unitBId = uB.id;
+  });
+
+  const realConnStr = process.env.DATABASE_URL?.trim();
+  const directConcPool = new Pool(
+    realConnStr
+      ? { connectionString: realConnStr, max: 2 }
+      : {
+          host: process.env.SQL_HOST,
+          user: process.env.SQL_USER,
+          password: process.env.SQL_PASSWORD,
+          database: process.env.SQL_DB_NAME,
+          max: 2,
+        }
+  );
+  attachAuditPoolHooks(directConcPool);
+  const directConcDb = drizzle(directConcPool, { schema });
+
+  let peakWaitingCount = 0;
+  const recordWaiting = () => {
+    if (directConcPool.waitingCount > peakWaitingCount) {
+      peakWaitingCount = directConcPool.waitingCount;
+    }
+  };
+  directConcPool.on('acquire', recordWaiting);
+  directConcPool.on('release', recordWaiting);
+
+  try {
+    resetAuditPoolHookStats();
+
+    type ExpectedDirectAudit = {
+      clientId: number;
+      expectedUserId: number | null;
+      expectedUserName: string;
+      expectedUnitId: number;
+      expectedRoute: string | null;
+      kind: 'single' | 'tx' | 'noctx-single' | 'noctx-tx';
+    };
+
+    const tasks: Array<Promise<ExpectedDirectAudit>> = [];
+
+    // Intercala 20 escritas avulsas (A/B), 20 transações explícitas (A/B),
+    // 4 escritas avulsas sem contexto e 4 transações explícitas sem contexto = 48 escritas concorrentes em max: 2
+    for (let i = 0; i < 20; i++) {
+      const isA = i % 2 === 0;
+      const expectedUserId = isA ? userAId : userBId;
+      const expectedUserName = isA ? `Maria O'Brien ${TAG}` : `Carlos Souza ${TAG}`;
+      const expectedUnitId = isA ? unitId : unitBId;
+
+      // 1) Escrita avulsa com contexto
+      const singleRoute = `/api/clients/direct-conc-single-${i}`;
+      tasks.push(
+        auditContextStorage.run(
+          makeCtx({
+            userId: expectedUserId,
+            userName: expectedUserName,
+            unitId: expectedUnitId,
+            route: singleRoute,
+            method: 'POST',
+          }),
+          async () => {
+            recordWaiting();
+            const [row] = await directConcDb
+              .insert(clients)
+              .values({
+                fullName: `Direct Conc Single ${i} ${TAG}`,
+                cpfCnpj: `DRCS-${i}-${TAG}`,
+                phone: '11911110000',
+                unitId,
+                status: 'ativo',
+              })
+              .returning();
+            return {
+              clientId: row.id,
+              expectedUserId,
+              expectedUserName,
+              expectedUnitId,
+              expectedRoute: `POST ${singleRoute}`,
+              kind: 'single' as const,
+            };
+          }
+        )
+      );
+
+      // 2) Transação explícita com contexto (alternando usuário/unidade opostos para maximizar troca na fila)
+      const txIsA = !isA;
+      const txUserId = txIsA ? userAId : userBId;
+      const txUserName = txIsA ? `Maria O'Brien ${TAG}` : `Carlos Souza ${TAG}`;
+      const txUnitId = txIsA ? unitId : unitBId;
+      const txRoute = `/api/clients/direct-conc-tx-${i}`;
+      tasks.push(
+        auditContextStorage.run(
+          makeCtx({
+            userId: txUserId,
+            userName: txUserName,
+            unitId: txUnitId,
+            route: txRoute,
+            method: 'POST',
+          }),
+          async () => {
+            recordWaiting();
+            const row = await directConcDb.transaction(async (tx) => {
+              const [inserted] = await tx
+                .insert(clients)
+                .values({
+                  fullName: `Direct Conc Tx ${i} ${TAG}`,
+                  cpfCnpj: `DRCT-${i}-${TAG}`,
+                  phone: '11922220000',
+                  unitId,
+                  status: 'ativo',
+                })
+                .returning();
+              await tx.insert(auditLogs).values({
+                userId: txUserId,
+                userName: txUserName,
+                action: 'DIRECT_CONC_TX_CREATE',
+                entityType: 'client',
+                entityId: String(inserted.id),
+                details: { idx: i },
+                unitId: txUnitId,
+              });
+              return inserted;
+            });
+            return {
+              clientId: row.id,
+              expectedUserId: txUserId,
+              expectedUserName: txUserName,
+              expectedUnitId: txUnitId,
+              expectedRoute: `POST ${txRoute}`,
+              kind: 'tx' as const,
+            };
+          }
+        )
+      );
+
+      // 3) Jobs sem contexto intercalados a cada 5 iterações (4 avulsos + 4 em transação explícita = 8)
+      if (i % 5 === 0) {
+        const jobIdx = Math.floor(i / 5);
+        tasks.push(
+          (async () => {
+            recordWaiting();
+            const [row] = await directConcDb
+              .insert(clients)
+              .values({
+                fullName: `Direct Conc NoCtx Single ${jobIdx} ${TAG}`,
+                cpfCnpj: `DRCN-${jobIdx}-${TAG}`,
+                phone: '11933330000',
+                unitId,
+                status: 'ativo',
+              })
+              .returning();
+            return {
+              clientId: row.id,
+              expectedUserId: null,
+              expectedUserName: 'Sistema',
+              expectedUnitId: unitId,
+              expectedRoute: null,
+              kind: 'noctx-single' as const,
+            };
+          })()
+        );
+
+        tasks.push(
+          (async () => {
+            recordWaiting();
+            const row = await directConcDb.transaction(async (tx) => {
+              const [inserted] = await tx
+                .insert(clients)
+                .values({
+                  fullName: `Direct Conc NoCtx Tx ${jobIdx} ${TAG}`,
+                  cpfCnpj: `DRCNT-${jobIdx}-${TAG}`,
+                  phone: '11944440000',
+                  unitId,
+                  status: 'ativo',
+                })
+                .returning();
+              return inserted;
+            });
+            return {
+              clientId: row.id,
+              expectedUserId: null,
+              expectedUserName: 'Sistema',
+              expectedUnitId: unitId,
+              expectedRoute: null,
+              kind: 'noctx-tx' as const,
+            };
+          })()
+        );
+      }
+    }
+
+    recordWaiting();
+    const expectedList = await Promise.all(tasks);
+    assert.equal(expectedList.length, 48, 'devem ser executadas 48 escritas concorrentes');
+
+    const stats = getAuditPoolHookStats();
+    assert.equal(stats.implicitTxWrapped, 0, 'modo direto nunca deve abrir transação implícita para escritas avulsas');
+    assert.ok(stats.sessionConfigWrites > 0, 'modo direto deve usar set_config de sessão em escritas avulsas');
+    assert.ok(
+      peakWaitingCount > 0,
+      `pool com max: 2 deveria ter formado fila de contenção sob 48 escritas concorrentes (peakWaitingCount=${peakWaitingCount})`
+    );
+
+    const ids = expectedList.map((e) => String(e.clientId));
+    const logs = await directConcDb
+      .select()
+      .from(auditLogs)
+      .where(
+        and(
+          eq(auditLogs.entityType, 'clients'),
+          eq(auditLogs.action, 'AUTO_INSERT'),
+          inArray(auditLogs.entityId, ids)
+        )
+      );
+
+    assert.equal(logs.length, expectedList.length, 'todos os 48 inserts concorrentes devem ter exatamente 1 AUTO_INSERT');
+    const logByEntityId = new Map(logs.map((l) => [l.entityId, l]));
+
+    for (const exp of expectedList) {
+      const log = logByEntityId.get(String(exp.clientId));
+      assert.ok(log, `AUTO_INSERT ausente para clientId=${exp.clientId} (${exp.kind})`);
+      assert.equal(
+        log.userId,
+        exp.expectedUserId,
+        `mistura de userId detectada para clientId=${exp.clientId} (${exp.kind})`
+      );
+      assert.equal(
+        log.userName,
+        exp.expectedUserName,
+        `mistura de userName detectada para clientId=${exp.clientId} (${exp.kind})`
+      );
+      assert.equal(
+        log.unitId,
+        exp.expectedUnitId,
+        `mistura de unitId detectada para clientId=${exp.clientId} (${exp.kind})`
+      );
+      assert.equal(
+        ((log.details as Record<string, unknown>)?.route ?? null),
+        exp.expectedRoute,
+        `mistura de route detectada para clientId=${exp.clientId} (${exp.kind})`
+      );
+    }
+  } finally {
+    if (prevForceLocalTx === undefined) delete process.env.DB_AUDIT_FORCE_LOCAL_TX;
+    else process.env.DB_AUDIT_FORCE_LOCAL_TX = prevForceLocalTx;
+    await directConcPool.end();
+    if (unitBId > 0) {
+      await db.transaction(async (tx) => {
+        await tx.execute(sql`SELECT set_config('app.audit_skip', '1', true)`);
+        await tx.execute(sql`DELETE FROM audit_logs WHERE unit_id = ${unitBId}`);
+        await tx.execute(sql`DELETE FROM units WHERE id = ${unitBId}`);
+      });
+    }
+  }
+});
