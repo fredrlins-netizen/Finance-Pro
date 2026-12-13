@@ -242,82 +242,112 @@ export async function transferBrowserR2File(params: {
   const key = JSON.stringify([batchId, file.webkitRelativePath || file.name, file.size, file.lastModified, params.hash]);
   const db = await openCheckpoints();
   try {
-    const saved = await checkpoint<{ itemId: number; uploadId?: string }>(db, key);
     const api = <T>(path: string, body: unknown) => apiFetch<T>(`/api/migration/batches/${batchId}${path}`, {
       method: 'POST', body: JSON.stringify(body), signal,
     });
-    const session = await api<{
-      complete: boolean; uploadId?: string; objectKey: string; storageUri: string;
-      encryptionKey?: string; encryptionKeyVersion?: number;
-      parts: Array<{ partNumber: number; etag: string; size: number }>;
-    }>(`/items/${itemId}/upload-session`, { uploadId: saved?.itemId === itemId ? saved.uploadId : undefined });
-    await checkpoint(db, key, { itemId, uploadId: session.uploadId });
-    if (!session.complete) {
-      const fileKey = session.encryptionKey;
-      if (!fileKey) throw new Error('Chave temporária de criptografia não recebida do servidor.');
-      const total = Math.max(1, Math.ceil(file.size / PART_BYTES));
-      const remote = new Map((session.parts || []).map((p) => [p.partNumber, p]));
-      const parts: Array<{ partNumber: number; etag: string }> = [];
-      let useProxy = false;
-      // Até 2 blocos de 8 MB em paralelo por arquivo (memória limitada a ~16 MB por arquivo)
-      let nextPart = 1;
-      const sendPart = async (p: number) => {
-        signal.throwIfAborted();
-        const plain = file.slice((p - 1) * PART_BYTES, p * PART_BYTES);
-        const expectedCipherSize = plain.size + 16;
-        const previous = remote.get(p);
-        if (previous?.size === expectedCipherSize && previous.etag) { parts.push({ partNumber: p, etag: previous.etag }); return; }
-        const bytes = await encryptR2Part(await plain.arrayBuffer(), fileKey, p);
-        let etag = '';
-        if (!useProxy) {
-          try {
-            // Sign only the current part so long transfers never depend on hours-old URLs.
-            const signed = await api<{ partUrls: Record<string, string> }>('/multipart/sign-parts', {
-              itemId, objectKey: session.objectKey, uploadId: session.uploadId, partNumbers: [p],
+    const RECOVERABLE_MULTIPART_CODES = new Set([
+      'MULTIPART_SESSION_EXPIRED',
+      'MULTIPART_PARTS_INCOMPLETE',
+      'MULTIPART_INVALID_PART',
+      'OBJECT_SIZE_MISMATCH',
+    ]);
+    let saved = await checkpoint<{ itemId: number; uploadId?: string }>(db, key);
+    let finalStorageUri = '';
+
+    // Permite no máximo 1 reinício limpo de sessão multipart caso o servidor responda 409
+    // (ex.: uploadId expirado ou partes divergentes), evitando loops infinitos de retentativa.
+    for (let sessionAttempt = 0; sessionAttempt < 2; sessionAttempt++) {
+      const session = await api<{
+        complete: boolean; uploadId?: string; objectKey: string; storageUri: string;
+        encryptionKey?: string; encryptionKeyVersion?: number;
+        parts: Array<{ partNumber: number; etag: string; size: number }>;
+      }>(`/items/${itemId}/upload-session`, {
+        uploadId: sessionAttempt === 0 && saved?.itemId === itemId ? saved.uploadId : undefined,
+      });
+      finalStorageUri = session.storageUri;
+      await checkpoint(db, key, { itemId, uploadId: session.uploadId });
+      if (!session.complete) {
+        const fileKey = session.encryptionKey;
+        if (!fileKey) throw new Error('Chave temporária de criptografia não recebida do servidor.');
+        const total = Math.max(1, Math.ceil(file.size / PART_BYTES));
+        const remote = new Map((session.parts || []).map((p) => [p.partNumber, p]));
+        const parts: Array<{ partNumber: number; etag: string }> = [];
+        let useProxy = false;
+        // Até 2 blocos de 8 MB em paralelo por arquivo (memória limitada a ~16 MB por arquivo)
+        let nextPart = 1;
+        const sendPart = async (p: number) => {
+          signal.throwIfAborted();
+          const plain = file.slice((p - 1) * PART_BYTES, p * PART_BYTES);
+          const expectedCipherSize = plain.size + 16;
+          const previous = remote.get(p);
+          if (previous?.size === expectedCipherSize && previous.etag) { parts.push({ partNumber: p, etag: previous.etag }); return; }
+          const bytes = await encryptR2Part(await plain.arrayBuffer(), fileKey, p);
+          let etag = '';
+          if (!useProxy) {
+            try {
+              // Sign only the current part so long transfers never depend on hours-old URLs.
+              const signed = await api<{ partUrls: Record<string, string> }>('/multipart/sign-parts', {
+                itemId, objectKey: session.objectKey, uploadId: session.uploadId, partNumbers: [p],
+              });
+              const res = await browserUploadRequest(signed.partUrls[String(p)], { method: 'PUT', body: bytes }, signal);
+              if (res.ok) etag = res.headers.get('etag') || '';
+              await res.body?.cancel();
+              if (!etag) useProxy = true;
+            } catch (error) {
+              signal.throwIfAborted();
+              if (!(error instanceof TypeError)) throw error;
+              useProxy = true;
+            }
+          }
+          if (!etag) {
+            const query = new URLSearchParams({
+              itemId: String(itemId), objectKey: session.objectKey, uploadId: session.uploadId!, partNumber: String(p),
             });
-            const res = await browserUploadRequest(signed.partUrls[String(p)], { method: 'PUT', body: bytes }, signal);
-            if (res.ok) etag = res.headers.get('etag') || '';
-            await res.body?.cancel();
-            if (!etag) useProxy = true;
-          } catch (error) {
-            signal.throwIfAborted();
-            if (!(error instanceof TypeError)) throw error;
-            useProxy = true;
+            const token = getAuthToken();
+            const res = await browserUploadRequest(`/api/migration/batches/${batchId}/multipart/proxy-part?${query}`, {
+              method: 'PUT', body: bytes, headers: {
+                'content-type': 'application/octet-stream', 'x-unit-id': String(getActiveUnitHeader()),
+                ...(token ? { Authorization: `Bearer ${token}` } : {}),
+              },
+            }, signal);
+            if (!res.ok) {
+              const detail = ((await res.json().catch(() => ({}))) as { error?: string }).error;
+              throw new Error(`Falha ao enviar bloco R2 (HTTP ${res.status})${detail ? `: ${detail}` : '.'}`);
+            }
+            etag = ((await res.json()) as { etag: string }).etag;
           }
+          if (!etag) throw new Error('Envio de bloco não confirmado pelo R2.');
+          parts.push({ partNumber: p, etag });
+        };
+        await Promise.all(
+          Array.from({ length: Math.min(PART_CONCURRENCY, total) }, async () => {
+            while (nextPart <= total) {
+              const p = nextPart++;
+              await sendPart(p);
+            }
+          })
+        );
+        parts.sort((x, y) => x.partNumber - y.partNumber);
+        try {
+          await api('/multipart/complete', { itemId, objectKey: session.objectKey, uploadId: session.uploadId, parts });
+        } catch (completeErr) {
+          const typed = completeErr as Error & { status?: number; code?: string };
+          const canResetSession =
+            sessionAttempt === 0 &&
+            typed?.status === 409 &&
+            Boolean(typed.code && RECOVERABLE_MULTIPART_CODES.has(typed.code));
+          if (canResetSession) {
+            saved = undefined;
+            await checkpoint(db, key, undefined, true);
+            continue;
+          }
+          throw completeErr;
         }
-        if (!etag) {
-          const query = new URLSearchParams({
-            itemId: String(itemId), objectKey: session.objectKey, uploadId: session.uploadId!, partNumber: String(p),
-          });
-          const token = getAuthToken();
-          const res = await browserUploadRequest(`/api/migration/batches/${batchId}/multipart/proxy-part?${query}`, {
-            method: 'PUT', body: bytes, headers: {
-              'content-type': 'application/octet-stream', 'x-unit-id': String(getActiveUnitHeader()),
-              ...(token ? { Authorization: `Bearer ${token}` } : {}),
-            },
-          }, signal);
-          if (!res.ok) {
-            const detail = ((await res.json().catch(() => ({}))) as { error?: string }).error;
-            throw new Error(`Falha ao enviar bloco R2 (HTTP ${res.status})${detail ? `: ${detail}` : '.'}`);
-          }
-          etag = ((await res.json()) as { etag: string }).etag;
-        }
-        if (!etag) throw new Error('Envio de bloco não confirmado pelo R2.');
-        parts.push({ partNumber: p, etag });
-      };
-      await Promise.all(
-        Array.from({ length: Math.min(PART_CONCURRENCY, total) }, async () => {
-          while (nextPart <= total) {
-            const p = nextPart++;
-            await sendPart(p);
-          }
-        })
-      );
-      parts.sort((x, y) => x.partNumber - y.partNumber);
-      await api('/multipart/complete', { itemId, objectKey: session.objectKey, uploadId: session.uploadId, parts });
+      }
+      break;
     }
     const commit = await api<{ committed: number }>('/commit-items', {
-      items: [{ itemId, storageUri: session.storageUri, success: true }],
+      items: [{ itemId, storageUri: finalStorageUri, success: true }],
     });
     if (commit.committed !== 1) throw new Error('Arquivo não confirmado no servidor.');
     await checkpoint(db, key, undefined, true);

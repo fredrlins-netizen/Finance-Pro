@@ -1,4 +1,12 @@
 import crypto from 'node:crypto';
+import {
+  getR2CryptoWorkerPoolStats,
+  runR2CryptoJob,
+  shutdownR2CryptoWorkerPool,
+  type R2CryptoWorkerJobOptions,
+} from './r2CryptoWorkerPool.ts';
+
+export { getR2CryptoWorkerPoolStats, shutdownR2CryptoWorkerPool, type R2CryptoWorkerJobOptions };
 
 export const R2_MIGRATION_KEY_VERSION = 1;
 export const R2_MIGRATION_PART_BYTES = 8 * 1024 * 1024;
@@ -44,6 +52,51 @@ export function decryptR2MigrationPart(cipherTextAndTag: Buffer, sha256Hash: str
   const decipher = crypto.createDecipheriv('aes-256-gcm', key, deriveR2MigrationIv(key, partNumber));
   decipher.setAuthTag(cipherTextAndTag.subarray(-16));
   return Buffer.concat([decipher.update(cipherTextAndTag.subarray(0, -16)), decipher.final()]);
+}
+
+function encryptPartWithKeyIv(plain: Buffer, key: Buffer, iv: Buffer): Buffer {
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  return Buffer.concat([cipher.update(plain), cipher.final(), cipher.getAuthTag()]);
+}
+
+function decryptPartWithKeyIv(cipherTextAndTag: Buffer, key: Buffer, iv: Buffer): Buffer {
+  if (cipherTextAndTag.length < 16) throw new Error('Bloco criptografado R2 incompleto.');
+  const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+  decipher.setAuthTag(cipherTextAndTag.subarray(-16));
+  return Buffer.concat([decipher.update(cipherTextAndTag.subarray(0, -16)), decipher.final()]);
+}
+
+/**
+ * Versão assíncrona de encryptR2MigrationPart: desloca blocos grandes (ex.: 8 MB) para o pool
+ * limitado de worker_threads com fallback síncrono seguro, evitando travar o event loop.
+ */
+export async function encryptR2MigrationPartAsync(
+  plain: Buffer,
+  sha256Hash: string,
+  partNumber: number,
+  version = R2_MIGRATION_KEY_VERSION,
+  options?: R2CryptoWorkerJobOptions
+): Promise<Buffer> {
+  const key = deriveR2MigrationFileKey(sha256Hash, version);
+  const iv = deriveR2MigrationIv(key, partNumber);
+  return runR2CryptoJob('encrypt', key, iv, plain, () => encryptPartWithKeyIv(plain, key, iv), options);
+}
+
+/**
+ * Versão assíncrona de decryptR2MigrationPart: desloca blocos grandes (ex.: 8 MB) para o pool
+ * limitado de worker_threads com fallback síncrono seguro, mantendo verificação GCM idêntica.
+ */
+export async function decryptR2MigrationPartAsync(
+  cipherTextAndTag: Buffer,
+  sha256Hash: string,
+  partNumber: number,
+  version = R2_MIGRATION_KEY_VERSION,
+  options?: R2CryptoWorkerJobOptions
+): Promise<Buffer> {
+  if (cipherTextAndTag.length < 16) throw new Error('Bloco criptografado R2 incompleto.');
+  const key = deriveR2MigrationFileKey(sha256Hash, version);
+  const iv = deriveR2MigrationIv(key, partNumber);
+  return runR2CryptoJob('decrypt', key, iv, cipherTextAndTag, () => decryptPartWithKeyIv(cipherTextAndTag, key, iv), options);
 }
 
 export function r2MigrationCipherSize(plainBytes: number, partBytes = R2_MIGRATION_PART_BYTES): number {

@@ -14,6 +14,7 @@ import {
 } from './bucketStorage.ts';
 import {
   encryptR2MigrationPart,
+  encryptR2MigrationPartAsync,
   migrationObjectKey,
   R2_MIGRATION_KEY_VERSION,
   R2_MIGRATION_PART_BYTES,
@@ -283,6 +284,19 @@ export function sealChunkEncrypted(plain: Buffer, sha256Hash: string): Buffer {
   return sealed;
 }
 
+/** Versão assíncrona de sealChunkEncrypted que usa o pool de worker_threads para blocos grandes. */
+export async function sealChunkEncryptedAsync(plain: Buffer, sha256Hash: string): Promise<Buffer> {
+  const P = R2_MIGRATION_PART_BYTES;
+  const partCount = Math.max(1, Math.ceil(plain.length / P));
+  const sealedParts: Buffer[] = [];
+  for (let part = 1; part <= partCount; part++) {
+    sealedParts.push(await encryptR2MigrationPartAsync(plain.subarray((part - 1) * P, part * P), sha256Hash, part));
+  }
+  const sealed = Buffer.concat(sealedParts);
+  if (sealed.length !== r2MigrationCipherSize(plain.length)) throw new Error('Tamanho criptografado inesperado.');
+  return sealed;
+}
+
 let coordinatorTaskAttachmentsHasSha256Cache: boolean | null = null;
 let forceNoTaskAttSha256ForTest = false;
 
@@ -462,7 +476,7 @@ export async function reencryptLegacyObject(
   const cipherSize = r2MigrationCipherSize(plain.length);
   const existingSize = await headR2ObjectSize(cfg, cfg.bucketName, newKey);
   if (existingSize !== cipherSize) {
-    await putChunkEncryptedObject(cfg, newKey, sealChunkEncrypted(plain, expectedSha));
+    await putChunkEncryptedObject(cfg, newKey, await sealChunkEncryptedAsync(plain, expectedSha));
   }
 
   // 4. Relê o objeto novo, descriptografa e confere o SHA-256 (getBucketObjectBuffer lança se divergir).

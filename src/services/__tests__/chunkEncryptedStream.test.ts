@@ -75,7 +75,16 @@ process.env.R2_MIGRATION_MASTER_KEY_V1 = crypto.randomBytes(32).toString('base64
 
 const express = (await import('express')).default;
 const { streamBucketObject, streamChunkEncryptedObject } = await import('../bucketObjectStream.ts');
-const { encryptR2MigrationPart, migrationObjectKey, R2_MIGRATION_PART_BYTES: P } = await import('../r2MigrationSecurity.ts');
+const {
+  decryptR2MigrationPartAsync,
+  encryptR2MigrationPart,
+  encryptR2MigrationPartAsync,
+  getR2CryptoWorkerPoolStats,
+  migrationObjectKey,
+  R2_MIGRATION_PART_BYTES: P,
+  shutdownR2CryptoWorkerPool,
+} = await import('../r2MigrationSecurity.ts');
+const { __r2CryptoPoolTesting } = await import('../r2CryptoWorkerPool.ts');
 
 const SEALED = P + 16;
 const sha = (b: Buffer) => crypto.createHash('sha256').update(b).digest('hex');
@@ -153,7 +162,8 @@ before(async () => {
   baseUrl = `http://127.0.0.1:${(appServer.address() as AddressInfo).port}`;
 });
 
-after(() => {
+after(async () => {
+  await shutdownR2CryptoWorkerPool();
   appServer?.close();
   r2Server.close();
 });
@@ -405,4 +415,59 @@ test('tamanho criptografado inválido ou divergente do cadastro: 502 e falha reg
   assert.equal(r4.status, 200);
   assert.ok(Buffer.from(await r4.arrayBuffer()).equals(sized.plain));
   assert.equal(integrityFailures.length, 3);
+});
+
+test('pool de worker_threads processa blocos de 8 MB em paralelo com resultado idêntico e fallback seguro', async () => {
+  const beforeStats = getR2CryptoWorkerPoolStats();
+  assert.ok(beforeStats.completedInWorkers > 0, 'os downloads de blocos de 8 MB anteriores devem ter usado worker_threads');
+
+  const blockA = crypto.randomBytes(P);
+  const blockB = crypto.randomBytes(P);
+  const hashA = sha(blockA);
+  const hashB = sha(blockB);
+
+  const [sealedA, sealedB] = await Promise.all([
+    encryptR2MigrationPartAsync(blockA, hashA, 1),
+    encryptR2MigrationPartAsync(blockB, hashB, 2),
+  ]);
+  assert.ok(sealedA.equals(encryptR2MigrationPart(blockA, hashA, 1)));
+  assert.ok(sealedB.equals(encryptR2MigrationPart(blockB, hashB, 2)));
+
+  const [plainA, plainB] = await Promise.all([
+    decryptR2MigrationPartAsync(sealedA, hashA, 1),
+    decryptR2MigrationPartAsync(sealedB, hashB, 2),
+  ]);
+  assert.ok(plainA.equals(blockA));
+  assert.ok(plainB.equals(blockB));
+
+  // Tag adulterada rejeitada também pelo caminho de worker_threads
+  const tampered = Buffer.from(sealedA);
+  tampered[tampered.length - 1] ^= 0xff;
+  await assert.rejects(
+    () => decryptR2MigrationPartAsync(tampered, hashA, 1),
+    /unable to authenticate|auth/i
+  );
+
+  // AbortSignal já cancelado rejeita imediatamente sem bloquear
+  const ac = new AbortController();
+  ac.abort();
+  await assert.rejects(
+    () => decryptR2MigrationPartAsync(sealedA, hashA, 1, 1, { signal: ac.signal }),
+    (err: unknown) => err instanceof Error && err.name === 'AbortError'
+  );
+
+  // Fallback seguro quando o pool falha ao iniciar workers
+  await shutdownR2CryptoWorkerPool();
+  __r2CryptoPoolTesting.resetCircuitAndCounters();
+  __r2CryptoPoolTesting.setForceSpawnFailure(true);
+  try {
+    const sealedFallback = await encryptR2MigrationPartAsync(blockA, hashA, 1);
+    assert.ok(sealedFallback.equals(sealedA));
+    const decryptedFallback = await decryptR2MigrationPartAsync(sealedFallback, hashA, 1);
+    assert.ok(decryptedFallback.equals(blockA));
+    const fallbackStats = getR2CryptoWorkerPoolStats();
+    assert.ok(fallbackStats.fallbackCount >= 2, 'deve contabilizar fallback seguro quando worker falha ao iniciar');
+  } finally {
+    __r2CryptoPoolTesting.resetCircuitAndCounters();
+  }
 });

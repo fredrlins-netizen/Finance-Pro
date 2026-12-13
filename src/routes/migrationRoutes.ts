@@ -42,6 +42,7 @@ import {
   purgeAllBucketObjects,
   putBucketObject,
   R2_CHUNK_ENCRYPTED_SCHEME,
+  R2MultipartError,
   sanitizeFileName,
   validateUploadFile,
 } from '../services/bucketStorage.ts';
@@ -1227,7 +1228,23 @@ export function registerMigrationRoutes(
       validateTransferSize(Number(item.sizeBytes));
       const objectKey = migrationObjectKey(item.sha256Hash);
       const storageUri = `${R2_CHUNK_ENCRYPTED_SCHEME}${cfg.bucketName}/${objectKey}`;
-      if (await verifyMigrationR2Object(cfg, objectKey, r2MigrationCipherSize(Number(item.sizeBytes)))) {
+      const expectedCipherSize = r2MigrationCipherSize(Number(item.sizeBytes));
+      let alreadyComplete = false;
+      try {
+        alreadyComplete = await verifyMigrationR2Object(cfg, objectKey, expectedCipherSize);
+      } catch (verifyErr) {
+        if (verifyErr instanceof R2MultipartError && verifyErr.code === 'SIZE_MISMATCH') {
+          console.warn('[migration:upload-session] Objeto R2 com tamanho divergente; iniciando novo envio:', {
+            batchId,
+            itemId,
+            objectKey,
+            detail: verifyErr.message,
+          });
+        } else {
+          throw verifyErr;
+        }
+      }
+      if (alreadyComplete) {
         return res.json({ complete: true, objectKey, storageUri, itemId });
       }
       const suppliedId = String(req.body?.uploadId || '');
@@ -1244,6 +1261,11 @@ export function registerMigrationRoutes(
         encryptionKeyVersion: R2_MIGRATION_KEY_VERSION,
       });
     } catch (error) {
+      console.error('[migration:upload-session] Falha ao recuperar/iniciar sessão R2:', {
+        batchId: req.params.id,
+        itemId: req.params.itemId,
+        error: error instanceof Error ? error.message : String(error),
+      });
       res.status(500).json({ error: sanitizeErrorMessage(error, 'Falha ao recuperar sessão de envio R2.') });
     }
   });
@@ -1289,6 +1311,11 @@ export function registerMigrationRoutes(
       }
       res.json({ partUrls });
     } catch (error) {
+      console.error('[migration:multipart/sign-parts] Erro ao assinar partes:', {
+        batchId: req.params.id,
+        itemId: req.body?.itemId,
+        error: error instanceof Error ? error.message : String(error),
+      });
       res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao assinar partes multipart.') });
     }
   });
@@ -1344,6 +1371,12 @@ export function registerMigrationRoutes(
         const etag = r2Resp.headers.get('etag') || r2Resp.headers.get('ETag') || '';
         return res.json({ ok: true, partNumber, etag });
       } catch (error) {
+        console.error('[migration:multipart/proxy-part] Erro ao enviar parte ao R2:', {
+          batchId: req.params.id,
+          itemId: req.query.itemId,
+          partNumber: req.query.partNumber,
+          error: error instanceof Error ? error.message : String(error),
+        });
         return res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao enviar parte multipart ao R2.') });
       }
     }
@@ -1369,17 +1402,139 @@ export function registerMigrationRoutes(
         !await uploadItemMatches(batchId, req.body.itemId, objectKey)) {
         return res.status(400).json({ error: 'Parâmetros multipart inválidos.' });
       }
+      const itemId = Number(req.body.itemId);
       const [item] = await db.select({ sizeBytes: vaultMigrationItems.sizeBytes }).from(vaultMigrationItems)
-        .where(and(eq(vaultMigrationItems.id, Number(req.body.itemId)), eq(vaultMigrationItems.batchId, batchId))).limit(1);
-      const sealedSize = r2MigrationCipherSize(Number(item.sizeBytes));
-      if (!await verifyMigrationR2Object(r2Cfg, objectKey, sealedSize)) {
-        await completeR2MultipartUpload(r2Cfg, objectKey, uploadId, parts);
-        if (!await verifyMigrationR2Object(r2Cfg, objectKey, sealedSize)) {
-          return res.status(409).json({ error: 'Objeto ainda não confirmado no R2.' });
+        .where(and(eq(vaultMigrationItems.id, itemId), eq(vaultMigrationItems.batchId, batchId))).limit(1);
+      if (!item) return res.status(404).json({ error: 'Item de migração não encontrado.' });
+
+      const plainSize = Number(item.sizeBytes);
+      const sealedSize = r2MigrationCipherSize(plainSize);
+      const tryVerifyObject = async (): Promise<'exists' | 'missing' | 'size_mismatch'> => {
+        try {
+          return (await verifyMigrationR2Object(r2Cfg, objectKey, sealedSize)) ? 'exists' : 'missing';
+        } catch (verifyErr) {
+          if (verifyErr instanceof R2MultipartError && verifyErr.code === 'SIZE_MISMATCH') {
+            console.warn('[migration:multipart/complete] Divergência de tamanho no HEAD R2:', {
+              batchId,
+              itemId,
+              uploadId,
+              objectKey,
+              detail: verifyErr.message,
+            });
+            return 'size_mismatch';
+          }
+          throw verifyErr;
         }
+      };
+
+      const preCheck = await tryVerifyObject();
+      if (preCheck === 'exists') {
+        return res.json({ ok: true });
+      }
+
+      // Confere as partes efetivamente recebidas no R2 (ListParts) antes do CompleteMultipartUpload,
+      // evitando falhas opacas por sessão expirada, parte faltante ou ETag divergente.
+      const remoteParts = await listMigrationR2Parts(r2Cfg, objectKey, uploadId);
+      if (remoteParts === null) {
+        if ((await tryVerifyObject()) === 'exists') {
+          return res.json({ ok: true });
+        }
+        console.warn('[migration:multipart/complete] Sessão multipart expirada ou inexistente no R2:', {
+          batchId,
+          itemId,
+          uploadId,
+          partsSubmitted: parts.length,
+        });
+        return res.status(409).json({
+          error: 'Sessão multipart expirada ou inexistente no R2. Inicie uma nova sessão de envio.',
+          code: 'MULTIPART_SESSION_EXPIRED',
+        });
+      }
+
+      const expectedPartCount = Math.max(1, Math.ceil(plainSize / R2_PART_BYTES));
+      const remoteByNumber = new Map(remoteParts.map((p) => [p.partNumber, p]));
+      const confirmedParts: Array<{ partNumber: number; etag: string }> = [];
+      for (let partNumber = 1; partNumber <= expectedPartCount; partNumber++) {
+        const expectedPartPlain =
+          partNumber < expectedPartCount
+            ? R2_PART_BYTES
+            : Math.max(0, plainSize - (partNumber - 1) * R2_PART_BYTES);
+        const expectedPartCipher = expectedPartPlain + 16;
+        const rp = remoteByNumber.get(partNumber);
+        if (!rp || rp.size !== expectedPartCipher) {
+          console.warn('[migration:multipart/complete] Partes multipart incompletas ou com tamanho divergente no R2:', {
+            batchId,
+            itemId,
+            uploadId,
+            partNumber,
+            expectedPartCipher,
+            actualSize: rp?.size ?? null,
+            remotePartsCount: remoteParts.length,
+            expectedPartCount,
+          });
+          return res.status(409).json({
+            error: 'Partes multipart incompletas ou divergentes no R2. Reinicie o envio deste arquivo.',
+            code: 'MULTIPART_PARTS_INCOMPLETE',
+          });
+        }
+        confirmedParts.push({ partNumber, etag: rp.etag });
+      }
+
+      try {
+        await completeR2MultipartUpload(r2Cfg, objectKey, uploadId, confirmedParts);
+      } catch (completeErr) {
+        if (completeErr instanceof R2MultipartError) {
+          console.error('[migration:multipart/complete] R2 rejeitou CompleteMultipartUpload:', {
+            batchId,
+            itemId,
+            uploadId,
+            partsCount: confirmedParts.length,
+            code: completeErr.code,
+            providerCode: completeErr.providerCode ?? null,
+            httpStatus: completeErr.httpStatus ?? null,
+            message: completeErr.message,
+          });
+          if (completeErr.code === 'NO_SUCH_UPLOAD') {
+            if ((await tryVerifyObject()) === 'exists') {
+              return res.json({ ok: true });
+            }
+            return res.status(409).json({
+              error: 'Sessão multipart expirada ou já encerrada no R2. Inicie uma nova sessão de envio.',
+              code: 'MULTIPART_SESSION_EXPIRED',
+            });
+          }
+          if (completeErr.code === 'INVALID_PART') {
+            return res.status(409).json({
+              error: 'Partes multipart rejeitadas pelo R2. Reinicie o envio deste arquivo.',
+              code: 'MULTIPART_INVALID_PART',
+            });
+          }
+        }
+        throw completeErr;
+      }
+
+      const postCheck = await tryVerifyObject();
+      if (postCheck === 'missing') {
+        return res.status(409).json({
+          error: 'Objeto ainda não confirmado no R2.',
+          code: 'OBJECT_NOT_CONFIRMED',
+        });
+      }
+      if (postCheck === 'size_mismatch') {
+        return res.status(409).json({
+          error: 'O tamanho final no R2 não corresponde ao arquivo criptografado. Reinicie o envio.',
+          code: 'OBJECT_SIZE_MISMATCH',
+        });
       }
       res.json({ ok: true });
     } catch (error) {
+      console.error('[migration:multipart/complete] Erro inesperado ao concluir multipart R2:', {
+        batchId: req.params.id,
+        itemId: req.body?.itemId,
+        uploadId: req.body?.uploadId,
+        partsCount: Array.isArray(req.body?.parts) ? req.body.parts.length : 0,
+        error: error instanceof Error ? error.message : String(error),
+      });
       res.status(500).json({ error: sanitizeErrorMessage(error, 'Erro ao concluir multipart R2.') });
     }
   });

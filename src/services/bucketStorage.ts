@@ -2,10 +2,11 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
-  decryptR2MigrationPart,
-  encryptR2MigrationPart,
+  decryptR2MigrationPartAsync,
+  encryptR2MigrationPartAsync,
   migrationObjectKey,
   r2MigrationCipherSize,
+  R2_MIGRATION_KEY_VERSION,
   R2_MIGRATION_PART_BYTES,
 } from './r2MigrationSecurity.ts';
 import { withBucketConcurrencySlot } from './bucketConcurrency.ts';
@@ -350,6 +351,29 @@ export async function uploadR2MultipartPart(
   return { partNumber, etag };
 }
 
+export type R2MultipartErrorCode =
+  | 'NO_SUCH_UPLOAD'
+  | 'INVALID_PART'
+  | 'SIZE_MISMATCH'
+  | 'R2_HTTP_ERROR';
+
+export class R2MultipartError extends Error {
+  readonly code: R2MultipartErrorCode;
+  readonly httpStatus?: number;
+  readonly providerCode?: string;
+
+  constructor(
+    message: string,
+    opts: { code: R2MultipartErrorCode; httpStatus?: number; providerCode?: string }
+  ) {
+    super(message);
+    this.name = 'R2MultipartError';
+    this.code = opts.code;
+    this.httpStatus = opts.httpStatus;
+    this.providerCode = opts.providerCode;
+  }
+}
+
 export async function completeR2MultipartUpload(
   cfg: CloudflareR2Config,
   objectKey: string,
@@ -391,7 +415,25 @@ export async function completeR2MultipartUpload(
   });
   const txt = await res.text();
   if (!res.ok || /<Error[\s>]/.test(txt)) {
-    throw new Error(`Falha ao concluir Multipart Upload no R2 (HTTP ${res.status}): ${txt.slice(0, 200)}`);
+    const providerCode = txt.match(/<Code>([^<]+)<\/Code>/)?.[1]?.trim();
+    const providerMsg = txt.match(/<Message>([^<]+)<\/Message>/)?.[1]?.trim();
+    let code: R2MultipartErrorCode = 'R2_HTTP_ERROR';
+    if (res.status === 404 || providerCode === 'NoSuchUpload') {
+      code = 'NO_SUCH_UPLOAD';
+    } else if (
+      providerCode === 'InvalidPart' ||
+      providerCode === 'InvalidPartOrder' ||
+      providerCode === 'EntityTooSmall'
+    ) {
+      code = 'INVALID_PART';
+    }
+    const detail = providerCode
+      ? `${providerCode}${providerMsg ? `: ${providerMsg}` : ''}`
+      : txt.slice(0, 200);
+    throw new R2MultipartError(
+      `Falha ao concluir Multipart Upload no R2 (HTTP ${res.status}): ${detail}`,
+      { code, httpStatus: res.status, providerCode }
+    );
   }
 }
 
@@ -399,9 +441,19 @@ export async function completeR2MultipartUpload(
 export async function verifyMigrationR2Object(cfg: CloudflareR2Config, objectKey: string, size: number) {
   const res = await fetchR2Signed(cfg, 'HEAD', cfg.bucketName, objectKey);
   if (res.status === 404) return false;
-  if (!res.ok) throw new Error(`Falha ao conferir objeto R2 (HTTP ${res.status}).`);
-  if (Number(res.headers.get('content-length')) !== size || !res.headers.has('content-length')) {
-    throw new Error('O tamanho armazenado no R2 não corresponde ao arquivo de origem.');
+  if (!res.ok) {
+    throw new R2MultipartError(`Falha ao conferir objeto R2 (HTTP ${res.status}).`, {
+      code: 'R2_HTTP_ERROR',
+      httpStatus: res.status,
+    });
+  }
+  const actualRaw = res.headers.get('content-length');
+  const actual = Number(actualRaw);
+  if (actual !== size || !res.headers.has('content-length')) {
+    throw new R2MultipartError(
+      `O tamanho armazenado no R2 (${actualRaw ?? 'desconhecido'}) não corresponde ao esperado (${size}).`,
+      { code: 'SIZE_MISMATCH', httpStatus: res.status }
+    );
   }
   return true;
 }
@@ -678,7 +730,10 @@ export async function* readChunkEncryptedRange(
       cipherStart + Math.max(0, plainLen) + 16 - 1,
       signal
     );
-    return decryptR2MigrationPart(sealed, handle.sha256Hash, part);
+    return decryptR2MigrationPartAsync(sealed, handle.sha256Hash, part, R2_MIGRATION_KEY_VERSION, {
+      signal,
+      transferInput: true,
+    });
   };
 
   let next: Promise<Buffer> | null = fetchPart(firstPart);
@@ -1197,7 +1252,9 @@ async function uploadFileChunkEncryptedToR2(
   try {
     if (partCount === 1) {
       const plain = await readExactBytes(fh, 0, sizeBytes);
-      const sealed = encryptR2MigrationPart(plain, sha256Hash, 1);
+      const sealed = await encryptR2MigrationPartAsync(plain, sha256Hash, 1, R2_MIGRATION_KEY_VERSION, {
+        transferInput: true,
+      });
       await putChunkEncryptedObject(cfg, objectKey, sealed);
       return { objectKey, deduplicated: false };
     }
@@ -1209,7 +1266,9 @@ async function uploadFileChunkEncryptedToR2(
         const position = (partNumber - 1) * partSize;
         const plainLen = Math.min(partSize, sizeBytes - position);
         const plainChunk = await readExactBytes(fh, position, plainLen);
-        const sealedPart = encryptR2MigrationPart(plainChunk, sha256Hash, partNumber);
+        const sealedPart = await encryptR2MigrationPartAsync(plainChunk, sha256Hash, partNumber, R2_MIGRATION_KEY_VERSION, {
+          transferInput: true,
+        });
         const uploaded = await uploadR2MultipartPart(cfg, objectKey, uploadId, partNumber, sealedPart);
         parts.push(uploaded);
       }

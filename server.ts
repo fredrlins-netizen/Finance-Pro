@@ -224,7 +224,7 @@ import {
   tryProvisionCloudBucket,
   validateUploadFile,
 } from './src/services/bucketStorage.ts';
-import { R2_MIGRATION_KEY_VERSION } from './src/services/r2MigrationSecurity.ts';
+import { R2_MIGRATION_KEY_VERSION, shutdownR2CryptoWorkerPool } from './src/services/r2MigrationSecurity.ts';
 import { streamChunkEncryptedObject } from './src/services/bucketObjectStream.ts';
 import { ensureCapacityTelemetryStarted, getCapacityTelemetrySnapshot } from './src/services/capacityTelemetry.ts';
 import { BucketOverloadError } from './src/services/bucketConcurrency.ts';
@@ -13028,18 +13028,19 @@ async function startServer() {
     }, 6_000);
     hardExitTimer.unref();
 
-    void Promise.resolve(releaseReencryptLeaseOnShutdown(3_000))
-      .catch((err) => {
+    void Promise.allSettled([
+      Promise.resolve(releaseReencryptLeaseOnShutdown(3_000)).catch((err) => {
         console.warn(
           '[r2-reencrypt] falha ao liberar concessão no encerramento:',
           err instanceof Error ? err.message : err
         );
-      })
-      .finally(() => {
-        cleanupSqlProxyChild();
-        server.close(() => process.exit(0));
-        setTimeout(() => process.exit(0), 500).unref();
-      });
+      }),
+      shutdownR2CryptoWorkerPool(),
+    ]).finally(() => {
+      cleanupSqlProxyChild();
+      server.close(() => process.exit(0));
+      setTimeout(() => process.exit(0), 500).unref();
+    });
   };
   process.once('SIGTERM', () => handleShutdownSignal('SIGTERM'));
   process.once('SIGINT', () => handleShutdownSignal('SIGINT'));

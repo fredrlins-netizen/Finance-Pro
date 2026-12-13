@@ -21,6 +21,7 @@
     "test:reencrypt-lease": "node --import tsx --test --test-force-exit --test-concurrency=1 src/services/__tests__/reencryptJobLease.test.ts",
     "test:reencrypt-sources": "node --import tsx --test --test-force-exit --test-concurrency=1 src/services/__tests__/reencryptLegacySources.test.ts",
     "test:reencrypt-cron": "node --import tsx --test --test-force-exit --test-concurrency=1 src/routes/__tests__/reencryptCronEndpoint.test.ts",
+    "test:migration-multipart": "node --import tsx --test --test-force-exit --test-concurrency=1 src/routes/__tests__/migrationMultipartComplete.test.ts",
     "test:backup-encrypted-endpoints": "node --import tsx --test --test-force-exit --test-concurrency=1 src/routes/__tests__/backupEncryptedEndpoints.test.ts",
     "test:capacity-telemetry": "node --import tsx --test --test-force-exit src/services/__tests__/capacityTelemetry.test.ts",
     "test:audit-tx-optimization": "node --import tsx --test --test-force-exit --test-concurrency=1 src/db/__tests__/auditTransactionOptimization.test.ts",

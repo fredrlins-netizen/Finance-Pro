@@ -107,7 +107,10 @@ export async function apiFetch<T = unknown>(url: string, options: ApiFetchOption
         new CustomEvent('fp:auth-blocked', { detail: { code: errCode || 'UNAUTHORIZED', message: errMsg } })
       );
     }
-    throw new Error(errMsg);
+    const err = new Error(errMsg) as Error & { status?: number; code?: string };
+    err.status = res.status;
+    if (errCode) err.code = errCode;
+    throw err;
   }
 
   if (!rawText.trim()) {
