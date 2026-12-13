@@ -471,3 +471,84 @@ test('pool de worker_threads processa blocos de 8 MB em paralelo com resultado i
     __r2CryptoPoolTesting.resetCircuitAndCounters();
   }
 });
+
+test('pool recupera automaticamente após encerramento inesperado de worker e abre disjuntor após 3 falhas consecutivas', async () => {
+  const prevWorkersEnv = process.env.R2_CRYPTO_WORKERS;
+  process.env.R2_CRYPTO_WORKERS = '2';
+  await shutdownR2CryptoWorkerPool();
+  __r2CryptoPoolTesting.resetCircuitAndCounters();
+
+  try {
+    // 1. Dispara um lote concorrente maior que o número de workers (6 blocos de 2 MB para 2 workers -> 4 na fila)
+    const blockSize = 2 * 1024 * 1024;
+    const blocks = Array.from({ length: 6 }, () => crypto.randomBytes(blockSize));
+    const hashes = blocks.map((b) => sha(b));
+    const expectedSealed = blocks.map((b, i) => encryptR2MigrationPart(b, hashes[i], i + 1));
+
+    const batchPromises = blocks.map((b, i) => encryptR2MigrationPartAsync(b, hashes[i], i + 1));
+
+    // Garante que há fila pendente e encerra abruptamente 1 worker ativo no meio do lote
+    const statsMidBatch = getR2CryptoWorkerPoolStats();
+    assert.ok(statsMidBatch.activeWorkers >= 1, 'deve haver worker ativo durante o lote concorrente');
+    assert.ok(statsMidBatch.queuedJobs >= 1, 'deve haver jobs pendentes na fila durante o lote concorrente');
+
+    const killedFirst = await __r2CryptoPoolTesting.terminateActiveWorker(true);
+    assert.equal(killedFirst, true, 'deve conseguir encerrar um worker ativo');
+
+    const batchResults = await Promise.all(batchPromises);
+    for (let i = 0; i < blocks.length; i++) {
+      assert.ok(batchResults[i].equals(expectedSealed[i]), `bloco #${i} deve concluir íntegro sem travar a fila`);
+    }
+
+    const afterFirstCrash = getR2CryptoWorkerPoolStats();
+    assert.equal(afterFirstCrash.workerCrashCount, 1, 'deve registrar 1 falha inesperada de worker');
+    assert.equal(afterFirstCrash.circuitOpen, false, '1 falha não deve abrir o disjuntor');
+    assert.equal(afterFirstCrash.queuedJobs, 0, 'fila deve drenar completamente após substituição do worker');
+    assert.ok(afterFirstCrash.completedInWorkers >= 1, 'jobs restantes devem continuar rodando em workers');
+
+    // Confirma que o pool substituiu o worker morto e segue aceitando novos jobs em paralelo
+    const probeResults = await Promise.all([
+      encryptR2MigrationPartAsync(blocks[0], hashes[0], 1),
+      encryptR2MigrationPartAsync(blocks[1], hashes[1], 2),
+    ]);
+    assert.ok(probeResults[0].equals(expectedSealed[0]));
+    assert.ok(probeResults[1].equals(expectedSealed[1]));
+    assert.equal(getR2CryptoWorkerPoolStats().activeWorkers, 2, 'pool deve repor o worker perdido até o limite configurado');
+
+    // 2. Simula mais 2 encerramentos inesperados (total 3 na janela) -> deve abrir o disjuntor
+    const extraBatch = blocks.slice(0, 4).map((b, i) => encryptR2MigrationPartAsync(b, hashes[i], i + 1));
+    assert.equal(await __r2CryptoPoolTesting.terminateActiveWorker(true), true);
+    assert.equal(await __r2CryptoPoolTesting.terminateActiveWorker(true), true);
+    const extraResults = await Promise.all(extraBatch);
+    for (let i = 0; i < extraResults.length; i++) {
+      assert.ok(extraResults[i].equals(expectedSealed[i]), 'jobs durante abertura do disjuntor devem concluir via fallback');
+    }
+
+    const openStats = getR2CryptoWorkerPoolStats();
+    assert.ok(openStats.workerCrashCount >= 3, 'deve contabilizar ao menos 3 falhas consecutivas');
+    assert.equal(openStats.circuitOpen, true, '3 falhas consecutivas devem abrir o disjuntor');
+    assert.equal(openStats.queuedJobs, 0, 'nenhum job pode ficar preso na fila com disjuntor aberto');
+
+    // 3. Com disjuntor aberto, novos jobs concorrentes usam fallback seguro sem criar workers
+    const completedBefore = openStats.completedInWorkers;
+    const fallbackBefore = openStats.fallbackCount;
+    const circuitResults = await Promise.all([
+      encryptR2MigrationPartAsync(blocks[2], hashes[2], 3),
+      decryptR2MigrationPartAsync(expectedSealed[3], hashes[3], 4),
+    ]);
+    assert.ok(circuitResults[0].equals(expectedSealed[2]));
+    assert.ok(circuitResults[1].equals(blocks[3]));
+
+    const afterCircuit = getR2CryptoWorkerPoolStats();
+    assert.equal(afterCircuit.completedInWorkers, completedBefore, 'com disjuntor aberto não deve despachar para workers');
+    assert.ok(afterCircuit.fallbackCount >= fallbackBefore + 2, 'deve contabilizar execução em fallback seguro');
+  } finally {
+    if (prevWorkersEnv === undefined) {
+      delete process.env.R2_CRYPTO_WORKERS;
+    } else {
+      process.env.R2_CRYPTO_WORKERS = prevWorkersEnv;
+    }
+    await shutdownR2CryptoWorkerPool();
+    __r2CryptoPoolTesting.resetCircuitAndCounters();
+  }
+});

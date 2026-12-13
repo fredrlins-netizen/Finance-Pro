@@ -460,6 +460,12 @@ export const __r2CryptoPoolTesting = {
   setForceSpawnFailure(flag: boolean) {
     forceSpawnFailureForTest = flag;
   },
+  async terminateActiveWorker(preferBusy = true): Promise<boolean> {
+    const target = (preferBusy ? slots.find((s) => s.busy) : null) || slots[0] || null;
+    if (!target) return false;
+    await target.worker.terminate();
+    return true;
+  },
   resetCircuitAndCounters() {
     circuitOpenUntil = 0;
     recentCrashTimestamps.length = 0;
