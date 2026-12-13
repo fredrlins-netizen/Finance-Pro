@@ -67,7 +67,7 @@ delete process.env.CLOUDFLARE_ACCOUNT_ID;
 delete process.env.R2_BUCKET_NAME;
 delete process.env.BUCKET_DA_INVICTA;
 
-const { db, pool, attachAuditPoolHooks, getAuditPoolHookStats, resetAuditPoolHookStats } = await import('../index.ts');
+const { db, pool, attachAuditPoolHooks, getAuditPoolHookStats, isTransactionPooledDatabase, resetAuditPoolHookStats } = await import('../index.ts');
 const schema = await import('../schema.ts');
 const {
   auditLogs,
@@ -1019,5 +1019,137 @@ test('modo pooler transacional (DB_AUDIT_FORCE_LOCAL_TX=1): escrita avulsa usa 3
       process.env.DB_AUDIT_FORCE_LOCAL_TX = prevForceLocalTx;
     }
     await localTxPool.end();
+  }
+});
+
+test('isTransactionPooledDatabase detecta automaticamente -pooler. e pgbouncer=true e ignora URLs diretas', () => {
+  assert.equal(
+    isTransactionPooledDatabase('postgres://u:p@ep-cool-sky-1234-pooler.us-east-2.aws.neon.tech/neondb?sslmode=require'),
+    true,
+    'deve detectar URL Neon com -pooler.'
+  );
+  assert.equal(
+    isTransactionPooledDatabase('postgresql://u:p@db.example.com:6543/app?pgbouncer=true&sslmode=require'),
+    true,
+    'deve detectar URL com pgbouncer=true'
+  );
+  assert.equal(
+    isTransactionPooledDatabase('postgresql://u:p@HOST-POOLER.region.neon.tech/db'),
+    true,
+    'detecção de -pooler. deve ser case-insensitive'
+  );
+  assert.equal(
+    isTransactionPooledDatabase('postgresql://u:p@db.example.com:6543/app?PGBOUNCER=TRUE'),
+    true,
+    'detecção de pgbouncer=true deve ser case-insensitive'
+  );
+  assert.equal(
+    isTransactionPooledDatabase('postgres://u:p@ep-cool-sky-1234.us-east-2.aws.neon.tech/neondb?sslmode=require'),
+    false,
+    'URL direta Neon sem -pooler. não deve ativar fallback de pooler'
+  );
+  assert.equal(
+    isTransactionPooledDatabase('postgresql://postgres:secret@127.0.0.1:5432/app'),
+    false,
+    'URL direta local não deve ativar fallback de pooler'
+  );
+  assert.equal(isTransactionPooledDatabase(''), false, 'URL vazia não deve ativar fallback de pooler');
+});
+
+test('attachAuditPoolHooks ativa automaticamente modo seguro de auditoria via DATABASE_URL com -pooler. ou pgbouncer=true sem DB_AUDIT_FORCE_LOCAL_TX', async () => {
+  const prevForceLocalTx = process.env.DB_AUDIT_FORCE_LOCAL_TX;
+  const prevDbUrl = process.env.DATABASE_URL;
+  const realConnStr = process.env.DATABASE_URL?.trim();
+
+  const cases = [
+    {
+      label: 'neon-pooler',
+      simulatedUrl: 'postgresql://user:pass@ep-prod-9999-pooler.us-east-2.aws.neon.tech/neondb?sslmode=require',
+      cpfSuffix: 'URLPOOL',
+    },
+    {
+      label: 'pgbouncer',
+      simulatedUrl: 'postgresql://user:pass@db.internal:6543/financepro?pgbouncer=true&sslmode=require',
+      cpfSuffix: 'URLPGB',
+    },
+  ];
+
+  try {
+    for (const c of cases) {
+      const testPool = new Pool(
+        realConnStr
+          ? { connectionString: realConnStr, max: 1 }
+          : {
+              host: process.env.SQL_HOST,
+              user: process.env.SQL_USER,
+              password: process.env.SQL_PASSWORD,
+              database: process.env.SQL_DB_NAME,
+              max: 1,
+            }
+      );
+      try {
+        delete process.env.DB_AUDIT_FORCE_LOCAL_TX;
+        process.env.DATABASE_URL = c.simulatedUrl;
+        assert.equal(
+          isTransactionPooledDatabase(),
+          true,
+          `isTransactionPooledDatabase() deveria retornar true para ${c.label} sem DB_AUDIT_FORCE_LOCAL_TX`
+        );
+        attachAuditPoolHooks(testPool);
+      } finally {
+        if (prevDbUrl === undefined) delete process.env.DATABASE_URL;
+        else process.env.DATABASE_URL = prevDbUrl;
+      }
+
+      const testDb = drizzle(testPool, { schema });
+      try {
+        resetAuditPoolHookStats();
+        const created = await auditContextStorage.run(
+          makeCtx({
+            userId: userAId,
+            userName: `Maria O'Brien ${TAG}`,
+            unitId,
+            route: `/api/clients/auto-detect-${c.label}`,
+            method: 'POST',
+          }),
+          async () => {
+            const [row] = await testDb
+              .insert(clients)
+              .values({
+                fullName: `AutoDetect ${c.label} ${TAG}`,
+                cpfCnpj: `${c.cpfSuffix}-${TAG}`,
+                phone: '11912345678',
+                unitId,
+                status: 'ativo',
+              })
+              .returning();
+            return row;
+          }
+        );
+
+        const stats = getAuditPoolHookStats();
+        assert.equal(stats.implicitTxWrapped, 1, `${c.label}: deve encapsular mutação avulsa em transação local`);
+        assert.equal(stats.sessionConfigWrites, 0, `${c.label}: não deve gravar set_config(..., false) de sessão`);
+        assert.equal(stats.sessionCacheHits, 0, `${c.label}: não deve usar cache de sessão`);
+        assert.equal(stats.totalPhysicalQueries, 3, `${c.label}: deve usar 3 RTs (BEGIN+set_config, INSERT, COMMIT)`);
+
+        const logs = await testDb
+          .select()
+          .from(auditLogs)
+          .where(and(eq(auditLogs.entityType, 'clients'), eq(auditLogs.entityId, String(created.id))));
+        assert.equal(logs.length, 1);
+        assert.equal(logs[0].userId, userAId);
+        assert.equal(logs[0].userName, `Maria O'Brien ${TAG}`);
+        assert.equal(logs[0].unitId, unitId);
+        assert.equal((logs[0].details as Record<string, unknown>)?.route, `POST /api/clients/auto-detect-${c.label}`);
+      } finally {
+        await testPool.end();
+      }
+    }
+  } finally {
+    if (prevForceLocalTx === undefined) delete process.env.DB_AUDIT_FORCE_LOCAL_TX;
+    else process.env.DB_AUDIT_FORCE_LOCAL_TX = prevForceLocalTx;
+    if (prevDbUrl === undefined) delete process.env.DATABASE_URL;
+    else process.env.DATABASE_URL = prevDbUrl;
   }
 });

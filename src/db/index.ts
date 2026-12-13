@@ -64,9 +64,9 @@ export function resetAuditPoolHookStats(): void {
   auditPoolHookStats.implicitTxWrapped = 0;
 }
 
-function isTransactionPooledDatabase(): boolean {
-  if (process.env.DB_AUDIT_FORCE_LOCAL_TX === '1') return true;
-  const url = process.env.DATABASE_URL?.trim() || '';
+export function isTransactionPooledDatabase(urlOverride?: string): boolean {
+  if (urlOverride === undefined && process.env.DB_AUDIT_FORCE_LOCAL_TX === '1') return true;
+  const url = (urlOverride !== undefined ? urlOverride : process.env.DATABASE_URL || '').trim();
   return /-pooler\./i.test(url) || /pgbouncer=true/i.test(url);
 }
 
