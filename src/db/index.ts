@@ -130,7 +130,7 @@ function isTrackableMutation(sqlText: string): boolean {
   return MUTATING_SQL_RE.test(sqlText);
 }
 
-function attachAuditPoolHooks(pool: Pool) {
+export function attachAuditPoolHooks(pool: Pool) {
   const txStateMap = new WeakMap<
     PoolClient,
     { inTx: boolean; txConfigured: boolean; txSignature: string | null }

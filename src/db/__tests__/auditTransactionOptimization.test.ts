@@ -14,6 +14,8 @@ import crypto from 'node:crypto';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import express from 'express';
+import { drizzle } from 'drizzle-orm/node-postgres';
+import { Pool } from 'pg';
 import { and, eq, inArray, sql } from 'drizzle-orm';
 import type { AuditRequestContext } from '../../utils/auditContext.ts';
 
@@ -65,7 +67,8 @@ delete process.env.CLOUDFLARE_ACCOUNT_ID;
 delete process.env.R2_BUCKET_NAME;
 delete process.env.BUCKET_DA_INVICTA;
 
-const { db, pool, getAuditPoolHookStats, resetAuditPoolHookStats } = await import('../index.ts');
+const { db, pool, attachAuditPoolHooks, getAuditPoolHookStats, resetAuditPoolHookStats } = await import('../index.ts');
+const schema = await import('../schema.ts');
 const {
   auditLogs,
   bearers,
@@ -79,7 +82,7 @@ const {
   units,
   userGroups,
   users,
-} = await import('../schema.ts');
+} = schema;
 const { auditContextStorage } = await import('../../utils/auditContext.ts');
 const { autoAuditRequestMiddleware, ensureSecuritySchemaAndAutoAudit } = await import('../../services/autoAudit.ts');
 const { signCorporateToken } = await import('../../middleware/auth.ts');
@@ -701,5 +704,320 @@ test('concorrência (40 salvamentos paralelos): reduz idas ao banco, melhora lat
     assert.equal(upd.userId, item.expectedUserId, `userId divergente em AUTO_UPDATE do cliente ${item.id}`);
     assert.equal((ins.details as Record<string, unknown>)?.route, item.expectedRoute);
     assert.equal((upd.details as Record<string, unknown>)?.route, item.expectedRoute);
+  }
+});
+
+test('modo pooler transacional (DB_AUDIT_FORCE_LOCAL_TX=1): escrita avulsa usa 3 RTs, transação explícita combina BEGIN+set_config, preserva audit_logs e faz rollback limpo em erro', async () => {
+  const prevForceLocalTx = process.env.DB_AUDIT_FORCE_LOCAL_TX;
+  process.env.DB_AUDIT_FORCE_LOCAL_TX = '1';
+
+  const connectionString = process.env.DATABASE_URL?.trim();
+  const localTxPool = new Pool(
+    connectionString
+      ? { connectionString, max: 1 }
+      : {
+          host: process.env.SQL_HOST,
+          user: process.env.SQL_USER,
+          password: process.env.SQL_PASSWORD,
+          database: process.env.SQL_DB_NAME,
+          max: 1,
+        }
+  );
+  attachAuditPoolHooks(localTxPool);
+  const localTxDb = drizzle(localTxPool, { schema });
+
+  try {
+    // 1) Escrita avulsa (INSERT) com contexto do Usuário A -> exatamente 3 idas ao banco (BEGIN+set_config, INSERT, COMMIT)
+    resetAuditPoolHookStats();
+    const singleClient = await auditContextStorage.run(
+      makeCtx({
+        userId: userAId,
+        userName: `Maria O'Brien ${TAG}`,
+        unitId,
+        route: '/api/clients/pooler-single',
+        method: 'POST',
+      }),
+      async () => {
+        const [row] = await localTxDb
+          .insert(clients)
+          .values({
+            fullName: `Pooler Avulso ${TAG}`,
+            cpfCnpj: `PLR-S1-${TAG}`,
+            phone: '11922223333',
+            unitId,
+            status: 'ativo',
+          })
+          .returning();
+        return row;
+      }
+    );
+    const statsSingleInsert = getAuditPoolHookStats();
+    assert.equal(
+      statsSingleInsert.totalPhysicalQueries,
+      3,
+      `esperado 3 idas ao banco por escrita avulsa sob pooler (em vez de 4), obtido ${statsSingleInsert.totalPhysicalQueries}`
+    );
+    assert.equal(statsSingleInsert.implicitTxWrapped, 1, 'escrita avulsa deve abrir transação implícita local');
+    assert.equal(statsSingleInsert.combinedBeginConfigCount, 1, 'BEGIN + set_config(..., true) devem ser combinados');
+    assert.equal(statsSingleInsert.sessionConfigWrites, 0, 'não deve gravar set_config de sessão no modo pooler');
+    assert.equal(statsSingleInsert.sessionCacheHits, 0, 'não deve usar cache de sessão no modo pooler');
+    assert.equal(statsSingleInsert.trackedMutations, 1);
+
+    // 2) Segunda escrita avulsa (UPDATE) com Usuário B na mesma conexão física (max: 1) -> 3 RTs e sem vazamento
+    resetAuditPoolHookStats();
+    await auditContextStorage.run(
+      makeCtx({
+        userId: userBId,
+        userName: `Carlos Souza ${TAG}`,
+        unitId,
+        route: `/api/clients/${singleClient.id}/pooler-single`,
+        method: 'PATCH',
+      }),
+      async () => {
+        await localTxDb
+          .update(clients)
+          .set({ notes: `Pooler editado por B ${TAG}` })
+          .where(eq(clients.id, singleClient.id));
+      }
+    );
+    const statsSingleUpdate = getAuditPoolHookStats();
+    assert.equal(
+      statsSingleUpdate.totalPhysicalQueries,
+      3,
+      `esperado 3 idas ao banco no UPDATE avulso sob pooler, obtido ${statsSingleUpdate.totalPhysicalQueries}`
+    );
+    assert.equal(statsSingleUpdate.implicitTxWrapped, 1);
+    assert.equal(statsSingleUpdate.combinedBeginConfigCount, 1);
+    assert.equal(statsSingleUpdate.sessionConfigWrites, 0);
+
+    // 3) Escrita avulsa SEM contexto na mesma conexão física (max: 1) -> 1 RT e userId=null (zero vazamento)
+    resetAuditPoolHookStats();
+    await localTxDb
+      .update(clients)
+      .set({ notes: `Pooler sistema ${TAG}` })
+      .where(eq(clients.id, singleClient.id));
+    const statsNoCtx = getAuditPoolHookStats();
+    assert.equal(statsNoCtx.totalPhysicalQueries, 1, 'mutação sem contexto no modo pooler deve usar apenas 1 RT');
+    assert.equal(statsNoCtx.implicitTxWrapped, 0);
+
+    const singleLogs = await localTxDb
+      .select()
+      .from(auditLogs)
+      .where(and(eq(auditLogs.entityType, 'clients'), eq(auditLogs.entityId, String(singleClient.id))));
+
+    const singleInsertLog = singleLogs.find((l) => l.action === 'AUTO_INSERT');
+    assert.ok(singleInsertLog, 'AUTO_INSERT da escrita avulsa sob pooler deve existir');
+    assert.equal(singleInsertLog.userId, userAId);
+    assert.equal(singleInsertLog.userName, `Maria O'Brien ${TAG}`);
+    assert.equal(singleInsertLog.unitId, unitId);
+    assert.equal((singleInsertLog.details as Record<string, unknown>)?.route, 'POST /api/clients/pooler-single');
+
+    const singleUpdateLogs = singleLogs.filter((l) => l.action === 'AUTO_UPDATE');
+    assert.equal(singleUpdateLogs.length, 2, 'devem existir 2 registros AUTO_UPDATE (Usuário B e Sistema)');
+    const logB = singleUpdateLogs.find((l) => l.userId === userBId);
+    assert.ok(logB, 'AUTO_UPDATE do Usuário B deve estar preservado');
+    assert.equal(logB.userName, `Carlos Souza ${TAG}`);
+    assert.equal(logB.unitId, unitId);
+    assert.equal((logB.details as Record<string, unknown>)?.route, `PATCH /api/clients/${singleClient.id}/pooler-single`);
+
+    const logSys = singleUpdateLogs.find((l) => l.userId === null);
+    assert.ok(logSys, 'AUTO_UPDATE sem contexto deve ter userId=null');
+    assert.equal(logSys.userName, 'Sistema');
+    assert.equal((logSys.details as Record<string, unknown>)?.route, null);
+
+    // 4) Transação explícita com DB_AUDIT_FORCE_LOCAL_TX=1 -> BEGIN+set_config(..., true) + INSERT clients + INSERT audit_logs + COMMIT = 4 RTs
+    resetAuditPoolHookStats();
+    const txClient = await auditContextStorage.run(
+      makeCtx({
+        userId: userAId,
+        userName: `Maria O'Brien ${TAG}`,
+        unitId,
+        route: '/api/clients/pooler-tx',
+        method: 'POST',
+      }),
+      async () => {
+        return await localTxDb.transaction(async (tx) => {
+          const [row] = await tx
+            .insert(clients)
+            .values({
+              fullName: `Pooler Tx ${TAG}`,
+              cpfCnpj: `PLR-TX-${TAG}`,
+              phone: '11933334444',
+              unitId,
+              status: 'ativo',
+            })
+            .returning();
+          await tx.insert(auditLogs).values({
+            userId: userAId,
+            userName: `Maria O'Brien ${TAG}`,
+            action: 'POOLER_TX_CREATE',
+            entityType: 'client',
+            entityId: String(row.id),
+            details: { mode: 'force_local_tx' },
+            unitId,
+          });
+          return row;
+        });
+      }
+    );
+    const statsTx = getAuditPoolHookStats();
+    assert.equal(statsTx.implicitTxWrapped, 0, 'não deve abrir transação implícita dentro de db.transaction');
+    assert.equal(statsTx.combinedBeginConfigCount, 1, 'BEGIN deve combinar set_config(..., true) em 1 RT');
+    assert.equal(statsTx.sessionCacheHits, 0, 'não deve depender de cache de sessão sob pooler');
+    assert.equal(statsTx.sessionConfigWrites, 0);
+    assert.equal(statsTx.totalPhysicalQueries, 4, `esperado 4 idas ao banco na transação explícita, obtido ${statsTx.totalPhysicalQueries}`);
+
+    const txLogs = await localTxDb
+      .select()
+      .from(auditLogs)
+      .where(and(eq(auditLogs.entityId, String(txClient.id)), eq(auditLogs.unitId, unitId)));
+    const txAutoLog = txLogs.find((l) => l.action === 'AUTO_INSERT' && l.entityType === 'clients');
+    const txExplicitLog = txLogs.find((l) => l.action === 'POOLER_TX_CREATE' && l.entityType === 'client');
+    assert.ok(txAutoLog, 'AUTO_INSERT da transação explícita sob pooler deve existir');
+    assert.ok(txExplicitLog, 'audit_log explícito da transação sob pooler deve existir');
+    assert.equal(txAutoLog.userId, userAId);
+    assert.equal(txAutoLog.userName, `Maria O'Brien ${TAG}`);
+    assert.equal(txAutoLog.unitId, unitId);
+    assert.equal((txAutoLog.details as Record<string, unknown>)?.route, 'POST /api/clients/pooler-tx');
+
+    // 5) Rollback limpo em erro durante escrita avulsa (violação de unique em cpf_cnpj)
+    resetAuditPoolHookStats();
+    await assert.rejects(
+      () =>
+        auditContextStorage.run(
+          makeCtx({
+            userId: userAId,
+            userName: `Maria O'Brien ${TAG}`,
+            unitId,
+            route: '/api/clients/pooler-single-rollback',
+            method: 'POST',
+          }),
+          async () => {
+            await localTxDb.insert(clients).values({
+              fullName: `Pooler Duplicado ${TAG}`,
+              cpfCnpj: `SEED-${TAG}`, // colide com unique do cliente seed
+              phone: '11944445555',
+              unitId,
+              status: 'ativo',
+            });
+          }
+        ),
+      (err: unknown) => {
+        const rec = err as { code?: string; cause?: { code?: string } };
+        return rec?.code === '23505' || rec?.cause?.code === '23505';
+      },
+      'escrita avulsa com violação de unique deve rejeitar com erro 23505 do PostgreSQL'
+    );
+    const statsSingleRollback = getAuditPoolHookStats();
+    assert.equal(statsSingleRollback.implicitTxWrapped, 1);
+    assert.equal(
+      statsSingleRollback.totalPhysicalQueries,
+      3,
+      `rollback de escrita avulsa deve executar 3 RTs (BEGIN+set_config, INSERT falho, ROLLBACK), obtido ${statsSingleRollback.totalPhysicalQueries}`
+    );
+
+    // A mesma conexão física (max: 1) deve seguir limpa após o ROLLBACK: escrita subsequente com Usuário B funciona normalmente
+    resetAuditPoolHookStats();
+    const afterSingleRollbackClient = await auditContextStorage.run(
+      makeCtx({
+        userId: userBId,
+        userName: `Carlos Souza ${TAG}`,
+        unitId,
+        route: '/api/clients/pooler-after-rollback',
+        method: 'POST',
+      }),
+      async () => {
+        const [row] = await localTxDb
+          .insert(clients)
+          .values({
+            fullName: `Pooler Pós-Rollback ${TAG}`,
+            cpfCnpj: `PLR-POSTRB-${TAG}`,
+            phone: '11955556666',
+            unitId,
+            status: 'ativo',
+          })
+          .returning();
+        return row;
+      }
+    );
+    assert.equal(getAuditPoolHookStats().totalPhysicalQueries, 3);
+    const afterRbLogs = await localTxDb
+      .select()
+      .from(auditLogs)
+      .where(and(eq(auditLogs.entityType, 'clients'), eq(auditLogs.entityId, String(afterSingleRollbackClient.id))));
+    assert.equal(afterRbLogs.length, 1);
+    assert.equal(afterRbLogs[0].userId, userBId, 'conexão após rollback não deve herdar Usuário A');
+    assert.equal((afterRbLogs[0].details as Record<string, unknown>)?.route, 'POST /api/clients/pooler-after-rollback');
+
+    // 6) Rollback limpo em erro dentro de transação explícita (nem cliente nem AUTO_INSERT devem persistir)
+    const rolledBackCpf = `PLR-TXRB-${TAG}`;
+    let rolledBackClientId: number | null = null;
+    await assert.rejects(
+      () =>
+        auditContextStorage.run(
+          makeCtx({
+            userId: userAId,
+            userName: `Maria O'Brien ${TAG}`,
+            unitId,
+            route: '/api/clients/pooler-tx-rollback',
+            method: 'POST',
+          }),
+          async () => {
+            await localTxDb.transaction(async (tx) => {
+              const [row] = await tx
+                .insert(clients)
+                .values({
+                  fullName: `Pooler Tx Rollback ${TAG}`,
+                  cpfCnpj: rolledBackCpf,
+                  phone: '11966667777',
+                  unitId,
+                  status: 'ativo',
+                })
+                .returning();
+              rolledBackClientId = row.id;
+              throw new Error('FALHA_SIMULADA_POOLER_TX');
+            });
+          }
+        ),
+      /FALHA_SIMULADA_POOLER_TX/
+    );
+
+    assert.ok(rolledBackClientId !== null, 'cliente deveria ter recebido ID antes do rollback');
+    const persistedAfterTxRollback = await localTxDb
+      .select()
+      .from(clients)
+      .where(eq(clients.cpfCnpj, rolledBackCpf));
+    assert.equal(persistedAfterTxRollback.length, 0, 'cliente inserido antes do erro deve ter sido revertido');
+
+    const auditAfterTxRollback = await localTxDb
+      .select()
+      .from(auditLogs)
+      .where(and(eq(auditLogs.entityType, 'clients'), eq(auditLogs.entityId, String(rolledBackClientId))));
+    assert.equal(auditAfterTxRollback.length, 0, 'AUTO_INSERT da transação revertida não pode persistir em audit_logs');
+
+    // Confirma saúde da mesma conexão física (max: 1) após rollback de transação explícita
+    await localTxDb
+      .update(clients)
+      .set({ notes: `Conexão limpa pós-tx-rollback ${TAG}` })
+      .where(eq(clients.id, afterSingleRollbackClient.id));
+    const postTxRbUpdateLogs = await localTxDb
+      .select()
+      .from(auditLogs)
+      .where(
+        and(
+          eq(auditLogs.entityType, 'clients'),
+          eq(auditLogs.entityId, String(afterSingleRollbackClient.id)),
+          eq(auditLogs.action, 'AUTO_UPDATE')
+        )
+      );
+    assert.equal(postTxRbUpdateLogs.length, 1);
+    assert.equal(postTxRbUpdateLogs[0].userId, null, 'mutação sem contexto após rollback explícito deve ter userId=null');
+  } finally {
+    if (prevForceLocalTx === undefined) {
+      delete process.env.DB_AUDIT_FORCE_LOCAL_TX;
+    } else {
+      process.env.DB_AUDIT_FORCE_LOCAL_TX = prevForceLocalTx;
+    }
+    await localTxPool.end();
   }
 });
