@@ -25,6 +25,7 @@
     "test:backup-encrypted-endpoints": "node --import tsx --test --test-force-exit --test-concurrency=1 src/routes/__tests__/backupEncryptedEndpoints.test.ts",
     "test:capacity-telemetry": "node --import tsx --test --test-force-exit src/services/__tests__/capacityTelemetry.test.ts",
     "test:audit-tx-optimization": "node --import tsx --test --test-force-exit --test-concurrency=1 src/db/__tests__/auditTransactionOptimization.test.ts",
+    "test:negotiations-admissions-tx": "node --import tsx --test --test-force-exit --test-concurrency=1 src/routes/__tests__/negotiationsAndAdmissionsTx.test.ts",
     "test:load-capacity": "tsx scripts/loadCapacityTest.ts"
   },
   "dependencies": {

@@ -89,7 +89,7 @@ import {
   normalizeFolderPath,
 } from './src/services/documentAccessService.ts';
 import { ensureSystemModuleDocsSeed } from './src/services/systemDocsCatalog.ts';
-import { dispatchIviSectorNotification } from './src/services/internalMessaging.ts';
+import { broadcastIviSectorNotification, dispatchIviSectorNotification } from './src/services/internalMessaging.ts';
 import { autoAuditRequestMiddleware, ensureSecuritySchemaAndAutoAudit } from './src/services/autoAudit.ts';
 import { getEntityTypeAliases, normalizeAuditLogRecord } from './src/utils/auditDiff.ts';
 import { startBackupScheduler } from './src/services/backupScheduler.ts';
@@ -3023,48 +3023,39 @@ async function startServer() {
         });
       }
 
-      let titular;
+      let existingTitular: typeof clients.$inferSelect | undefined;
       if (clientIdInput) {
-        [titular] = await db.select().from(clients).where(eq(clients.id, clientIdInput)).limit(1);
-        if (!titular) {
+        [existingTitular] = await db.select().from(clients).where(eq(clients.id, clientIdInput)).limit(1);
+        if (!existingTitular) {
           return res.status(404).json({ error: 'Cliente responsável não encontrado.' });
         }
-        if (!isUnitPermitted(req, titular.unitId)) {
+        if (!isUnitPermitted(req, existingTitular.unitId)) {
           return res.status(403).json({ error: 'Cliente responsável pertence a unidade não autorizada.' });
         }
       }
-      if (!titular && clientCpf) {
+      if (!existingTitular && clientCpf) {
         const [cpfCandidate] = await db.select().from(clients).where(eq(clients.cpfCnpj, clientCpf)).limit(1);
         if (cpfCandidate) {
           if (!isUnitPermitted(req, cpfCandidate.unitId)) {
             return res.status(403).json({ error: 'CPF vinculado a cliente de unidade não autorizada.' });
           }
-          titular = cpfCandidate;
+          existingTitular = cpfCandidate;
         }
       }
-      if (!titular) {
-        if (!clientFullName) {
-          return res.status(400).json({ error: 'Selecione ou cadastre um cliente responsável.' });
-        }
-        [titular] = await db
-          .insert(clients)
-          .values({
-            fullName: clientFullName,
-            cpfCnpj: clientCpf || `CPF-${Date.now()}`,
-            phone: clientPhone,
-            whatsapp: clientPhone.replace(/\D/g, ''),
-            email: clientEmail,
-            clientType: 'titular',
-            unitId: targetUnitId,
-          })
-          .returning();
+      if (!existingTitular && !clientFullName) {
+        return res.status(400).json({ error: 'Selecione ou cadastre um cliente responsável.' });
       }
 
       if (requestedStatus === 'aprovada') {
+        if (!existingTitular) {
+          return res.status(400).json({
+            error: 'Para aprovar a ficha é obrigatório ter ao menos 1 documento salvo na aba Documentos.',
+          });
+        }
         const existingDocs = await db
           .select({ id: documentObjects.id })
           .from(documentObjects)
-          .where(and(eq(documentObjects.clientId, titular.id), isNull(documentObjects.deletedAt)))
+          .where(and(eq(documentObjects.clientId, existingTitular.id), isNull(documentObjects.deletedAt)))
           .limit(1);
         if (!existingDocs[0]) {
           return res.status(400).json({
@@ -3073,15 +3064,15 @@ async function startServer() {
         }
       }
 
-      let assetOwnerId: number | null = body.assetOwnerId ? parsePositiveIntId(body.assetOwnerId) : null;
-      if (body.assetOwnerId && !assetOwnerId) {
+      let initialAssetOwnerId: number | null = body.assetOwnerId ? parsePositiveIntId(body.assetOwnerId) : null;
+      if (body.assetOwnerId && !initialAssetOwnerId) {
         return res.status(400).json({ error: 'assetOwnerId inválido.' });
       }
-      if (assetOwnerId) {
+      if (initialAssetOwnerId) {
         const [existingOwner] = await db
           .select({ id: clients.id, unitId: clients.unitId })
           .from(clients)
-          .where(eq(clients.id, assetOwnerId))
+          .where(eq(clients.id, initialAssetOwnerId))
           .limit(1);
         if (!existingOwner || !isUnitPermitted(req, existingOwner.unitId)) {
           return res.status(403).json({ error: 'Responsável pelo bem pertence a unidade não autorizada.' });
@@ -3089,59 +3080,16 @@ async function startServer() {
       }
       const assetOwnerFullName = String(body.assetOwnerFullName || '').trim();
       const assetOwnerCpf = String(body.assetOwnerCpf || '').trim();
-      if (!assetOwnerId && assetOwnerFullName && assetOwnerCpf) {
-        let [owner] = await db.select().from(clients).where(eq(clients.cpfCnpj, assetOwnerCpf)).limit(1);
-        if (owner && !isUnitPermitted(req, owner.unitId)) {
+      let existingAssetOwnerByCpf: typeof clients.$inferSelect | undefined;
+      if (!initialAssetOwnerId && assetOwnerFullName && assetOwnerCpf) {
+        const [ownerCandidate] = await db.select().from(clients).where(eq(clients.cpfCnpj, assetOwnerCpf)).limit(1);
+        if (ownerCandidate && !isUnitPermitted(req, ownerCandidate.unitId)) {
           return res.status(403).json({ error: 'Responsável pelo bem pertence a unidade não autorizada.' });
         }
-        if (!owner) {
-          [owner] = await db
-            .insert(clients)
-            .values({
-              fullName: assetOwnerFullName,
-              cpfCnpj: assetOwnerCpf,
-              phone: clientPhone,
-              clientType: 'responsavel_bem',
-              unitId: targetUnitId,
-            })
-            .returning();
-        }
-        assetOwnerId = owner.id;
+        existingAssetOwnerByCpf = ownerCandidate;
       }
 
-      if (assetOwnerId && assetOwnerId !== titular.id) {
-        const existingLink = await db
-          .select()
-          .from(clientAssetLinks)
-          .where(
-            and(
-              eq(clientAssetLinks.titularClientId, titular.id),
-              eq(clientAssetLinks.assetOwnerClientId, assetOwnerId)
-            )
-          )
-          .limit(1);
-        if (!existingLink[0]) {
-          await db.insert(clientAssetLinks).values({
-            titularClientId: titular.id,
-            assetOwnerClientId: assetOwnerId,
-            relationshipLabel: 'Titular ↔ Responsável',
-            vehicleModel: computed.model || computed.vehicleInfo,
-            vehiclePlate: computed.plate,
-            renavam: computed.renavam,
-          });
-        }
-      }
-
-      // Generate next sequential protocol number for selected series
-      const allSeriesRows = await db
-        .select({ id: admissions.id })
-        .from(admissions)
-        .where(eq(admissions.series, series));
-      const nextSeq = allSeriesRows.length + 1;
       const explicitContract = String(body.contractNumber || '').trim();
-      const protocolCode = `${series}-${String(nextSeq).padStart(4, '0')}-${crypto.randomInt(10, 99)}`;
-      const finalContractNumber = explicitContract || `${series}-${String(nextSeq).padStart(4, '0')}`;
-
       const installmentsCount = Math.max(2, Number(body.installmentsCount || 6));
       const initialInstallmentCents =
         computed.serviceMgmtCents > 0
@@ -3166,79 +3114,158 @@ async function startServer() {
       const indicationOther =
         indicationSource === 'outro' ? String(body.indicationOther || '').trim().toUpperCase() : '';
 
-      const [admission] = await db
-        .insert(admissions)
-        .values({
-          protocolCode,
-          clientId: titular.id,
-          assetOwnerId,
-          clientRoleSelected: String(body.clientRoleSelected || 'responsavel'),
-          unitId: targetUnitId,
-          origin: String(body.origin || ''),
-          consultantId: body.consultantId ? Number(body.consultantId) : req.authUser!.id,
-          consultantName: String(body.consultantName || req.authUser!.name),
-          debtType,
-          modality,
-          series,
-          indicationSource,
-          indicationOther,
-          bankName,
-          contractNumber: finalContractNumber,
-          vehicleInfo: computed.vehicleInfo,
-          vehicleBrand: computed.brand,
-          vehicleModel: computed.model,
-          vehicleColor: computed.color,
-          vehicleYear: computed.year,
-          vehiclePlate: computed.plate,
-          vehicleChassis: computed.chassis,
-          vehicleRenavam: computed.renavam,
-          debtTotalInstallments: Number(body.debtTotalInstallments || 48),
-          debtPaidInstallments: Number(body.debtPaidInstallments || 0),
-          debtOverdueInstallments: Number(body.debtOverdueInstallments || 0),
-          financedAmountCents: Math.max(0, Number(body.financedAmountCents || 0)),
-          currentInstallmentCents: Math.max(0, Number(body.currentInstallmentCents || 0)),
-          debtDueDay: Math.min(31, Math.max(1, Number(body.debtDueDay || 10))),
-          paymentType: String(body.paymentType || 'boleto'),
-          debtAmountCents: Math.max(0, Number(body.debtAmountCents || body.financedAmountCents || 0)),
-          serviceFeeCents: computed.serviceFeeCents,
-          serviceMgmtCents: computed.serviceMgmtCents,
-          serviceInitialCents: computed.serviceInitialCents,
-          serviceDiscountCents: computed.serviceDiscountCents,
-          serviceAdditionCents: computed.serviceAdditionCents,
-          billingFeeCents: Math.max(0, Number(body.billingFeeCents || 0)),
-          notes: String(body.notes || ''),
-          scenariosJson,
-          installmentsCount,
-          initialInstallmentCents,
-          status: requestedStatus,
-        })
-        .returning();
+      const { admission, titular, protocolCode, iviNotification } = await db.transaction(async (tx) => {
+        let resolvedTitular = existingTitular;
+        if (!resolvedTitular) {
+          [resolvedTitular] = await tx
+            .insert(clients)
+            .values({
+              fullName: clientFullName,
+              cpfCnpj: clientCpf || `CPF-${Date.now()}`,
+              phone: clientPhone,
+              whatsapp: clientPhone.replace(/\D/g, ''),
+              email: clientEmail,
+              clientType: 'titular',
+              unitId: targetUnitId,
+            })
+            .returning();
+        }
 
-      await db.insert(auditLogs).values({
-        userId: req.authUser!.id,
-        userName: req.authUser!.name,
-        action: 'CREATE_ADMISSION',
-        entityType: 'admission',
-        entityId: String(admission.id),
-        details: { protocolCode, debtType, bankName, series, status: requestedStatus },
-        unitId: targetUnitId,
+        let resolvedAssetOwnerId = initialAssetOwnerId;
+        if (!resolvedAssetOwnerId && assetOwnerFullName && assetOwnerCpf) {
+          let owner = existingAssetOwnerByCpf;
+          if (!owner) {
+            [owner] = await tx
+              .insert(clients)
+              .values({
+                fullName: assetOwnerFullName,
+                cpfCnpj: assetOwnerCpf,
+                phone: clientPhone,
+                clientType: 'responsavel_bem',
+                unitId: targetUnitId,
+              })
+              .returning();
+          }
+          resolvedAssetOwnerId = owner.id;
+        }
+
+        if (resolvedAssetOwnerId && resolvedAssetOwnerId !== resolvedTitular.id) {
+          const existingLink = await tx
+            .select()
+            .from(clientAssetLinks)
+            .where(
+              and(
+                eq(clientAssetLinks.titularClientId, resolvedTitular.id),
+                eq(clientAssetLinks.assetOwnerClientId, resolvedAssetOwnerId)
+              )
+            )
+            .limit(1);
+          if (!existingLink[0]) {
+            await tx.insert(clientAssetLinks).values({
+              titularClientId: resolvedTitular.id,
+              assetOwnerClientId: resolvedAssetOwnerId,
+              relationshipLabel: 'Titular ↔ Responsável',
+              vehicleModel: computed.model || computed.vehicleInfo,
+              vehiclePlate: computed.plate,
+              renavam: computed.renavam,
+            });
+          }
+        }
+
+        // Generate next sequential protocol number for selected series
+        const allSeriesRows = await tx
+          .select({ id: admissions.id })
+          .from(admissions)
+          .where(eq(admissions.series, series));
+        const nextSeq = allSeriesRows.length + 1;
+        const generatedProtocolCode = `${series}-${String(nextSeq).padStart(4, '0')}-${crypto.randomInt(10, 99)}`;
+        const finalContractNumber = explicitContract || `${series}-${String(nextSeq).padStart(4, '0')}`;
+
+        const [admissionRow] = await tx
+          .insert(admissions)
+          .values({
+            protocolCode: generatedProtocolCode,
+            clientId: resolvedTitular.id,
+            assetOwnerId: resolvedAssetOwnerId,
+            clientRoleSelected: String(body.clientRoleSelected || 'responsavel'),
+            unitId: targetUnitId,
+            origin: String(body.origin || ''),
+            consultantId: body.consultantId ? Number(body.consultantId) : req.authUser!.id,
+            consultantName: String(body.consultantName || req.authUser!.name),
+            debtType,
+            modality,
+            series,
+            indicationSource,
+            indicationOther,
+            bankName,
+            contractNumber: finalContractNumber,
+            vehicleInfo: computed.vehicleInfo,
+            vehicleBrand: computed.brand,
+            vehicleModel: computed.model,
+            vehicleColor: computed.color,
+            vehicleYear: computed.year,
+            vehiclePlate: computed.plate,
+            vehicleChassis: computed.chassis,
+            vehicleRenavam: computed.renavam,
+            debtTotalInstallments: Number(body.debtTotalInstallments || 48),
+            debtPaidInstallments: Number(body.debtPaidInstallments || 0),
+            debtOverdueInstallments: Number(body.debtOverdueInstallments || 0),
+            financedAmountCents: Math.max(0, Number(body.financedAmountCents || 0)),
+            currentInstallmentCents: Math.max(0, Number(body.currentInstallmentCents || 0)),
+            debtDueDay: Math.min(31, Math.max(1, Number(body.debtDueDay || 10))),
+            paymentType: String(body.paymentType || 'boleto'),
+            debtAmountCents: Math.max(0, Number(body.debtAmountCents || body.financedAmountCents || 0)),
+            serviceFeeCents: computed.serviceFeeCents,
+            serviceMgmtCents: computed.serviceMgmtCents,
+            serviceInitialCents: computed.serviceInitialCents,
+            serviceDiscountCents: computed.serviceDiscountCents,
+            serviceAdditionCents: computed.serviceAdditionCents,
+            billingFeeCents: Math.max(0, Number(body.billingFeeCents || 0)),
+            notes: String(body.notes || ''),
+            scenariosJson,
+            installmentsCount,
+            initialInstallmentCents,
+            status: requestedStatus,
+          })
+          .returning();
+
+        await tx.insert(auditLogs).values({
+          userId: req.authUser!.id,
+          userName: req.authUser!.name,
+          action: 'CREATE_ADMISSION',
+          entityType: 'admission',
+          entityId: String(admissionRow.id),
+          details: { protocolCode: generatedProtocolCode, debtType, bankName, series, status: requestedStatus },
+          unitId: targetUnitId,
+        });
+
+        let notification: Awaited<ReturnType<typeof dispatchIviSectorNotification>> | null = null;
+        if (requestedStatus === 'aguardando_auditoria') {
+          notification = await dispatchIviSectorNotification(
+            {
+              targetSector: 'auditoria',
+              targetUnitId: targetUnitId,
+              relatedEntityType: 'admission',
+              relatedEntityId: admissionRow.id,
+              senderName: 'Ivi IA · Fluxo Comercial',
+              subject: `Nova ficha enviada para Auditoria · ${generatedProtocolCode}`,
+              body: `O Comercial (${req.authUser!.name}) enviou a ficha ${generatedProtocolCode} (${resolvedTitular.fullName} · ${bankName}) para conferência em Auditoria & Boletos.`,
+            },
+            tx
+          );
+        }
+
+        return {
+          admission: admissionRow,
+          titular: resolvedTitular,
+          protocolCode: generatedProtocolCode,
+          iviNotification: notification,
+        };
       });
 
       broadcast('audit:event', { type: 'NEW_ADMISSION', protocolCode });
-      if (requestedStatus === 'aguardando_auditoria') {
-        await dispatchIviSectorNotification(
-          {
-            targetSector: 'auditoria',
-            targetUnitId: targetUnitId,
-            relatedEntityType: 'admission',
-            relatedEntityId: admission.id,
-            senderName: 'Ivi IA · Fluxo Comercial',
-            subject: `Nova ficha enviada para Auditoria · ${protocolCode}`,
-            body: `O Comercial (${req.authUser!.name}) enviou a ficha ${protocolCode} (${titular.fullName} · ${bankName}) para conferência em Auditoria & Boletos.`,
-          },
-          db,
-          broadcast
-        );
+      if (iviNotification) {
+        broadcastIviSectorNotification(iviNotification, broadcast);
       }
       res.json({ admission, titular });
     } catch (error) {
@@ -3269,33 +3296,38 @@ async function startServer() {
         if (existing.status !== 'pendente') {
           return res.json({ admission: existing });
         }
-        const [updated] = await db
-          .update(admissions)
-          .set({ status: 'negociacao' })
-          .where(eq(admissions.id, id))
-          .returning();
-        await db.insert(auditLogs).values({
-          userId: req.authUser!.id,
-          userName: req.authUser!.name,
-          action: 'ADMISSION_PRINT_STATUS_NEGOCIACAO',
-          entityType: 'admission',
-          entityId: String(id),
-          details: { from: 'pendente', to: 'negociacao' },
-          unitId: existing.unitId,
+        const { updated, iviNotification } = await db.transaction(async (tx) => {
+          const [updatedRow] = await tx
+            .update(admissions)
+            .set({ status: 'negociacao' })
+            .where(eq(admissions.id, id))
+            .returning();
+          await tx.insert(auditLogs).values({
+            userId: req.authUser!.id,
+            userName: req.authUser!.name,
+            action: 'ADMISSION_PRINT_STATUS_NEGOCIACAO',
+            entityType: 'admission',
+            entityId: String(id),
+            details: { from: 'pendente', to: 'negociacao' },
+            unitId: existing.unitId,
+          });
+          const notification = await dispatchIviSectorNotification(
+            {
+              targetSector: 'negociacoes',
+              targetUnitId: existing.unitId,
+              relatedEntityType: 'admission',
+              relatedEntityId: id,
+              senderName: 'Ivi IA · Admissão',
+              subject: `Ficha em Negociação · ${existing.protocolCode}`,
+              body: `A ficha ${existing.protocolCode} (${existing.bankName}) avançou para etapa de negociação após emissão do dossiê por ${req.authUser!.name}.`,
+            },
+            tx
+          );
+          return { updated: updatedRow, iviNotification: notification };
         });
-        await dispatchIviSectorNotification(
-          {
-            targetSector: 'negociacoes',
-            targetUnitId: existing.unitId,
-            relatedEntityType: 'admission',
-            relatedEntityId: id,
-            senderName: 'Ivi IA · Admissão',
-            subject: `Ficha em Negociação · ${existing.protocolCode}`,
-            body: `A ficha ${existing.protocolCode} (${existing.bankName}) avançou para etapa de negociação após emissão do dossiê por ${req.authUser!.name}.`,
-          },
-          db,
-          broadcast
-        );
+        if (iviNotification) {
+          broadcastIviSectorNotification(iviNotification, broadcast);
+        }
         return res.json({ admission: updated });
       }
 
@@ -3376,90 +3408,97 @@ async function startServer() {
         ? (body.scenariosJson as AdmissionScenarioCol[])
         : existing.scenariosJson;
 
-      const [updated] = await db
-        .update(admissions)
-        .set({
-          clientId,
-          assetOwnerId: body.assetOwnerId !== undefined ? (body.assetOwnerId ? Number(body.assetOwnerId) : null) : existing.assetOwnerId,
-          clientRoleSelected: String(body.clientRoleSelected ?? existing.clientRoleSelected),
-          unitId: targetUnitId,
-          origin: String(body.origin ?? existing.origin),
-          consultantId: body.consultantId ? Number(body.consultantId) : existing.consultantId,
-          consultantName: String(body.consultantName ?? existing.consultantName),
-          debtType,
-          modality,
-          series,
-          indicationSource,
-          indicationOther,
-          bankName,
-          contractNumber: String(body.contractNumber ?? existing.contractNumber),
-          vehicleInfo: computed.vehicleInfo,
-          vehicleBrand: computed.brand,
-          vehicleModel: computed.model,
-          vehicleColor: computed.color,
-          vehicleYear: computed.year,
-          vehiclePlate: computed.plate,
-          vehicleChassis: computed.chassis,
-          vehicleRenavam: computed.renavam,
-          debtTotalInstallments: Number(body.debtTotalInstallments ?? existing.debtTotalInstallments),
-          debtPaidInstallments: Number(body.debtPaidInstallments ?? existing.debtPaidInstallments),
-          debtOverdueInstallments: Number(body.debtOverdueInstallments ?? existing.debtOverdueInstallments),
-          financedAmountCents: Math.max(0, Number(body.financedAmountCents ?? existing.financedAmountCents)),
-          currentInstallmentCents: Math.max(0, Number(body.currentInstallmentCents ?? existing.currentInstallmentCents)),
-          debtDueDay: Math.min(31, Math.max(1, Number(body.debtDueDay ?? existing.debtDueDay))),
-          paymentType: String(body.paymentType ?? existing.paymentType),
-          debtAmountCents: Math.max(0, Number(body.debtAmountCents ?? existing.debtAmountCents)),
-          serviceFeeCents: computed.serviceFeeCents,
-          serviceMgmtCents: computed.serviceMgmtCents,
-          serviceInitialCents: computed.serviceInitialCents,
-          serviceDiscountCents: computed.serviceDiscountCents,
-          serviceAdditionCents: computed.serviceAdditionCents,
-          billingFeeCents: Math.max(0, Number(body.billingFeeCents ?? existing.billingFeeCents)),
-          notes: String(body.notes ?? existing.notes),
-          scenariosJson,
-          status: requestedStatus,
-        })
-        .where(eq(admissions.id, id))
-        .returning();
+      const { updated, iviNotification } = await db.transaction(async (tx) => {
+        const [updatedRow] = await tx
+          .update(admissions)
+          .set({
+            clientId,
+            assetOwnerId: body.assetOwnerId !== undefined ? (body.assetOwnerId ? Number(body.assetOwnerId) : null) : existing.assetOwnerId,
+            clientRoleSelected: String(body.clientRoleSelected ?? existing.clientRoleSelected),
+            unitId: targetUnitId,
+            origin: String(body.origin ?? existing.origin),
+            consultantId: body.consultantId ? Number(body.consultantId) : existing.consultantId,
+            consultantName: String(body.consultantName ?? existing.consultantName),
+            debtType,
+            modality,
+            series,
+            indicationSource,
+            indicationOther,
+            bankName,
+            contractNumber: String(body.contractNumber ?? existing.contractNumber),
+            vehicleInfo: computed.vehicleInfo,
+            vehicleBrand: computed.brand,
+            vehicleModel: computed.model,
+            vehicleColor: computed.color,
+            vehicleYear: computed.year,
+            vehiclePlate: computed.plate,
+            vehicleChassis: computed.chassis,
+            vehicleRenavam: computed.renavam,
+            debtTotalInstallments: Number(body.debtTotalInstallments ?? existing.debtTotalInstallments),
+            debtPaidInstallments: Number(body.debtPaidInstallments ?? existing.debtPaidInstallments),
+            debtOverdueInstallments: Number(body.debtOverdueInstallments ?? existing.debtOverdueInstallments),
+            financedAmountCents: Math.max(0, Number(body.financedAmountCents ?? existing.financedAmountCents)),
+            currentInstallmentCents: Math.max(0, Number(body.currentInstallmentCents ?? existing.currentInstallmentCents)),
+            debtDueDay: Math.min(31, Math.max(1, Number(body.debtDueDay ?? existing.debtDueDay))),
+            paymentType: String(body.paymentType ?? existing.paymentType),
+            debtAmountCents: Math.max(0, Number(body.debtAmountCents ?? existing.debtAmountCents)),
+            serviceFeeCents: computed.serviceFeeCents,
+            serviceMgmtCents: computed.serviceMgmtCents,
+            serviceInitialCents: computed.serviceInitialCents,
+            serviceDiscountCents: computed.serviceDiscountCents,
+            serviceAdditionCents: computed.serviceAdditionCents,
+            billingFeeCents: Math.max(0, Number(body.billingFeeCents ?? existing.billingFeeCents)),
+            notes: String(body.notes ?? existing.notes),
+            scenariosJson,
+            status: requestedStatus,
+          })
+          .where(eq(admissions.id, id))
+          .returning();
 
-      await db.insert(auditLogs).values({
-        userId: req.authUser!.id,
-        userName: req.authUser!.name,
-        action: 'UPDATE_ADMISSION',
-        entityType: 'admission',
-        entityId: String(id),
-        details: { protocolCode: updated.protocolCode, status: updated.status },
-        unitId: targetUnitId,
+        await tx.insert(auditLogs).values({
+          userId: req.authUser!.id,
+          userName: req.authUser!.name,
+          action: 'UPDATE_ADMISSION',
+          entityType: 'admission',
+          entityId: String(id),
+          details: { protocolCode: updatedRow.protocolCode, status: updatedRow.status },
+          unitId: targetUnitId,
+        });
+
+        let notification: Awaited<ReturnType<typeof dispatchIviSectorNotification>> | null = null;
+        if (updatedRow.status === 'aguardando_auditoria' && existing.status !== 'aguardando_auditoria') {
+          notification = await dispatchIviSectorNotification(
+            {
+              targetSector: 'auditoria',
+              targetUnitId: targetUnitId,
+              relatedEntityType: 'admission',
+              relatedEntityId: updatedRow.id,
+              senderName: 'Ivi IA · Fluxo Comercial',
+              subject: `Ficha encaminhada para Auditoria · ${updatedRow.protocolCode}`,
+              body: `A ficha ${updatedRow.protocolCode} (${updatedRow.bankName}) foi enviada para conferência documental em Auditoria & Boletos por ${req.authUser!.name}.`,
+            },
+            tx
+          );
+        } else if (updatedRow.status === 'negociacao' && existing.status !== 'negociacao') {
+          notification = await dispatchIviSectorNotification(
+            {
+              targetSector: 'negociacoes',
+              targetUnitId: targetUnitId,
+              relatedEntityType: 'admission',
+              relatedEntityId: updatedRow.id,
+              senderName: 'Ivi IA · Fluxo Comercial',
+              subject: `Ficha movida para Negociações · ${updatedRow.protocolCode}`,
+              body: `A ficha ${updatedRow.protocolCode} (${updatedRow.bankName}) foi direcionada para Negociações Bancárias.`,
+            },
+            tx
+          );
+        }
+
+        return { updated: updatedRow, iviNotification: notification };
       });
 
-      if (updated.status === 'aguardando_auditoria' && existing.status !== 'aguardando_auditoria') {
-        await dispatchIviSectorNotification(
-          {
-            targetSector: 'auditoria',
-            targetUnitId: targetUnitId,
-            relatedEntityType: 'admission',
-            relatedEntityId: updated.id,
-            senderName: 'Ivi IA · Fluxo Comercial',
-            subject: `Ficha encaminhada para Auditoria · ${updated.protocolCode}`,
-            body: `A ficha ${updated.protocolCode} (${updated.bankName}) foi enviada para conferência documental em Auditoria & Boletos por ${req.authUser!.name}.`,
-          },
-          db,
-          broadcast
-        );
-      } else if (updated.status === 'negociacao' && existing.status !== 'negociacao') {
-        await dispatchIviSectorNotification(
-          {
-            targetSector: 'negociacoes',
-            targetUnitId: targetUnitId,
-            relatedEntityType: 'admission',
-            relatedEntityId: updated.id,
-            senderName: 'Ivi IA · Fluxo Comercial',
-            subject: `Ficha movida para Negociações · ${updated.protocolCode}`,
-            body: `A ficha ${updated.protocolCode} (${updated.bankName}) foi direcionada para Negociações Bancárias.`,
-          },
-          db,
-          broadcast
-        );
+      if (iviNotification) {
+        broadcastIviSectorNotification(iviNotification, broadcast);
       }
 
       res.json({ admission: updated });
@@ -3507,39 +3546,47 @@ async function startServer() {
         };
       }
 
-      const [updated] = await db
-        .update(admissions)
-        .set({
-          auditCritiquesJson: critiques,
-          ...(resubmitToAudit ? { status: 'aguardando_auditoria', submittedToAuditAt: new Date() } : {}),
-        })
-        .where(eq(admissions.id, id))
-        .returning();
+      const { updated, iviNotification } = await db.transaction(async (tx) => {
+        const [updatedRow] = await tx
+          .update(admissions)
+          .set({
+            auditCritiquesJson: critiques,
+            ...(resubmitToAudit ? { status: 'aguardando_auditoria', submittedToAuditAt: new Date() } : {}),
+          })
+          .where(eq(admissions.id, id))
+          .returning();
 
-      await db.insert(auditLogs).values({
-        userId: req.authUser!.id,
-        userName: req.authUser!.name,
-        action: 'ADMISSION_CRITIQUE_RESPONDED',
-        entityType: 'admission',
-        entityId: String(id),
-        details: { responseText: responseText.trim(), resubmitToAudit: Boolean(resubmitToAudit) },
-        unitId: adm.unitId,
+        await tx.insert(auditLogs).values({
+          userId: req.authUser!.id,
+          userName: req.authUser!.name,
+          action: 'ADMISSION_CRITIQUE_RESPONDED',
+          entityType: 'admission',
+          entityId: String(id),
+          details: { responseText: responseText.trim(), resubmitToAudit: Boolean(resubmitToAudit) },
+          unitId: adm.unitId,
+        });
+
+        let notification: Awaited<ReturnType<typeof dispatchIviSectorNotification>> | null = null;
+        if (resubmitToAudit) {
+          notification = await dispatchIviSectorNotification(
+            {
+              targetSector: 'auditoria',
+              targetUnitId: adm.unitId,
+              relatedEntityType: 'admission',
+              relatedEntityId: id,
+              senderName: 'Ivi IA · Retorno Comercial',
+              subject: `Crítica respondida e reenviada · ${adm.protocolCode}`,
+              body: `${req.authUser!.name} respondeu à crítica da Auditoria na ficha ${adm.protocolCode}: "${responseText.trim().slice(0, 140)}". Aguardando reavaliação.`,
+            },
+            tx
+          );
+        }
+
+        return { updated: updatedRow, iviNotification: notification };
       });
 
-      if (resubmitToAudit) {
-        await dispatchIviSectorNotification(
-          {
-            targetSector: 'auditoria',
-            targetUnitId: adm.unitId,
-            relatedEntityType: 'admission',
-            relatedEntityId: id,
-            senderName: 'Ivi IA · Retorno Comercial',
-            subject: `Crítica respondida e reenviada · ${adm.protocolCode}`,
-            body: `${req.authUser!.name} respondeu à crítica da Auditoria na ficha ${adm.protocolCode}: "${responseText.trim().slice(0, 140)}". Aguardando reavaliação.`,
-          },
-          db,
-          broadcast
-        );
+      if (iviNotification) {
+        broadcastIviSectorNotification(iviNotification, broadcast);
       }
 
       res.json({ admission: updated });
@@ -4751,31 +4798,35 @@ async function startServer() {
         return res.json({ document: updated, linked: true });
       }
 
-      const [linkedCopy] = await db
-        .insert(documentObjects)
-        .values({
-          clientId: srcDoc.clientId,
-          admissionId,
-          folderPath: `bucketdainvicta/U${adm.unitId}/C${srcDoc.clientId}/ADM-${admissionId}`,
-          fileName: srcDoc.fileName,
-          docCategory: srcDoc.docCategory,
-          mimeType: srcDoc.mimeType,
-          sizeBytes: srcDoc.sizeBytes,
-          sha256Hash: srcDoc.sha256Hash,
-          storageUri: srcDoc.storageUri,
-          uploadedBy: req.authUser!.name,
-          unitId: adm.unitId,
-        })
-        .returning();
+      const linkedCopy = await db.transaction(async (tx) => {
+        const [copyRow] = await tx
+          .insert(documentObjects)
+          .values({
+            clientId: srcDoc.clientId,
+            admissionId,
+            folderPath: `bucketdainvicta/U${adm.unitId}/C${srcDoc.clientId}/ADM-${admissionId}`,
+            fileName: srcDoc.fileName,
+            docCategory: srcDoc.docCategory,
+            mimeType: srcDoc.mimeType,
+            sizeBytes: srcDoc.sizeBytes,
+            sha256Hash: srcDoc.sha256Hash,
+            storageUri: srcDoc.storageUri,
+            uploadedBy: req.authUser!.name,
+            unitId: adm.unitId,
+          })
+          .returning();
 
-      await db.insert(auditLogs).values({
-        userId: req.authUser!.id,
-        userName: req.authUser!.name,
-        action: 'DOCUMENT_LINKED_TO_ADMISSION',
-        entityType: 'document_object',
-        entityId: String(linkedCopy.id),
-        details: { sourceDocId: srcDoc.id, admissionId, sha256Hash: srcDoc.sha256Hash },
-        unitId: adm.unitId,
+        await tx.insert(auditLogs).values({
+          userId: req.authUser!.id,
+          userName: req.authUser!.name,
+          action: 'DOCUMENT_LINKED_TO_ADMISSION',
+          entityType: 'document_object',
+          entityId: String(copyRow.id),
+          details: { sourceDocId: srcDoc.id, admissionId, sha256Hash: srcDoc.sha256Hash },
+          unitId: adm.unitId,
+        });
+
+        return copyRow;
       });
 
       res.json({ document: linkedCopy, linked: true });

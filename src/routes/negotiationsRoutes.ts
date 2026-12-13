@@ -42,7 +42,7 @@ import {
   iviTranscribeAudioNote,
   type NegotiationAdvisorContextInput,
 } from '../services/ivi.ts';
-import { dispatchIviSectorNotification } from '../services/internalMessaging.ts';
+import { broadcastIviSectorNotification, dispatchIviSectorNotification } from '../services/internalMessaging.ts';
 import { isProductionModeLocked } from '../services/productionModeService.ts';
 import {
   isGotalkConfigured,
@@ -1264,78 +1264,85 @@ export function registerNegotiationsRoutes(app: Express, deps: NegotiationsRoute
       const initialContacts: NegotiationContactItem[] = Array.isArray(body.contacts) ? body.contacts : [];
       const initialProposals: NegotiationProposalItem[] = Array.isArray(body.proposals) ? body.proposals : [];
 
-      const [created] = await db
-        .insert(negotiations)
-        .values({
-          admissionId: admission?.id || (body.admissionId ? Number(body.admissionId) : null),
-          clientId,
-          clientName: body.clientName || clientRow?.fullName || `Cliente #${clientId}`,
-          unitId: targetUnitId,
-          negotiatorId: collab?.userId || req.authUser!.id,
-          collaboratorId: collab?.id || (body.collaboratorId ? Number(body.collaboratorId) : null),
-          collaboratorName: body.collaboratorName || collab?.name || req.authUser!.name,
-          bankId,
-          bankName,
-          titleId: body.titleId ? Number(body.titleId) : null,
-          contractNumber: body.contractNumber || admission?.contractNumber || `CTR-${Date.now().toString().slice(-5)}`,
-          openDate: openDateStr,
-          originalDebtCents: debtCents,
-          debtValueText: centsToDecimalString(debtCents),
-          targetReductionPct: targetPct,
-          currentReductionPct: currentPct,
-          estimatedSavingsCents: savingsCents,
-          targetDeadline: parsedDeadline || new Date(Date.now() + 20 * 86400000),
-          status: legacyStatus,
-          negotiationStatus: negStatus,
-          contactsJson: initialContacts,
-          proposalsJson: initialProposals,
-          nextContactDate: body.nextContactDate || null,
-          nextContactDescription: body.nextContactDescription || null,
-          notes: body.notes || '',
-          selectedBankContactId: body.selectedBankContactId
-            ? Number(body.selectedBankContactId)
-            : defaultBankContact?.id || null,
-          chatLogs: [
-            {
-              channel: 'sistema',
-              note: `Negociação aberta em ${openDateStr} para ${bankName} (${centsToDecimalString(debtCents)}).`,
-              author: req.authUser!.name,
-              timestamp: new Date().toISOString(),
-            },
-          ],
-        })
-        .returning();
+      const { created, iviNotification } = await db.transaction(async (tx) => {
+        const [createdRow] = await tx
+          .insert(negotiations)
+          .values({
+            admissionId: admission?.id || (body.admissionId ? Number(body.admissionId) : null),
+            clientId,
+            clientName: body.clientName || clientRow?.fullName || `Cliente #${clientId}`,
+            unitId: targetUnitId,
+            negotiatorId: collab?.userId || req.authUser!.id,
+            collaboratorId: collab?.id || (body.collaboratorId ? Number(body.collaboratorId) : null),
+            collaboratorName: body.collaboratorName || collab?.name || req.authUser!.name,
+            bankId,
+            bankName,
+            titleId: body.titleId ? Number(body.titleId) : null,
+            contractNumber: body.contractNumber || admission?.contractNumber || `CTR-${Date.now().toString().slice(-5)}`,
+            openDate: openDateStr,
+            originalDebtCents: debtCents,
+            debtValueText: centsToDecimalString(debtCents),
+            targetReductionPct: targetPct,
+            currentReductionPct: currentPct,
+            estimatedSavingsCents: savingsCents,
+            targetDeadline: parsedDeadline || new Date(Date.now() + 20 * 86400000),
+            status: legacyStatus,
+            negotiationStatus: negStatus,
+            contactsJson: initialContacts,
+            proposalsJson: initialProposals,
+            nextContactDate: body.nextContactDate || null,
+            nextContactDescription: body.nextContactDescription || null,
+            notes: body.notes || '',
+            selectedBankContactId: body.selectedBankContactId
+              ? Number(body.selectedBankContactId)
+              : defaultBankContact?.id || null,
+            chatLogs: [
+              {
+                channel: 'sistema',
+                note: `Negociação aberta em ${openDateStr} para ${bankName} (${centsToDecimalString(debtCents)}).`,
+                author: req.authUser!.name,
+                timestamp: new Date().toISOString(),
+              },
+            ],
+          })
+          .returning();
 
-      await db.insert(auditLogs).values({
-        userId: req.authUser!.id,
-        userName: req.authUser!.name,
-        action: 'NEGOTIATION_CREATED',
-        entityType: 'negotiation',
-        entityId: String(created.id),
-        details: {
-          clientId,
-          clientName: created.clientName,
-          bankName,
-          debtValue: created.debtValueText,
-          titleId: created.titleId,
-        },
-        unitId: created.unitId,
+        await tx.insert(auditLogs).values({
+          userId: req.authUser!.id,
+          userName: req.authUser!.name,
+          action: 'NEGOTIATION_CREATED',
+          entityType: 'negotiation',
+          entityId: String(createdRow.id),
+          details: {
+            clientId,
+            clientName: createdRow.clientName,
+            bankName,
+            debtValue: createdRow.debtValueText,
+            titleId: createdRow.titleId,
+          },
+          unitId: createdRow.unitId,
+        });
+
+        const notification = await dispatchIviSectorNotification(
+          {
+            targetSector: 'negociacoes',
+            targetUnitId: createdRow.unitId,
+            relatedEntityType: 'negotiation',
+            relatedEntityId: createdRow.id,
+            senderName: 'Ivi IA · Negociações',
+            subject: `Nova Negociação Bancária · ${createdRow.clientName || bankName}`,
+            body: `Negociação #${createdRow.id} (${bankName} · ${createdRow.debtValueText || ''}) aberta por ${req.authUser!.name} em Negociações Bancárias.`,
+          },
+          tx
+        );
+
+        return { created: createdRow, iviNotification: notification };
       });
 
       const enriched = (await serializeNegotiationById(created.id)) || created;
-      await dispatchIviSectorNotification(
-        {
-          targetSector: 'negociacoes',
-          targetUnitId: created.unitId,
-          relatedEntityType: 'negotiation',
-          relatedEntityId: created.id,
-          senderName: 'Ivi IA · Negociações',
-          subject: `Nova Negociação Bancária · ${created.clientName || bankName}`,
-          body: `Negociação #${created.id} (${bankName} · ${created.debtValueText || ''}) aberta por ${req.authUser!.name} em Negociações Bancárias.`,
-        },
-        db,
-        broadcast
-      );
+      if (iviNotification) {
+        broadcastIviSectorNotification(iviNotification, broadcast);
+      }
       broadcast('negotiations_updated', { negotiationId: created.id });
       res.status(201).json(enriched);
     } catch (err) {
@@ -1392,111 +1399,118 @@ export function registerNegotiationsRoutes(app: Express, deps: NegotiationsRoute
           ? parseValueToCents(body.closedValue)
           : existing.closedValueCents;
 
-      await db
-        .update(negotiations)
-        .set({
-          clientId: body.clientId !== undefined ? Number(body.clientId) : existing.clientId,
-          clientName: body.clientName !== undefined ? String(body.clientName) : existing.clientName,
-          bankId: body.bankId !== undefined ? (body.bankId ? Number(body.bankId) : null) : existing.bankId,
-          bankName: body.bankName !== undefined ? String(body.bankName) : existing.bankName,
-          collaboratorId:
-            body.collaboratorId !== undefined
-              ? body.collaboratorId
-                ? Number(body.collaboratorId)
-                : null
-              : existing.collaboratorId,
-          collaboratorName:
-            body.collaboratorName !== undefined ? String(body.collaboratorName) : existing.collaboratorName,
-          titleId: body.titleId !== undefined ? (body.titleId ? Number(body.titleId) : null) : existing.titleId,
-          contractNumber:
-            body.contractNumber !== undefined ? String(body.contractNumber) : existing.contractNumber,
-          openDate: body.openDate !== undefined ? String(body.openDate) : existing.openDate,
-          originalDebtCents: debtCents,
-          debtValueText: centsToDecimalString(debtCents),
-          targetReductionPct: targetPct,
-          currentReductionPct: currentPct,
-          estimatedSavingsCents: savingsCents,
-          status: legacyStatus,
-          negotiationStatus: negStatus,
-          contactsJson: Array.isArray(body.contacts) ? body.contacts : existing.contactsJson,
-          proposalsJson: Array.isArray(body.proposals) ? body.proposals : existing.proposalsJson,
-          nextContactDate:
-            body.nextContactDate !== undefined ? body.nextContactDate : existing.nextContactDate,
-          nextContactDescription:
-            body.nextContactDescription !== undefined
-              ? body.nextContactDescription
-              : existing.nextContactDescription,
-          notes: body.notes !== undefined ? String(body.notes) : existing.notes,
-          closedDate:
-            body.closedDate !== undefined
-              ? body.closedDate
-              : negStatus === 'ACORDO_FECHADO' && !existing.closedDate
-              ? new Date().toISOString().slice(0, 10)
-              : existing.closedDate,
-          closedValueCents,
-          closedValueText: closedValueCents ? centsToDecimalString(closedValueCents) : existing.closedValueText,
-          closedInstallments:
-            body.closedInstallments !== undefined
-              ? body.closedInstallments
-                ? Number(body.closedInstallments)
-                : null
-              : existing.closedInstallments,
-          selectedBankContactId:
-            body.selectedBankContactId !== undefined
-              ? body.selectedBankContactId
-                ? Number(body.selectedBankContactId)
-                : null
-              : existing.selectedBankContactId,
-          chatLogs: updatedChatLogs,
-          updatedAt: new Date(),
-        })
-        .where(eq(negotiations.id, id));
+      const { iviNotification } = await db.transaction(async (tx) => {
+        await tx
+          .update(negotiations)
+          .set({
+            clientId: body.clientId !== undefined ? Number(body.clientId) : existing.clientId,
+            clientName: body.clientName !== undefined ? String(body.clientName) : existing.clientName,
+            bankId: body.bankId !== undefined ? (body.bankId ? Number(body.bankId) : null) : existing.bankId,
+            bankName: body.bankName !== undefined ? String(body.bankName) : existing.bankName,
+            collaboratorId:
+              body.collaboratorId !== undefined
+                ? body.collaboratorId
+                  ? Number(body.collaboratorId)
+                  : null
+                : existing.collaboratorId,
+            collaboratorName:
+              body.collaboratorName !== undefined ? String(body.collaboratorName) : existing.collaboratorName,
+            titleId: body.titleId !== undefined ? (body.titleId ? Number(body.titleId) : null) : existing.titleId,
+            contractNumber:
+              body.contractNumber !== undefined ? String(body.contractNumber) : existing.contractNumber,
+            openDate: body.openDate !== undefined ? String(body.openDate) : existing.openDate,
+            originalDebtCents: debtCents,
+            debtValueText: centsToDecimalString(debtCents),
+            targetReductionPct: targetPct,
+            currentReductionPct: currentPct,
+            estimatedSavingsCents: savingsCents,
+            status: legacyStatus,
+            negotiationStatus: negStatus,
+            contactsJson: Array.isArray(body.contacts) ? body.contacts : existing.contactsJson,
+            proposalsJson: Array.isArray(body.proposals) ? body.proposals : existing.proposalsJson,
+            nextContactDate:
+              body.nextContactDate !== undefined ? body.nextContactDate : existing.nextContactDate,
+            nextContactDescription:
+              body.nextContactDescription !== undefined
+                ? body.nextContactDescription
+                : existing.nextContactDescription,
+            notes: body.notes !== undefined ? String(body.notes) : existing.notes,
+            closedDate:
+              body.closedDate !== undefined
+                ? body.closedDate
+                : negStatus === 'ACORDO_FECHADO' && !existing.closedDate
+                ? new Date().toISOString().slice(0, 10)
+                : existing.closedDate,
+            closedValueCents,
+            closedValueText: closedValueCents ? centsToDecimalString(closedValueCents) : existing.closedValueText,
+            closedInstallments:
+              body.closedInstallments !== undefined
+                ? body.closedInstallments
+                  ? Number(body.closedInstallments)
+                  : null
+                : existing.closedInstallments,
+            selectedBankContactId:
+              body.selectedBankContactId !== undefined
+                ? body.selectedBankContactId
+                  ? Number(body.selectedBankContactId)
+                  : null
+                : existing.selectedBankContactId,
+            chatLogs: updatedChatLogs,
+            updatedAt: new Date(),
+          })
+          .where(eq(negotiations.id, id));
 
-      await db.insert(auditLogs).values({
-        userId: req.authUser!.id,
-        userName: req.authUser!.name,
-        action: 'NEGOTIATION_UPDATED',
-        entityType: 'negotiation',
-        entityId: String(id),
-        details: {
-          negotiationStatus: negStatus,
-          currentReductionPct: currentPct,
-          nextContactDate: body.nextContactDate,
-        },
-        unitId: existing.unitId,
+        await tx.insert(auditLogs).values({
+          userId: req.authUser!.id,
+          userName: req.authUser!.name,
+          action: 'NEGOTIATION_UPDATED',
+          entityType: 'negotiation',
+          entityId: String(id),
+          details: {
+            negotiationStatus: negStatus,
+            currentReductionPct: currentPct,
+            nextContactDate: body.nextContactDate,
+          },
+          unitId: existing.unitId,
+        });
+
+        let notification: Awaited<ReturnType<typeof dispatchIviSectorNotification>> | null = null;
+        if (negStatus !== existing.negotiationStatus) {
+          if (negStatus === 'ACORDO_FECHADO') {
+            notification = await dispatchIviSectorNotification(
+              {
+                targetSector: 'financeiro',
+                targetUnitId: existing.unitId,
+                relatedEntityType: 'negotiation',
+                relatedEntityId: id,
+                senderName: 'Ivi IA · Negociações',
+                subject: `Acordo Bancário Fechado · ${existing.clientName || existing.bankName}`,
+                body: `Negociação #${id} (${existing.bankName}) fechada com acordo por ${req.authUser!.name}. Encaminhada para conferência em Administração Financeira.`,
+              },
+              tx
+            );
+          } else if (negStatus === 'ACORDO_QUEBRADO') {
+            notification = await dispatchIviSectorNotification(
+              {
+                targetSector: 'cobranca',
+                targetUnitId: existing.unitId,
+                relatedEntityType: 'negotiation',
+                relatedEntityId: id,
+                senderName: 'Ivi IA · Negociações',
+                subject: `Acordo Quebrado — Atenção Cobrança · ${existing.clientName || existing.bankName}`,
+                body: `A negociação #${id} (${existing.bankName}) foi marcada como ACORDO QUEBRADO e requer tratativa em Cobrança & Ranking.`,
+              },
+              tx
+            );
+          }
+        }
+
+        return { iviNotification: notification };
       });
 
       const updated = await serializeNegotiationById(id);
-      if (negStatus !== existing.negotiationStatus) {
-        if (negStatus === 'ACORDO_FECHADO') {
-          await dispatchIviSectorNotification(
-            {
-              targetSector: 'financeiro',
-              targetUnitId: existing.unitId,
-              relatedEntityType: 'negotiation',
-              relatedEntityId: id,
-              senderName: 'Ivi IA · Negociações',
-              subject: `Acordo Bancário Fechado · ${existing.clientName || existing.bankName}`,
-              body: `Negociação #${id} (${existing.bankName}) fechada com acordo por ${req.authUser!.name}. Encaminhada para conferência em Administração Financeira.`,
-            },
-            db,
-            broadcast
-          );
-        } else if (negStatus === 'ACORDO_QUEBRADO') {
-          await dispatchIviSectorNotification(
-            {
-              targetSector: 'cobranca',
-              targetUnitId: existing.unitId,
-              relatedEntityType: 'negotiation',
-              relatedEntityId: id,
-              senderName: 'Ivi IA · Negociações',
-              subject: `Acordo Quebrado — Atenção Cobrança · ${existing.clientName || existing.bankName}`,
-              body: `A negociação #${id} (${existing.bankName}) foi marcada como ACORDO QUEBRADO e requer tratativa em Cobrança & Ranking.`,
-            },
-            db,
-            broadcast
-          );
-        }
+      if (iviNotification) {
+        broadcastIviSectorNotification(iviNotification, broadcast);
       }
       broadcast('negotiations_updated', { negotiationId: id });
       res.json(updated);
@@ -1517,23 +1531,26 @@ export function registerNegotiationsRoutes(app: Express, deps: NegotiationsRoute
       if (!existing) return res.status(404).json({ error: 'Negociação não encontrada.' });
       if (!isUnitPermitted(req, existing.unitId)) return res.status(403).json({ error: 'Unidade não autorizada.' });
 
-      const [archived] = await db
-        .update(negotiations)
-        .set({ active: false, updatedAt: new Date() })
-        .where(eq(negotiations.id, id))
-        .returning();
-      await db.insert(auditLogs).values({
-        userId: req.authUser!.id,
-        userName: req.authUser!.name,
-        action: 'NEGOTIATION_ARCHIVED',
-        entityType: 'negotiation',
-        entityId: String(id),
-        details: {
-          clientName: existing.clientName,
-          bankName: existing.bankName,
-          changes: [{ field: 'Status', from: 'Ativa', to: 'Arquivada' }],
-        },
-        unitId: existing.unitId,
+      const archived = await db.transaction(async (tx) => {
+        const [archivedRow] = await tx
+          .update(negotiations)
+          .set({ active: false, updatedAt: new Date() })
+          .where(eq(negotiations.id, id))
+          .returning();
+        await tx.insert(auditLogs).values({
+          userId: req.authUser!.id,
+          userName: req.authUser!.name,
+          action: 'NEGOTIATION_ARCHIVED',
+          entityType: 'negotiation',
+          entityId: String(id),
+          details: {
+            clientName: existing.clientName,
+            bankName: existing.bankName,
+            changes: [{ field: 'Status', from: 'Ativa', to: 'Arquivada' }],
+          },
+          unitId: existing.unitId,
+        });
+        return archivedRow;
       });
       broadcast('negotiations_updated', { archivedId: id });
       res.json({ ok: true, negotiation: archived });
@@ -1550,19 +1567,22 @@ export function registerNegotiationsRoutes(app: Express, deps: NegotiationsRoute
       if (!existing) return res.status(404).json({ error: 'Negociação não encontrada.' });
       if (!isUnitPermitted(req, existing.unitId)) return res.status(403).json({ error: 'Unidade não autorizada.' });
       if (existing.active) return res.status(409).json({ error: 'A negociação já está ativa.' });
-      const [restored] = await db
-        .update(negotiations)
-        .set({ active: true, updatedAt: new Date() })
-        .where(eq(negotiations.id, id))
-        .returning();
-      await db.insert(auditLogs).values({
-        userId: req.authUser!.id,
-        userName: req.authUser!.name,
-        action: 'NEGOTIATION_RESTORED',
-        entityType: 'negotiation',
-        entityId: String(id),
-        details: { changes: [{ field: 'Status', from: 'Arquivada', to: 'Ativa' }] },
-        unitId: existing.unitId,
+      const restored = await db.transaction(async (tx) => {
+        const [restoredRow] = await tx
+          .update(negotiations)
+          .set({ active: true, updatedAt: new Date() })
+          .where(eq(negotiations.id, id))
+          .returning();
+        await tx.insert(auditLogs).values({
+          userId: req.authUser!.id,
+          userName: req.authUser!.name,
+          action: 'NEGOTIATION_RESTORED',
+          entityType: 'negotiation',
+          entityId: String(id),
+          details: { changes: [{ field: 'Status', from: 'Arquivada', to: 'Ativa' }] },
+          unitId: existing.unitId,
+        });
+        return restoredRow;
       });
       broadcast('negotiations_updated', { restoredId: id });
       res.json({ ok: true, negotiation: restored });
@@ -1613,30 +1633,32 @@ export function registerNegotiationsRoutes(app: Express, deps: NegotiationsRoute
           ? 'EM_ANDAMENTO'
           : existing.negotiationStatus;
 
-      await db
-        .update(negotiations)
-        .set({
-          contactsJson: contacts,
-          chatLogs,
-          negotiationStatus: nextStatus,
-          status: mapNegotiationStatusToLegacy(nextStatus, existing.targetReductionPct, existing.currentReductionPct),
-          nextContactDate: body.nextContactDate !== undefined ? body.nextContactDate : existing.nextContactDate,
-          nextContactDescription:
-            body.nextContactDescription !== undefined
-              ? body.nextContactDescription
-              : existing.nextContactDescription,
-          updatedAt: new Date(),
-        })
-        .where(eq(negotiations.id, id));
+      await db.transaction(async (tx) => {
+        await tx
+          .update(negotiations)
+          .set({
+            contactsJson: contacts,
+            chatLogs,
+            negotiationStatus: nextStatus,
+            status: mapNegotiationStatusToLegacy(nextStatus, existing.targetReductionPct, existing.currentReductionPct),
+            nextContactDate: body.nextContactDate !== undefined ? body.nextContactDate : existing.nextContactDate,
+            nextContactDescription:
+              body.nextContactDescription !== undefined
+                ? body.nextContactDescription
+                : existing.nextContactDescription,
+            updatedAt: new Date(),
+          })
+          .where(eq(negotiations.id, id));
 
-      await db.insert(auditLogs).values({
-        userId: req.authUser!.id,
-        userName: req.authUser!.name,
-        action: 'NEGOTIATION_CONTACT_ADDED',
-        entityType: 'negotiation',
-        entityId: String(id),
-        details: { contact: newContact },
-        unitId: existing.unitId,
+        await tx.insert(auditLogs).values({
+          userId: req.authUser!.id,
+          userName: req.authUser!.name,
+          action: 'NEGOTIATION_CONTACT_ADDED',
+          entityType: 'negotiation',
+          entityId: String(id),
+          details: { contact: newContact },
+          unitId: existing.unitId,
+        });
       });
 
       const updated = await serializeNegotiationById(id);
@@ -1770,30 +1792,32 @@ export function registerNegotiationsRoutes(app: Express, deps: NegotiationsRoute
         ? 'EM_ANDAMENTO'
         : existing.negotiationStatus;
 
-      await db
-        .update(negotiations)
-        .set({
-          proposalsJson: proposals,
-          currentReductionPct: newReductionPct,
-          estimatedSavingsCents: Math.max(0, debtCents - propCents),
-          negotiationStatus: nextStatus,
-          status: mapNegotiationStatusToLegacy(nextStatus, existing.targetReductionPct, newReductionPct),
-          closedDate: isAccepted ? new Date().toISOString().slice(0, 10) : existing.closedDate,
-          closedValueCents: isAccepted ? propCents : existing.closedValueCents,
-          closedValueText: isAccepted ? centsToDecimalString(propCents) : existing.closedValueText,
-          closedInstallments: isAccepted ? installments : existing.closedInstallments,
-          updatedAt: new Date(),
-        })
-        .where(eq(negotiations.id, id));
+      await db.transaction(async (tx) => {
+        await tx
+          .update(negotiations)
+          .set({
+            proposalsJson: proposals,
+            currentReductionPct: newReductionPct,
+            estimatedSavingsCents: Math.max(0, debtCents - propCents),
+            negotiationStatus: nextStatus,
+            status: mapNegotiationStatusToLegacy(nextStatus, existing.targetReductionPct, newReductionPct),
+            closedDate: isAccepted ? new Date().toISOString().slice(0, 10) : existing.closedDate,
+            closedValueCents: isAccepted ? propCents : existing.closedValueCents,
+            closedValueText: isAccepted ? centsToDecimalString(propCents) : existing.closedValueText,
+            closedInstallments: isAccepted ? installments : existing.closedInstallments,
+            updatedAt: new Date(),
+          })
+          .where(eq(negotiations.id, id));
 
-      await db.insert(auditLogs).values({
-        userId: req.authUser!.id,
-        userName: req.authUser!.name,
-        action: 'NEGOTIATION_PROPOSAL_ADDED',
-        entityType: 'negotiation',
-        entityId: String(id),
-        details: { proposal: newProposal },
-        unitId: existing.unitId,
+        await tx.insert(auditLogs).values({
+          userId: req.authUser!.id,
+          userName: req.authUser!.name,
+          action: 'NEGOTIATION_PROPOSAL_ADDED',
+          entityType: 'negotiation',
+          entityId: String(id),
+          details: { proposal: newProposal },
+          unitId: existing.unitId,
+        });
       });
 
       const updated = await serializeNegotiationById(id);
@@ -1877,30 +1901,32 @@ export function registerNegotiationsRoutes(app: Express, deps: NegotiationsRoute
         estimatedSavingsCents = Math.max(0, existing.originalDebtCents - closedValueCents);
       }
 
-      await db
-        .update(negotiations)
-        .set({
-          proposalsJson: proposals,
-          negotiationStatus: nextStatus,
-          status: mapNegotiationStatusToLegacy(nextStatus, existing.targetReductionPct, currentReductionPct),
-          closedDate,
-          closedValueCents,
-          closedValueText,
-          closedInstallments,
-          currentReductionPct,
-          estimatedSavingsCents,
-          updatedAt: new Date(),
-        })
-        .where(eq(negotiations.id, id));
+      await db.transaction(async (tx) => {
+        await tx
+          .update(negotiations)
+          .set({
+            proposalsJson: proposals,
+            negotiationStatus: nextStatus,
+            status: mapNegotiationStatusToLegacy(nextStatus, existing.targetReductionPct, currentReductionPct),
+            closedDate,
+            closedValueCents,
+            closedValueText,
+            closedInstallments,
+            currentReductionPct,
+            estimatedSavingsCents,
+            updatedAt: new Date(),
+          })
+          .where(eq(negotiations.id, id));
 
-      await db.insert(auditLogs).values({
-        userId: req.authUser!.id,
-        userName: req.authUser!.name,
-        action: acceptedProposal ? 'NEGOTIATION_PROPOSAL_ACCEPTED' : 'NEGOTIATION_PROPOSAL_UPDATED',
-        entityType: 'negotiation',
-        entityId: String(id),
-        details: { proposalId: pid, status: body.status },
-        unitId: existing.unitId,
+        await tx.insert(auditLogs).values({
+          userId: req.authUser!.id,
+          userName: req.authUser!.name,
+          action: acceptedProposal ? 'NEGOTIATION_PROPOSAL_ACCEPTED' : 'NEGOTIATION_PROPOSAL_UPDATED',
+          entityType: 'negotiation',
+          entityId: String(id),
+          details: { proposalId: pid, status: body.status },
+          unitId: existing.unitId,
+        });
       });
 
       const updated = await serializeNegotiationById(id);
@@ -1951,59 +1977,63 @@ export function registerNegotiationsRoutes(app: Express, deps: NegotiationsRoute
         return res.status(400).json({ error: 'Informe o nome do contato do banco.' });
       }
 
-      const [created] = await db
-        .insert(bankContacts)
-        .values({
-          bankId,
-          name: String(body.name).trim(),
-          sector: String(body.sector || 'Mesa de Acordos').trim(),
-          phone: String(body.phone || '').trim(),
-          mobile: String(body.mobile || body.phone || '').trim(),
-          isWhatsapp: body.isWhatsapp !== undefined ? Boolean(body.isWhatsapp) : true,
-          email: String(body.email || '').trim(),
-        })
-        .returning();
+      const created = await db.transaction(async (tx) => {
+        const [createdContact] = await tx
+          .insert(bankContacts)
+          .values({
+            bankId,
+            name: String(body.name).trim(),
+            sector: String(body.sector || 'Mesa de Acordos').trim(),
+            phone: String(body.phone || '').trim(),
+            mobile: String(body.mobile || body.phone || '').trim(),
+            isWhatsapp: body.isWhatsapp !== undefined ? Boolean(body.isWhatsapp) : true,
+            email: String(body.email || '').trim(),
+          })
+          .returning();
 
-      const contactPhone = created.mobile || created.phone || '';
-      const unmaskedContactPhone = toPlus55UnmaskedPhone(contactPhone || '11990000000') || '+5511990000000';
-      const [thread] = await db
-        .insert(whatsappThreads)
-        .values({
-          clientId: null,
-          bankId,
-          bankContactId: created.id,
+        const contactPhone = createdContact.mobile || createdContact.phone || '';
+        const unmaskedContactPhone = toPlus55UnmaskedPhone(contactPhone || '11990000000') || '+5511990000000';
+        const [thread] = await tx
+          .insert(whatsappThreads)
+          .values({
+            clientId: null,
+            bankId,
+            bankContactId: createdContact.id,
+            unitId: req.activeUnitId || 1,
+            contactName: `${createdContact.name} (${bankRow.name} · ${createdContact.sector})`,
+            contactPhone: unmaskedContactPhone,
+            provider: 'gotalk',
+            operatorName: req.authUser!.name,
+            department: 'Negociação Bancária',
+            unreadCount: 0,
+            lastMessagePreview: `Contato cadastrado na tabela de bancos (${bankRow.name}).`,
+          })
+          .returning();
+
+        if (thread) {
+          await tx.insert(whatsappMessages).values({
+            threadId: thread.id,
+            direction: 'outbound',
+            contentType: 'text',
+            body: `Canal de WhatsApp vinculado ao contato bancário ${createdContact.name} (${bankRow.name} - ${createdContact.sector}).`,
+            operatorName: req.authUser!.name,
+            department: 'Negociação Bancária',
+            senderName: req.authUser!.name,
+            ackStatus: 3,
+          });
+        }
+
+        await tx.insert(auditLogs).values({
+          userId: req.authUser!.id,
+          userName: req.authUser!.name,
+          action: 'BANK_CONTACT_CREATED_IN_NEGOTIATION',
+          entityType: 'bank_contact',
+          entityId: String(createdContact.id),
+          details: { bankId, bankName: bankRow.name, name: createdContact.name, mobile: createdContact.mobile },
           unitId: req.activeUnitId || 1,
-          contactName: `${created.name} (${bankRow.name} · ${created.sector})`,
-          contactPhone: unmaskedContactPhone,
-          provider: 'gotalk',
-          operatorName: req.authUser!.name,
-          department: 'Negociação Bancária',
-          unreadCount: 0,
-          lastMessagePreview: `Contato cadastrado na tabela de bancos (${bankRow.name}).`,
-        })
-        .returning();
-
-      if (thread) {
-        await db.insert(whatsappMessages).values({
-          threadId: thread.id,
-          direction: 'outbound',
-          contentType: 'text',
-          body: `Canal de WhatsApp vinculado ao contato bancário ${created.name} (${bankRow.name} - ${created.sector}).`,
-          operatorName: req.authUser!.name,
-          department: 'Negociação Bancária',
-          senderName: req.authUser!.name,
-          ackStatus: 3,
         });
-      }
 
-      await db.insert(auditLogs).values({
-        userId: req.authUser!.id,
-        userName: req.authUser!.name,
-        action: 'BANK_CONTACT_CREATED_IN_NEGOTIATION',
-        entityType: 'bank_contact',
-        entityId: String(created.id),
-        details: { bankId, bankName: bankRow.name, name: created.name, mobile: created.mobile },
-        unitId: req.activeUnitId || 1,
+        return createdContact;
       });
 
       broadcast('negotiations_updated', { bankId });
@@ -2249,37 +2279,75 @@ export function registerNegotiationsRoutes(app: Express, deps: NegotiationsRoute
         ? 'failed'
         : 'queued';
 
-      const [outboundMsg] = await db
-        .insert(whatsappMessages)
-        .values({
-          threadId: thread.id,
-          externalMessageId: delivery?.externalMessageId || null,
-          direction: 'outbound',
-          contentType: 'text',
-          body: messageText,
-          deliveryProvider: delivery?.provider || provider,
-          deliveryStatus,
-          deliveryDetail: delivery?.detail || null,
-          operatorName: senderName,
-          department: 'Negociação Bancária',
-          senderName,
-          ackStatus: delivery?.dispatched ? 1 : null,
-        })
-        .returning();
+      const outboundMsg = await db.transaction(async (tx) => {
+        const [msgRow] = await tx
+          .insert(whatsappMessages)
+          .values({
+            threadId: thread.id,
+            externalMessageId: delivery?.externalMessageId || null,
+            direction: 'outbound',
+            contentType: 'text',
+            body: messageText,
+            deliveryProvider: delivery?.provider || provider,
+            deliveryStatus,
+            deliveryDetail: delivery?.detail || null,
+            operatorName: senderName,
+            department: 'Negociação Bancária',
+            senderName,
+            ackStatus: delivery?.dispatched ? 1 : null,
+          })
+          .returning();
 
-      await db
-        .update(whatsappThreads)
-        .set({
-          contactPhone: toPlus55UnmaskedPhone(targetPhone) || thread.contactPhone,
-          provider,
-          uazapiInstanceId: provider === 'uazapi' ? uazapiInstanceId || thread.uazapiInstanceId : thread.uazapiInstanceId,
-          channelDbId: provider === 'gotalk' ? channelDbId || thread.channelDbId : thread.channelDbId,
-          lastMessagePreview: messageText.slice(0, 120),
-          operatorName: senderName,
-          assignedOperatorId: req.authUser!.id,
-          updatedAt: new Date(),
-        })
-        .where(eq(whatsappThreads.id, thread.id));
+        await tx
+          .update(whatsappThreads)
+          .set({
+            contactPhone: toPlus55UnmaskedPhone(targetPhone) || thread.contactPhone,
+            provider,
+            uazapiInstanceId: provider === 'uazapi' ? uazapiInstanceId || thread.uazapiInstanceId : thread.uazapiInstanceId,
+            channelDbId: provider === 'gotalk' ? channelDbId || thread.channelDbId : thread.channelDbId,
+            lastMessagePreview: messageText.slice(0, 120),
+            operatorName: senderName,
+            assignedOperatorId: req.authUser!.id,
+            updatedAt: new Date(),
+          })
+          .where(eq(whatsappThreads.id, thread.id));
+
+        if (body.registerContactLog !== false) {
+          const newContact: NegotiationContactItem = {
+            id: Date.now(),
+            date: new Date().toISOString().slice(0, 10),
+            type: 'WHATSAPP',
+            result: 'PROPOSTA_APRESENTADA',
+            target,
+            bankContactId: target === 'BANCO' ? (bankContactId || null) : null,
+            bankContactName: target === 'BANCO' ? bankContactName : undefined,
+            description: `[WhatsApp ${provider.toUpperCase()} -> ${target === 'BANCO' ? bankContactName : neg.clientName}] ${messageText}`,
+            responsible: senderName,
+          };
+          const updatedContacts = [...(neg.contactsJson || []), newContact];
+          await tx
+            .update(negotiations)
+            .set({
+              contactsJson: updatedContacts,
+              selectedBankContactId:
+                target === 'BANCO' && bankContactId ? Number(bankContactId) : neg.selectedBankContactId,
+              updatedAt: new Date(),
+            })
+            .where(eq(negotiations.id, id));
+        }
+
+        await tx.insert(auditLogs).values({
+          userId: req.authUser!.id,
+          userName: senderName,
+          action: 'NEGOTIATION_WHATSAPP_SENT',
+          entityType: 'negotiation',
+          entityId: String(id),
+          details: { target, provider, dispatched: delivery?.dispatched, detail: delivery?.detail },
+          unitId: neg.unitId,
+        });
+
+        return msgRow;
+      });
 
       if (deps.mirrorCommunicationToProspection) {
         await deps.mirrorCommunicationToProspection({
@@ -2297,40 +2365,6 @@ export function registerNegotiationsRoutes(app: Express, deps: NegotiationsRoute
           triggerIviAutoSummarize: false,
         });
       }
-
-      if (body.registerContactLog !== false) {
-        const newContact: NegotiationContactItem = {
-          id: Date.now(),
-          date: new Date().toISOString().slice(0, 10),
-          type: 'WHATSAPP',
-          result: 'PROPOSTA_APRESENTADA',
-          target,
-          bankContactId: target === 'BANCO' ? (bankContactId || null) : null,
-          bankContactName: target === 'BANCO' ? bankContactName : undefined,
-          description: `[WhatsApp ${provider.toUpperCase()} -> ${target === 'BANCO' ? bankContactName : neg.clientName}] ${messageText}`,
-          responsible: senderName,
-        };
-        const updatedContacts = [...(neg.contactsJson || []), newContact];
-        await db
-          .update(negotiations)
-          .set({
-            contactsJson: updatedContacts,
-            selectedBankContactId:
-              target === 'BANCO' && bankContactId ? Number(bankContactId) : neg.selectedBankContactId,
-            updatedAt: new Date(),
-          })
-          .where(eq(negotiations.id, id));
-      }
-
-      await db.insert(auditLogs).values({
-        userId: req.authUser!.id,
-        userName: senderName,
-        action: 'NEGOTIATION_WHATSAPP_SENT',
-        entityType: 'negotiation',
-        entityId: String(id),
-        details: { target, provider, dispatched: delivery?.dispatched, detail: delivery?.detail },
-        unitId: neg.unitId,
-      });
 
       const updatedNeg = await serializeNegotiationById(id);
       broadcast('whatsapp:message', outboundMsg);
@@ -2409,32 +2443,6 @@ export function registerNegotiationsRoutes(app: Express, deps: NegotiationsRoute
           iviTranscript = trans.transcript;
         }
 
-        let linkedDocId: number | null = null;
-        if (neg.clientId) {
-          const [doc] = await db
-            .insert(documentObjects)
-            .values({
-              clientId: neg.clientId,
-              admissionId: neg.admissionId || null,
-              folderPath: `bucketdainvicta/U${neg.unitId}/C${neg.clientId}/WHATSAPP`,
-              fileName: safeFileName,
-              docCategory: contentType === 'audio' ? 'audio_whatsapp' : 'negociacao_anexo',
-              mimeType: file.mimetype || 'application/octet-stream',
-              sizeBytes: bucketStored.sizeBytes,
-              sha256Hash: bucketStored.sha256Hash,
-              storageUri: bucketStored.storageUri,
-              encryptionKeyVersion: isChunkEncryptedStorageUri(bucketStored.storageUri) ? R2_MIGRATION_KEY_VERSION : 0,
-              uploadedBy: senderName,
-              unitId: neg.unitId || 1,
-            })
-            .returning();
-          linkedDocId = doc.id;
-        }
-
-        const attachmentUrl = linkedDocId
-          ? `/api/documents/${linkedDocId}/download`
-          : `/api/bucket/objects/${bucketStored.sha256Hash}?name=${encodeURIComponent(safeFileName)}&mime=${encodeURIComponent(file.mimetype || 'application/octet-stream')}`;
-
         let delivery: { dispatched: boolean; provider: string; externalMessageId?: string | null; detail?: string } | null = null;
         if (provider === 'uazapi') {
           const uazapiOpts = {
@@ -2488,57 +2496,103 @@ export function registerNegotiationsRoutes(app: Express, deps: NegotiationsRoute
           ? 'failed'
           : 'queued';
 
-        const [outboundMsg] = await db
-          .insert(whatsappMessages)
-          .values({
+        const outboundMsg = await db.transaction(async (tx) => {
+          let linkedDocId: number | null = null;
+          if (neg.clientId) {
+            const [doc] = await tx
+              .insert(documentObjects)
+              .values({
+                clientId: neg.clientId,
+                admissionId: neg.admissionId || null,
+                folderPath: `bucketdainvicta/U${neg.unitId}/C${neg.clientId}/WHATSAPP`,
+                fileName: safeFileName,
+                docCategory: contentType === 'audio' ? 'audio_whatsapp' : 'negociacao_anexo',
+                mimeType: file.mimetype || 'application/octet-stream',
+                sizeBytes: bucketStored.sizeBytes,
+                sha256Hash: bucketStored.sha256Hash,
+                storageUri: bucketStored.storageUri,
+                encryptionKeyVersion: isChunkEncryptedStorageUri(bucketStored.storageUri) ? R2_MIGRATION_KEY_VERSION : 0,
+                uploadedBy: senderName,
+                unitId: neg.unitId || 1,
+              })
+              .returning();
+            linkedDocId = doc.id;
+          }
+
+          const attachmentUrl = linkedDocId
+            ? `/api/documents/${linkedDocId}/download`
+            : `/api/bucket/objects/${bucketStored.sha256Hash}?name=${encodeURIComponent(safeFileName)}&mime=${encodeURIComponent(file.mimetype || 'application/octet-stream')}`;
+
+          const [msgRow] = await tx
+            .insert(whatsappMessages)
+            .values({
+              threadId: thread.id,
+              externalMessageId: delivery?.externalMessageId || null,
+              direction: 'outbound',
+              contentType,
+              body: caption || safeFileName,
+              attachmentUrl,
+              attachmentName: safeFileName,
+              attachmentMimeType: file.mimetype,
+              mediaSha256: bucketStored.sha256Hash,
+              mediaStorageUri: bucketStored.storageUri,
+              iviAudioTranscript: iviTranscript,
+              ackStatus: delivery?.dispatched ? 1 : null,
+              deliveryProvider: delivery?.provider || provider,
+              deliveryStatus: fileDeliveryStatus,
+              deliveryDetail: delivery?.detail || null,
+              operatorName: senderName,
+              department: 'Negociação Bancária',
+              senderName,
+            })
+            .returning();
+
+          await tx.insert(communicationArchives).values({
+            unitId: neg.unitId || 1,
             threadId: thread.id,
-            externalMessageId: delivery?.externalMessageId || null,
-            direction: 'outbound',
-            contentType,
-            body: caption || safeFileName,
-            attachmentUrl,
-            attachmentName: safeFileName,
-            attachmentMimeType: file.mimetype,
-            mediaSha256: bucketStored.sha256Hash,
-            mediaStorageUri: bucketStored.storageUri,
-            iviAudioTranscript: iviTranscript,
-            ackStatus: delivery?.dispatched ? 1 : null,
-            deliveryProvider: delivery?.provider || provider,
-            deliveryStatus: fileDeliveryStatus,
-            deliveryDetail: delivery?.detail || null,
-            operatorName: senderName,
-            department: 'Negociação Bancária',
-            senderName,
-          })
-          .returning();
-
-        await db.insert(communicationArchives).values({
-          unitId: neg.unitId || 1,
-          threadId: thread.id,
-          provider,
-          archiveType: contentType === 'audio' ? 'audio_message' : 'conversation_snapshot',
-          contactName: thread.contactName,
-          contactPhone: toPlus55UnmaskedPhone(targetPhone) || targetPhone,
-          fileName: safeFileName,
-          mimeType: file.mimetype || 'application/octet-stream',
-          sizeBytes: bucketStored.sizeBytes,
-          sha256Hash: bucketStored.sha256Hash,
-          storageUri: bucketStored.storageUri,
-          transcriptText: iviTranscript || caption || safeFileName,
-          createdByName: senderName,
-        });
-
-        await db
-          .update(whatsappThreads)
-          .set({
-            contactPhone: toPlus55UnmaskedPhone(targetPhone) || thread.contactPhone,
             provider,
-            lastMessagePreview: (caption || safeFileName).slice(0, 120),
-            operatorName: senderName,
-            assignedOperatorId: req.authUser!.id,
-            updatedAt: new Date(),
-          })
-          .where(eq(whatsappThreads.id, thread.id));
+            archiveType: contentType === 'audio' ? 'audio_message' : 'conversation_snapshot',
+            contactName: thread.contactName,
+            contactPhone: toPlus55UnmaskedPhone(targetPhone) || targetPhone,
+            fileName: safeFileName,
+            mimeType: file.mimetype || 'application/octet-stream',
+            sizeBytes: bucketStored.sizeBytes,
+            sha256Hash: bucketStored.sha256Hash,
+            storageUri: bucketStored.storageUri,
+            transcriptText: iviTranscript || caption || safeFileName,
+            createdByName: senderName,
+          });
+
+          await tx
+            .update(whatsappThreads)
+            .set({
+              contactPhone: toPlus55UnmaskedPhone(targetPhone) || thread.contactPhone,
+              provider,
+              lastMessagePreview: (caption || safeFileName).slice(0, 120),
+              operatorName: senderName,
+              assignedOperatorId: req.authUser!.id,
+              updatedAt: new Date(),
+            })
+            .where(eq(whatsappThreads.id, thread.id));
+
+          const newContact: NegotiationContactItem = {
+            id: Date.now(),
+            date: new Date().toISOString().slice(0, 10),
+            type: 'WHATSAPP',
+            result: 'PROPOSTA_APRESENTADA',
+            target,
+            bankContactId: target === 'BANCO' ? (bankContactId || null) : null,
+            bankContactName: target === 'BANCO' ? bankContactName : undefined,
+            description: `[Anexo WhatsApp -> ${target === 'BANCO' ? bankContactName : neg.clientName}] ${safeFileName}${caption ? ` — ${caption}` : ''}`,
+            responsible: senderName,
+          };
+          await tx
+            .update(negotiations)
+            .set({ contactsJson: [...(neg.contactsJson || []), newContact], updatedAt: new Date() })
+            .where(eq(negotiations.id, id));
+
+          return msgRow;
+        });
 
         if (deps.mirrorCommunicationToProspection) {
           await deps.mirrorCommunicationToProspection({
@@ -2561,22 +2615,6 @@ export function registerNegotiationsRoutes(app: Express, deps: NegotiationsRoute
             triggerIviAutoSummarize: contentType === 'audio',
           });
         }
-
-        const newContact: NegotiationContactItem = {
-          id: Date.now(),
-          date: new Date().toISOString().slice(0, 10),
-          type: 'WHATSAPP',
-          result: 'PROPOSTA_APRESENTADA',
-          target,
-          bankContactId: target === 'BANCO' ? (bankContactId || null) : null,
-          bankContactName: target === 'BANCO' ? bankContactName : undefined,
-          description: `[Anexo WhatsApp -> ${target === 'BANCO' ? bankContactName : neg.clientName}] ${safeFileName}${caption ? ` — ${caption}` : ''}`,
-          responsible: senderName,
-        };
-        await db
-          .update(negotiations)
-          .set({ contactsJson: [...(neg.contactsJson || []), newContact], updatedAt: new Date() })
-          .where(eq(negotiations.id, id));
 
         const updatedNeg = await serializeNegotiationById(id);
         broadcast('whatsapp:message', outboundMsg);
@@ -2658,35 +2696,39 @@ export function registerNegotiationsRoutes(app: Express, deps: NegotiationsRoute
         ? 'failed'
         : 'queued';
 
-      const [outboundMsg] = await db
-        .insert(whatsappMessages)
-        .values({
-          threadId: thread.id,
-          externalMessageId: delivery.externalMessageId || null,
-          direction: 'outbound',
-          contentType: 'text',
-          body: `[HSM ${tplRow?.templateName || 'Notificação Ativa'}]: ${renderedText}`,
-          attachmentName: tplRow?.templateName || null,
-          deliveryProvider: delivery.provider || 'gotalk',
-          deliveryStatus: hsmDeliveryStatus,
-          deliveryDetail: delivery.detail || null,
-          operatorName: senderName,
-          department: 'Negociação Bancária',
-          senderName,
-          ackStatus: delivery.dispatched ? 1 : null,
-        })
-        .returning();
+      const outboundMsg = await db.transaction(async (tx) => {
+        const [msgRow] = await tx
+          .insert(whatsappMessages)
+          .values({
+            threadId: thread.id,
+            externalMessageId: delivery.externalMessageId || null,
+            direction: 'outbound',
+            contentType: 'text',
+            body: `[HSM ${tplRow?.templateName || 'Notificação Ativa'}]: ${renderedText}`,
+            attachmentName: tplRow?.templateName || null,
+            deliveryProvider: delivery.provider || 'gotalk',
+            deliveryStatus: hsmDeliveryStatus,
+            deliveryDetail: delivery.detail || null,
+            operatorName: senderName,
+            department: 'Negociação Bancária',
+            senderName,
+            ackStatus: delivery.dispatched ? 1 : null,
+          })
+          .returning();
 
-      await db
-        .update(whatsappThreads)
-        .set({
-          contactPhone: toPlus55UnmaskedPhone(targetPhone) || thread.contactPhone,
-          lastMessagePreview: renderedText.slice(0, 120),
-          operatorName: senderName,
-          assignedOperatorId: req.authUser!.id,
-          updatedAt: new Date(),
-        })
-        .where(eq(whatsappThreads.id, thread.id));
+        await tx
+          .update(whatsappThreads)
+          .set({
+            contactPhone: toPlus55UnmaskedPhone(targetPhone) || thread.contactPhone,
+            lastMessagePreview: renderedText.slice(0, 120),
+            operatorName: senderName,
+            assignedOperatorId: req.authUser!.id,
+            updatedAt: new Date(),
+          })
+          .where(eq(whatsappThreads.id, thread.id));
+
+        return msgRow;
+      });
 
       if (deps.mirrorCommunicationToProspection) {
         await deps.mirrorCommunicationToProspection({
