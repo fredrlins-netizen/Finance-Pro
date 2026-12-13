@@ -1153,3 +1153,195 @@ test('attachAuditPoolHooks ativa automaticamente modo seguro de auditoria via DA
     else process.env.DATABASE_URL = prevDbUrl;
   }
 });
+
+test('concorrência sob pooler (DB_AUDIT_FORCE_LOCAL_TX=1): 44 salvamentos paralelos nunca misturam usuários na auditoria', async () => {
+  const prevForceLocalTx = process.env.DB_AUDIT_FORCE_LOCAL_TX;
+  process.env.DB_AUDIT_FORCE_LOCAL_TX = '1';
+
+  const realConnStr = process.env.DATABASE_URL?.trim();
+  const concPool = new Pool(
+    realConnStr
+      ? { connectionString: realConnStr, max: 4 }
+      : {
+          host: process.env.SQL_HOST,
+          user: process.env.SQL_USER,
+          password: process.env.SQL_PASSWORD,
+          database: process.env.SQL_DB_NAME,
+          max: 4,
+        }
+  );
+  attachAuditPoolHooks(concPool);
+  const concDb = drizzle(concPool, { schema });
+
+  try {
+    resetAuditPoolHookStats();
+
+    type ExpectedAudit = {
+      clientId: number;
+      expectedUserId: number | null;
+      expectedUserName: string | null;
+      expectedRoute: string | null;
+    };
+
+    const tasks: Array<Promise<ExpectedAudit>> = [];
+
+    // 20 escritas avulsas concorrentes alternando Usuário A e Usuário B
+    for (let i = 0; i < 20; i++) {
+      const isA = i % 2 === 0;
+      const expectedUserId = isA ? userAId : userBId;
+      const expectedUserName = isA ? `Maria O'Brien ${TAG}` : `Carlos Souza ${TAG}`;
+      const routePath = `/api/clients/pooler-conc-single-${i}`;
+      tasks.push(
+        auditContextStorage.run(
+          makeCtx({
+            userId: expectedUserId,
+            userName: expectedUserName,
+            unitId,
+            route: routePath,
+            method: 'POST',
+          }),
+          async () => {
+            const [row] = await concDb
+              .insert(clients)
+              .values({
+                fullName: `Pooler Conc Single ${i} ${TAG}`,
+                cpfCnpj: `PLCS-${i}-${TAG}`,
+                phone: '11911110000',
+                unitId,
+                status: 'ativo',
+              })
+              .returning();
+            return {
+              clientId: row.id,
+              expectedUserId,
+              expectedUserName,
+              expectedRoute: `POST ${routePath}`,
+            };
+          }
+        )
+      );
+    }
+
+    // 20 transações explícitas concorrentes alternando Usuário A e Usuário B
+    for (let i = 0; i < 20; i++) {
+      const isA = i % 2 === 0;
+      const expectedUserId = isA ? userAId : userBId;
+      const expectedUserName = isA ? `Maria O'Brien ${TAG}` : `Carlos Souza ${TAG}`;
+      const routePath = `/api/clients/pooler-conc-tx-${i}`;
+      tasks.push(
+        auditContextStorage.run(
+          makeCtx({
+            userId: expectedUserId,
+            userName: expectedUserName,
+            unitId,
+            route: routePath,
+            method: 'POST',
+          }),
+          async () => {
+            const row = await concDb.transaction(async (tx) => {
+              const [inserted] = await tx
+                .insert(clients)
+                .values({
+                  fullName: `Pooler Conc Tx ${i} ${TAG}`,
+                  cpfCnpj: `PLCT-${i}-${TAG}`,
+                  phone: '11922220000',
+                  unitId,
+                  status: 'ativo',
+                })
+                .returning();
+              await tx.insert(auditLogs).values({
+                userId: expectedUserId,
+                userName: expectedUserName,
+                action: 'POOLER_CONC_TX_CREATE',
+                entityType: 'client',
+                entityId: String(inserted.id),
+                details: { idx: i },
+                unitId,
+              });
+              return inserted;
+            });
+            return {
+              clientId: row.id,
+              expectedUserId,
+              expectedUserName,
+              expectedRoute: `POST ${routePath}`,
+            };
+          }
+        )
+      );
+    }
+
+    // 4 escritas sem contexto (background jobs) intercaladas no mesmo pool compartilhado
+    for (let i = 0; i < 4; i++) {
+      tasks.push(
+        (async () => {
+          const [row] = await concDb
+            .insert(clients)
+            .values({
+              fullName: `Pooler Conc NoCtx ${i} ${TAG}`,
+              cpfCnpj: `PLCN-${i}-${TAG}`,
+              phone: '11933330000',
+              unitId,
+              status: 'ativo',
+            })
+            .returning();
+          return {
+            clientId: row.id,
+            expectedUserId: null,
+            expectedUserName: null,
+            expectedRoute: null,
+          };
+        })()
+      );
+    }
+
+    const expectedList = await Promise.all(tasks);
+    const stats = getAuditPoolHookStats();
+    assert.equal(stats.sessionConfigWrites, 0, 'modo pooler nunca deve usar set_config de sessão');
+    assert.equal(stats.sessionCacheHits, 0, 'modo pooler nunca deve usar cache de sessão');
+    assert.equal(
+      stats.implicitTxWrapped,
+      20,
+      'apenas as 20 escritas avulsas com contexto devem abrir transação implícita sob pooler'
+    );
+    assert.equal(
+      stats.combinedBeginConfigCount,
+      40,
+      'as 40 transações com contexto (20 implícitas + 20 explícitas) devem combinar BEGIN+set_config em 1 RT'
+    );
+
+    const ids = expectedList.map((e) => String(e.clientId));
+    const logs = await concDb
+      .select()
+      .from(auditLogs)
+      .where(
+        and(
+          eq(auditLogs.entityType, 'clients'),
+          eq(auditLogs.action, 'AUTO_INSERT'),
+          inArray(auditLogs.entityId, ids)
+        )
+      );
+
+    assert.equal(logs.length, expectedList.length, 'todos os 44 inserts concorrentes devem ter exatamente 1 AUTO_INSERT');
+    const logByEntityId = new Map(logs.map((l) => [l.entityId, l]));
+
+    for (const exp of expectedList) {
+      const log = logByEntityId.get(String(exp.clientId));
+      assert.ok(log, `AUTO_INSERT ausente para clientId=${exp.clientId}`);
+      assert.equal(log.userId, exp.expectedUserId, `mistura de userId detectada para clientId=${exp.clientId}`);
+      if (exp.expectedUserName !== null) {
+        assert.equal(log.userName, exp.expectedUserName, `mistura de userName detectada para clientId=${exp.clientId}`);
+        assert.equal(log.unitId, unitId);
+        assert.equal(
+          (log.details as Record<string, unknown>)?.route,
+          exp.expectedRoute,
+          `mistura de route detectada para clientId=${exp.clientId}`
+        );
+      }
+    }
+  } finally {
+    if (prevForceLocalTx === undefined) delete process.env.DB_AUDIT_FORCE_LOCAL_TX;
+    else process.env.DB_AUDIT_FORCE_LOCAL_TX = prevForceLocalTx;
+    await concPool.end();
+  }
+});

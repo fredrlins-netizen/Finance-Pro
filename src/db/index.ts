@@ -1,3 +1,4 @@
+import { AsyncResource } from 'node:async_hooks';
 import { drizzle } from 'drizzle-orm/node-postgres';
 import { Client, Pool, type PoolClient, type QueryConfig, type QueryResult } from 'pg';
 import * as schema from './schema.ts';
@@ -139,6 +140,21 @@ export function attachAuditPoolHooks(pool: Pool) {
   const sessionAuditMap = new WeakMap<PoolClient, string | null>();
   const hookedClients = new WeakSet<PoolClient>();
   const forceLocalTx = isTransactionPooledDatabase();
+
+  // Preserve the caller's AsyncLocalStorage context across pg-pool's internal wait queue:
+  // when all connections are busy, pg-pool invokes queued pool.connect(cb) / pool.query() callbacks
+  // synchronously from whichever request called client.release(), which would otherwise inherit
+  // the releasing request's auditContextStorage.
+  const rawPoolConnect = pool.connect.bind(pool) as (...args: unknown[]) => unknown;
+  (pool as unknown as { connect: (...args: unknown[]) => unknown }).connect = (...args: unknown[]) => {
+    const lastIdx = args.length - 1;
+    if (lastIdx >= 0 && typeof args[lastIdx] === 'function') {
+      const boundArgs = args.slice();
+      boundArgs[lastIdx] = AsyncResource.bind(args[lastIdx] as (...cbArgs: unknown[]) => unknown);
+      return rawPoolConnect(...boundArgs);
+    }
+    return rawPoolConnect(...args);
+  };
 
   const getState = (client: PoolClient) => {
     let st = txStateMap.get(client);

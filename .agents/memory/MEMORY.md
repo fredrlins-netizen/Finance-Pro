@@ -1,1 +1,2 @@
 - [R2 storage and production disk](r2-storage.md) — missing R2 account ID = silent local fallback; prod disk ephemeral; streaming/Range integrity tradeoff.
+- [pg-pool AsyncLocalStorage context](pg-pool-als-context.md) — bind pool.connect callbacks with AsyncResource.bind or queued pool.query inherits the releasing request's audit context.
